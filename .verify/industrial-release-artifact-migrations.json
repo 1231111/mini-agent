@@ -1,0 +1,16 @@
+[
+  {
+    "module": "mini-agent-app",
+    "sha256": "f50954b3e0ce3422e0a958305c43e9bd05d165177ff451c537286d05ad06f617",
+    "migrations": 50,
+    "maxVersion": "50",
+    "status": "PASS"
+  },
+  {
+    "module": "mini-agent-account",
+    "sha256": "5b1bfdc432e3da23f3d4b9c4217c7a58ddc617a2c4af648bcff6c1269e4bcd10",
+    "migrations": 16,
+    "maxVersion": "16",
+    "status": "PASS"
+  }
+]

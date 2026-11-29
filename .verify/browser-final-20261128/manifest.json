@@ -1,0 +1,27 @@
+{
+  "tests": [
+    {
+      "module": "mini-agent-tools",
+      "className": "com.miniagent.agent.browser.BrowserServiceHeadlessContractTest",
+      "source": "mini-agent-tools/src/test/java/com/miniagent/agent/browser/BrowserServiceHeadlessContractTest.java"
+    },
+    {
+      "module": "mini-agent-app",
+      "className": "com.miniagent.web.ClientMediaPresentationIntegrationTest",
+      "source": "mini-agent-app/src/test/java/com/miniagent/web/ClientMediaPresentationIntegrationTest.java"
+    }
+  ],
+  "mavenArguments": [
+    "-B",
+    "-ntp",
+    "-pl",
+    "mini-agent-app",
+    "-am",
+    "test",
+    "-Dtest=com.miniagent.agent.browser.BrowserServiceHeadlessContractTest,com.miniagent.web.ClientMediaPresentationIntegrationTest",
+    "-Dsurefire.failIfNoSpecifiedTests=false",
+    "-Dminiagent.browser.integration=true",
+    "-Dminiagent.test.reports-directory=D:\\project\\miniagent\\mini-agent\\.verify\\browser-final-20261128\\reports",
+    "-Dminiagent.ui.evidence=D:\\project\\miniagent\\mini-agent\\.verify\\browser-final-20261128\\ui"
+  ]
+}

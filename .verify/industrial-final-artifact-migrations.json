@@ -1,0 +1,14 @@
+[
+  {
+    "module": "mini-agent-app",
+    "migrations": 50,
+    "maxVersion": "50",
+    "status": "PASS"
+  },
+  {
+    "module": "mini-agent-account",
+    "migrations": 16,
+    "maxVersion": "16",
+    "status": "PASS"
+  }
+]
