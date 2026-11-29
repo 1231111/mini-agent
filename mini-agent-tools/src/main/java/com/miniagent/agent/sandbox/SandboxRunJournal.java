@@ -12,6 +12,7 @@ import java.nio.channels.*;
 import java.nio.file.*;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +30,11 @@ public class SandboxRunJournal {
     private final ContainerRuntime testRuntime;
     private final Clock clock;
     private volatile boolean blocked;
+    private volatile ReaperStatus reaperStatus = new ReaperStatus(null, null, null, 0, "not_checked");
+
+    /** Safe operational state; deliberately excludes paths and exception messages. */
+    public record ReaperStatus(Instant lastAttemptAt, Instant lastSuccessfulAt,
+                               Instant lastFailedAt, int lastReapedCount, String lastFailureReason) { }
     public SandboxRunJournal(SandboxProperties properties) { this(properties, null, Clock.systemUTC()); }
     @org.springframework.beans.factory.annotation.Autowired
     public SandboxRunJournal(SandboxProperties properties, AgentDataPaths dataPaths) {
@@ -40,13 +46,39 @@ public class SandboxRunJournal {
         this.properties = properties; this.testRuntime = runtime; this.clock = clock;
     }
     public boolean isBlocked() { return blocked; }
+    public ReaperStatus reaperStatus() { return reaperStatus; }
 
     @PostConstruct public void startup() { scheduledReap(); }
     @Scheduled(fixedDelayString = "${agent.tools.sandbox.reaper-delay-ms:30000}", initialDelayString = "${agent.tools.sandbox.reaper-delay-ms:30000}")
     public void scheduledReap() {
         if (!properties.enabled() || (!properties.isLinuxBubblewrapMode() && testRuntime == null)) return;
-        try { reapExpired(); }
-        catch (Exception unavailable) { blocked = true; LOG.error("Sandbox orphan reconciliation is unavailable; new sandbox executions are blocked: {}", unavailable.getClass().getSimpleName()); }
+        Instant attemptedAt = clock.instant();
+        try {
+            int reaped = reapExpired();
+            if (blocked) {
+                recordReapFailure(attemptedAt, reaped, "cleanup_unconfirmed");
+                LOG.error("Sandbox orphan reconciliation is incomplete; new sandbox executions are blocked");
+            } else {
+                ReaperStatus previous = reaperStatus;
+                reaperStatus = new ReaperStatus(attemptedAt, clock.instant(), previous.lastFailedAt(),
+                        reaped, previous.lastFailureReason());
+            }
+        } catch (Exception unavailable) {
+            blocked = true;
+            String reason = unavailable instanceof SecurityException
+                    ? "reconciliation_policy_failure"
+                    : unavailable instanceof IOException ? "reconciliation_io_failure"
+                    : "reconciliation_failure";
+            recordReapFailure(attemptedAt, 0, reason);
+            LOG.error("Sandbox orphan reconciliation is unavailable; new sandbox executions are blocked: {}",
+                    unavailable.getClass().getSimpleName());
+        }
+    }
+
+    private void recordReapFailure(Instant attemptedAt, int reaped, String reason) {
+        ReaperStatus previous = reaperStatus;
+        reaperStatus = new ReaperStatus(attemptedAt, previous.lastSuccessfulAt(), clock.instant(),
+                reaped, reason);
     }
 
     public String scopeId() throws IOException {

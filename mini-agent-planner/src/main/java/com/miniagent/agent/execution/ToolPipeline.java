@@ -872,11 +872,16 @@ public class ToolPipeline {
     }
 
     static ActionExecutionStatus effectTerminalStatus(String toolName, ToolStatus status,
-                                                       boolean handlerStarted, boolean verifiedSafeSandboxRetry) {
+                                                       boolean handlerStarted, boolean recoverableSandboxFailure) {
         if (status == null || status == ToolStatus.UNKNOWN) return ActionExecutionStatus.UNKNOWN;
-        if (status == ToolStatus.TIMEOUT || status == ToolStatus.CANCELLED || status == ToolStatus.FAILED) {
+        if (status == ToolStatus.CANCELLED) {
+            // A user/worker cancellation is a stop signal, never planner recovery evidence.
+            // If the handler started, its side effect may still need reconciliation.
+            return handlerStarted ? ActionExecutionStatus.UNKNOWN : ActionExecutionStatus.FAILED;
+        }
+        if (status == ToolStatus.TIMEOUT || status == ToolStatus.FAILED) {
             if (!handlerStarted) return ActionExecutionStatus.FAILED;
-            if ("sandbox_exec".equals(toolName) && verifiedSafeSandboxRetry) return ActionExecutionStatus.FAILED;
+            if ("sandbox_exec".equals(toolName) && recoverableSandboxFailure) return ActionExecutionStatus.FAILED;
             return ActionExecutionStatus.UNKNOWN;
         }
         return switch (status) {
@@ -890,28 +895,28 @@ public class ToolPipeline {
     private EffectOutcome effectOutcome(RunScope run, String toolName, String arguments,
                                         ToolResult result, boolean handlerStarted) {
         ToolStatus status = result == null ? ToolStatus.UNKNOWN : result.status();
-        boolean safeSandboxRetry = false;
+        boolean recoverableSandboxFailure = false;
         if ("sandbox_exec".equals(toolName) && result != null
                 && (status == ToolStatus.SUCCESS || status == ToolStatus.TIMEOUT
-                    || status == ToolStatus.CANCELLED || status == ToolStatus.FAILED)
+                    || status == ToolStatus.FAILED)
                 && sandboxExecutor != null) {
             String command = commandArgument(arguments);
             try (var ignored = run.bind()) {
-                safeSandboxRetry = status == ToolStatus.SUCCESS
+                recoverableSandboxFailure = status == ToolStatus.SUCCESS
                         ? sandboxExecutor.verifyCurrentReceipt(result.legacyText(), command)
-                        : sandboxExecutor.verifySafeRetryReceipt(result.legacyText(), command);
+                        : sandboxExecutor.verifyRecoverableFailureReceipt(result.legacyText(), command);
             } catch (RuntimeException unavailable) {
-                safeSandboxRetry = false;
+                recoverableSandboxFailure = false;
             }
         }
-        ActionExecutionStatus terminal = effectTerminalStatus(toolName, status, handlerStarted, safeSandboxRetry);
+        ActionExecutionStatus terminal = effectTerminalStatus(toolName, status, handlerStarted, recoverableSandboxFailure);
         String errorCode = result == null ? "OUTCOME_UNKNOWN" : result.errorCode().name();
         if (terminal == ActionExecutionStatus.FAILED && !handlerStarted
                 && (status == ToolStatus.FAILED || status == ToolStatus.TIMEOUT || status == ToolStatus.CANCELLED)) {
             errorCode = ActionJournal.EFFECT_RETRY_NO_DISPATCH;
-        } else if (terminal == ActionExecutionStatus.FAILED && safeSandboxRetry) {
+        } else if (terminal == ActionExecutionStatus.FAILED && recoverableSandboxFailure) {
             errorCode = ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX;
-        } else if (terminal == ActionExecutionStatus.SUCCEEDED && safeSandboxRetry
+        } else if (terminal == ActionExecutionStatus.SUCCEEDED && recoverableSandboxFailure
                 && "sandbox_exec".equals(toolName)) {
             errorCode = ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX;
         }

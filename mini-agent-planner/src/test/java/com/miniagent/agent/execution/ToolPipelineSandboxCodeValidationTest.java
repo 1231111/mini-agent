@@ -116,7 +116,7 @@ class ToolPipelineSandboxCodeValidationTest {
         runtime.exitCode = 1;
         ToolInvocation failed = invoke(pipeline(List.of()), COMMAND, 1);
         assertThat(failed.result().isSuccess()).isFalse();
-        assertThat(executor.verifySafeRetryReceipt(failed.text(), COMMAND)).as(failed.text()).isTrue();
+        assertThat(executor.verifyRecoverableFailureReceipt(failed.text(), COMMAND)).as(failed.text()).isTrue();
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
         Files.writeString(workspace.resolve("main.py"), "answer = 43\n");
         todos.recordCodeChange(SESSION, "main.py");

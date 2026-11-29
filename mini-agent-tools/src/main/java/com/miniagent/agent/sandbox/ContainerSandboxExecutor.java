@@ -59,8 +59,12 @@ public class ContainerSandboxExecutor {
                 && !receipt.has("errorCode") && !receipt.has("error") && !receipt.has("status");
     }
 
-    /** A cleaned, signed sandbox failure has no host write to replay. */
-    public boolean verifySafeRetryReceipt(String json, String expectedCommand) {
+    /**
+     * A signed, cleaned failure can be used as evidence for planner recovery.
+     * This never authorizes blind replay: the receipt must explicitly keep
+     * {@code retriable=false}, and cancellation is deliberately excluded.
+     */
+    public boolean verifyRecoverableFailureReceipt(String json, String expectedCommand) {
         ObjectNode receipt = authenticatedCurrentReceipt(json, expectedCommand);
         if (receipt == null || requiredBool(receipt, "success", true)
                 || !requiredBool(receipt, "dispatched", true)
@@ -69,19 +73,18 @@ public class ContainerSandboxExecutor {
                 || !requiredBool(receipt, "workspaceWriteback", false)
                 || !requiredBool(receipt, "sandboxChangesDiscarded", true)
                 || !requiredBool(receipt, "oomKilled", false)
-                || !requiredBool(receipt, "retriable", false)) return false;
+                || !requiredBool(receipt, "outputLimitExceeded", false)
+                || !requiredBool(receipt, "retriable", false)
+                || !requiredBool(receipt, "cancelled", false)) return false;
         String status = receipt.path("status").asText("");
         return ("failed".equals(status) && receipt.path("exitCode").isIntegralNumber()
                     && receipt.path("exit_code").isIntegralNumber()
                     && receipt.path("exitCode").asInt() != 0 && receipt.path("exit_code").asInt() != 0
                     && "EXECUTION_FAILED".equals(receipt.path("errorCode").asText())
-                    && requiredBool(receipt, "timedOut", false) && requiredBool(receipt, "cancelled", false))
+                    && requiredBool(receipt, "timedOut", false))
                 || ("timeout".equals(status) && requiredBool(receipt, "timedOut", true)
-                    && requiredBool(receipt, "cancelled", false)
                     && "TIMEOUT".equals(receipt.path("errorCode").asText()))
-                || ("cancelled".equals(status) && requiredBool(receipt, "cancelled", true)
-                    && requiredBool(receipt, "timedOut", false)
-                    && "CANCELLED".equals(receipt.path("errorCode").asText()));
+                ;
     }
 
     private ObjectNode authenticatedCurrentReceipt(String json, String expectedCommand) {
@@ -172,7 +175,9 @@ public class ContainerSandboxExecutor {
         String executionId = UUID.randomUUID().toString();
         String journalIdentity = "miniagent-sandbox-" + executionId;
         WorkspaceSandbox staging = null;
-        boolean recorded = false, dispatched = false, cleanup = true, sourceUnchanged = false;
+        boolean recorded = false, cleanup = true, sourceUnchanged = false;
+        boolean restoreInterrupt = false;
+        java.util.concurrent.atomic.AtomicBoolean commandDispatched = new java.util.concurrent.atomic.AtomicBoolean();
         ToolErrorCode error = ToolErrorCode.NONE;
         String reason = "";
         LinuxBubblewrapBackend.ExecutionResult run = null;
@@ -214,20 +219,26 @@ public class ContainerSandboxExecutor {
             receipt.set("omittedPaths", JSON.valueToTree(source.omittedPaths().stream().limit(16)
                     .map(path -> bounded(path, 200)).toList()));
             journal.sourceStaged(executionId, source.sha256());
-            // From this point onward an exception is treated as an uncertain dispatch.
-            dispatched = true;
-            run = linuxBubblewrap.execute(staging, params.getCommand(), params.requestedTimeoutSeconds(), properties, executionId);
+            run = linuxBubblewrap.execute(staging, params.getCommand(), params.requestedTimeoutSeconds(),
+                    properties, executionId, () -> commandDispatched.set(true));
+            boolean dispatched = commandDispatched.get();
+            if (run.cancelled()) restoreInterrupt = Thread.interrupted();
             receipt.put("outputTruncated", run.outputTruncated());
             receipt.put("outputLimitExceeded", run.outputLimitExceeded());
             receipt.put("output", boundedLog(run.output(), 6000));
             receipt.put("outputBytes", run.output().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
             receipt.put("exitCode", run.exitCode());
             receipt.put("exit_code", run.exitCode());
-            receipt.put("oomKilled", run.exitCode() == 137);
+            receipt.put("oomKilled", run.exitCode() == 137 && !run.cancelled()
+                    && !run.timedOut() && !run.outputLimitExceeded());
             receipt.put("timedOut", run.timedOut());
-            receipt.put("cancelled", false);
+            receipt.put("cancelled", run.cancelled());
+            receipt.put("outputLimitExceeded", run.outputLimitExceeded());
             cleanup = run.cleanupConfirmed();
-            if (run.timedOut()) {
+            if (run.cancelled()) {
+                error = ToolErrorCode.CANCELLED;
+                reason = "sandbox execution was cancelled; isolated process cleanup was confirmed";
+            } else if (run.timedOut()) {
                 error = ToolErrorCode.TIMEOUT;
                 reason = "sandbox execution exceeded its time budget; isolated process cleanup was confirmed";
             } else if (run.outputLimitExceeded()) {
@@ -248,12 +259,22 @@ public class ContainerSandboxExecutor {
         } catch (SecurityException denied) {
             error = ToolErrorCode.PERMISSION_DENIED;
             reason = denied.getMessage();
-            cleanup = !dispatched;
+            cleanup = !commandDispatched.get();
         } catch (Exception failure) {
-            error = dispatched ? ToolErrorCode.OUTCOME_UNKNOWN : ToolErrorCode.DEPENDENCY_UNAVAILABLE;
-            reason = "native sandbox could not confirm execution: " + failure.getMessage();
+            boolean interrupted = Thread.interrupted();
+            restoreInterrupt |= interrupted;
+            boolean dispatched = commandDispatched.get();
+            if (interrupted && !dispatched) {
+                error = ToolErrorCode.CANCELLED;
+                reason = "sandbox preflight was cancelled before generated code was dispatched";
+                receipt.put("cancelled", true);
+            } else {
+                error = dispatched ? ToolErrorCode.OUTCOME_UNKNOWN : ToolErrorCode.DEPENDENCY_UNAVAILABLE;
+                reason = "native sandbox could not confirm execution: " + failure.getMessage();
+            }
             cleanup = !dispatched;
         } finally {
+            if (Thread.interrupted()) restoreInterrupt = true;
             if (staging != null && cleanup) {
                 try { staging.close(); }
                 catch (IOException failedCleanup) { cleanup = false; }
@@ -263,6 +284,8 @@ public class ContainerSandboxExecutor {
                 catch (IOException failedJournal) { cleanup = false; }
             }
         }
+        if (restoreInterrupt) Thread.currentThread().interrupt();
+        boolean dispatched = commandDispatched.get();
         receipt.put("dispatched", dispatched);
         receipt.put("cleanupConfirmed", cleanup);
         receipt.put("sourceUnchanged", sourceUnchanged);
@@ -270,6 +293,9 @@ public class ContainerSandboxExecutor {
         if (!cleanup) {
             error = ToolErrorCode.OUTCOME_UNKNOWN;
             reason = "native sandbox cleanup is unconfirmed; operator reconciliation is required before another execution";
+        }
+        if (!cleanup || !sourceUnchanged || error == ToolErrorCode.OUTCOME_UNKNOWN) {
+            receipt.put("retriable", false);
         }
         if (error != ToolErrorCode.NONE || !cleanup) {
             String status = error == ToolErrorCode.TIMEOUT ? "timeout"
@@ -339,6 +365,7 @@ public class ContainerSandboxExecutor {
             ContainerRuntime.Reply run = runtime.call(List.of("start", "--attach", container), remaining(deadline, params.requestedTimeoutSeconds()),
                     properties.getMaxOutputBytes(), properties.getHardOutputBytes());
             receipt.put("timedOut", run.timedOut()); receipt.put("cancelled", run.cancelled()); receipt.put("outputTruncated", run.truncated() || run.output().length() > 6000);
+            receipt.put("outputLimitExceeded", run.outputOverflow());
             receipt.put("outputBytes", run.outputBytes()); receipt.put("output", boundedLog(run.output(), 6000));
             if (run.cancelled()) interrupted = Thread.interrupted();
             if (run.timedOut() || run.cancelled() || run.outputOverflow()) {
@@ -384,6 +411,8 @@ public class ContainerSandboxExecutor {
         }
         receipt.put("dispatched", dispatched); receipt.put("cleanupConfirmed", cleanup);
         if (!cleanup) { unknown = true; error = ToolErrorCode.OUTCOME_UNKNOWN; reason = "sandbox cleanup is unconfirmed; operator reconciliation is required before another execution"; }
+        boolean sourceUnchanged = receipt.path("sourceUnchanged").isBoolean()
+                && receipt.path("sourceUnchanged").asBoolean();
         receipt.put("success", error == ToolErrorCode.NONE && !unknown);
         if (error != ToolErrorCode.NONE || unknown) {
             receipt.put("status", unknown ? "unknown" : error == ToolErrorCode.TIMEOUT ? "timeout" : error == ToolErrorCode.CANCELLED ? "cancelled" : "failed");

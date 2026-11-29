@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -28,9 +29,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * Resource enforcement is delegated to a verified transient systemd user service; there is no host-shell
  * fallback when bubblewrap, seccomp, user namespaces, or cgroup controls are unavailable.
  */
-public final class LinuxBubblewrapBackend {
+public class LinuxBubblewrapBackend {
     private static final int CAPTURE_GRACE_SECONDS = 5;
     private static final int CLEANUP_WAIT_SECONDS = 5;
+    private static final ThreadLocal<Boolean> INTERRUPTED_DURING_SYSTEMCTL =
+            ThreadLocal.withInitial(() -> false);
     private final String osName;
     private final String architecture;
     private final Path bubblewrap;
@@ -39,9 +42,9 @@ public final class LinuxBubblewrapBackend {
 
     public record ExecutionResult(int exitCode, String output, boolean outputTruncated,
                                   boolean outputLimitExceeded, boolean timedOut,
-                                  boolean cleanupConfirmed) {
+                                  boolean cancelled, boolean cleanupConfirmed) {
         public boolean successful() {
-            return exitCode == 0 && !outputLimitExceeded && !timedOut && cleanupConfirmed;
+            return exitCode == 0 && !outputLimitExceeded && !timedOut && !cancelled && cleanupConfirmed;
         }
     }
 
@@ -78,12 +81,14 @@ public final class LinuxBubblewrapBackend {
      */
     public void probe(SandboxProperties properties) throws IOException {
         validate(properties);
+        INTERRUPTED_DURING_SYSTEMCTL.remove();
         Path probeRoot = Files.createTempDirectory(Path.of("/tmp"), "miniagent-bwrap-probe-");
         setOwnerOnly(probeRoot, true);
         Path input = Files.createDirectory(probeRoot.resolve("input"));
         Path control = Files.createDirectory(probeRoot.resolve("control"));
         Path seccomp = probeRoot.resolve("seccomp.bpf");
         String unit = "miniagent-sandbox-probe-" + UUID.randomUUID();
+        Captured captured = null;
         try {
             setOwnerOnly(input, true);
             setOwnerOnly(control, true);
@@ -103,7 +108,7 @@ public final class LinuxBubblewrapBackend {
             configureSafeEnvironment(builder, true);
             builder.redirectInput(seccomp.toFile());
             Process process = builder.start();
-            Captured captured = runAndCapture(process, unit, Duration.ofSeconds(20), 64 * 1024);
+            captured = runAndCapture(process, unit, Duration.ofSeconds(20), 64 * 1024);
             if (!captured.cleanupConfirmed()) throw new IOException("bubblewrap probe process cleanup is unconfirmed");
             if (captured.timedOut() || captured.outputLimitExceeded() || captured.exitCode() != 0)
                 throw new IOException("bubblewrap namespace/resource probe failed closed: " + bounded(captured.output(), 1000));
@@ -115,18 +120,36 @@ public final class LinuxBubblewrapBackend {
                 throw new IOException("bubblewrap probe failed and its transient service could not be confirmed stopped", failure);
             throw failure;
         } finally {
-            deleteProbeTree(probeRoot);
+            boolean restoreInterrupt = (captured != null && captured.cancelled()) || Thread.interrupted();
+            try { deleteProbeTree(probeRoot); }
+            finally {
+                if (Thread.interrupted() || INTERRUPTED_DURING_SYSTEMCTL.get()) restoreInterrupt = true;
+                INTERRUPTED_DURING_SYSTEMCTL.remove();
+                if (restoreInterrupt) Thread.currentThread().interrupt();
+            }
         }
     }
 
     /** Executes a generated command against a private source snapshot; there is no host-shell fallback. */
     public ExecutionResult execute(WorkspaceSandbox staging, String command, int timeoutSeconds,
                                    SandboxProperties properties, String executionId) throws IOException {
+        return execute(staging, command, timeoutSeconds, properties, executionId, () -> { });
+    }
+
+    /**
+     * Executes after runtime preflight and reports the exact boundary where the
+     * systemd-run launcher has been started. Failures before this point have not
+     * dispatched generated code and can be cleaned up without an unknown result.
+     */
+    public ExecutionResult execute(WorkspaceSandbox staging, String command, int timeoutSeconds,
+                                   SandboxProperties properties, String executionId,
+                                   Runnable markDispatched) throws IOException {
         requireSupportedPlatform();
         if (staging == null) throw new IOException("sandbox staging is required");
         if (command == null || command.isBlank() || command.length() > 16_000 || command.indexOf('\0') >= 0)
             throw new IOException("sandbox command must contain 1-16000 characters without NUL");
         if (timeoutSeconds < 1 || timeoutSeconds > 3600) throw new IOException("sandbox timeout is outside the supported range");
+        Objects.requireNonNull(markDispatched, "markDispatched");
         probe(properties);
         staging.writeControlScripts(command);
         Path seccomp = staging.runRoot().resolve("linux-seccomp-" + UUID.randomUUID() + ".bpf");
@@ -135,6 +158,7 @@ public final class LinuxBubblewrapBackend {
         Process process = null;
         boolean cleanup = false;
         Captured captured = null;
+        INTERRUPTED_DURING_SYSTEMCTL.remove();
         try {
             List<String> bwrapArgs = buildBubblewrapArguments(staging.staging(), staging.controlDirectory(), seccomp,
                     "/usr/bin/sh", "/control/entrypoint.sh", properties);
@@ -145,28 +169,37 @@ public final class LinuxBubblewrapBackend {
             configureSafeEnvironment(builder, true);
             builder.redirectInput(seccomp.toFile());
             process = builder.start();
+            markDispatched.run();
             captured = runAndCapture(process, "miniagent-sandbox-" + executionId,
                     Duration.ofSeconds(timeoutSeconds), properties.getHardOutputBytes());
             cleanup = captured.cleanupConfirmed();
             if (!cleanup) throw new IOException("sandbox process group cleanup is unconfirmed; execution result is not trusted");
             return new ExecutionResult(captured.exitCode(), boundedOutput(captured.output(), properties.getMaxOutputBytes()),
                     captured.outputTruncated() || captured.output().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > properties.getMaxOutputBytes(),
-                    captured.outputLimitExceeded(), captured.timedOut(), true);
+                    captured.outputLimitExceeded(), captured.timedOut(), captured.cancelled(), true);
         } finally {
-            if (process != null) {
-                String unit = "miniagent-sandbox-" + executionId;
-                if (process.isAlive()) {
-                    stopAndConfirmUnit(unit);
-                    process.destroyForcibly();
-                    try { process.waitFor(CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS); }
-                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            boolean restoreInterrupt = captured != null && captured.cancelled();
+            if (Thread.interrupted()) restoreInterrupt = true;
+            try {
+                if (process != null) {
+                    String unit = "miniagent-sandbox-" + executionId;
+                    if (process.isAlive()) {
+                        stopAndConfirmUnit(unit);
+                        process.destroyForcibly();
+                        try { process.waitFor(CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS); }
+                        catch (InterruptedException interrupted) { restoreInterrupt = true; }
+                    }
+                    cleanup = !process.isAlive() && waitForScopeGone(unit);
+                    if (!cleanup) throw new IOException("sandbox systemd service cleanup is unconfirmed");
                 }
-                cleanup = !process.isAlive() && waitForScopeGone(unit);
-                if (!cleanup) throw new IOException("sandbox systemd service cleanup is unconfirmed");
-            }
-            try { Files.deleteIfExists(seccomp); }
-            catch (IOException cleanupFailure) {
-                if (cleanup) throw cleanupFailure;
+                try { Files.deleteIfExists(seccomp); }
+                catch (IOException cleanupFailure) {
+                    if (cleanup) throw cleanupFailure;
+                }
+            } finally {
+                if (Thread.interrupted() || INTERRUPTED_DURING_SYSTEMCTL.get()) restoreInterrupt = true;
+                INTERRUPTED_DURING_SYSTEMCTL.remove();
+                if (restoreInterrupt) Thread.currentThread().interrupt();
             }
         }
     }
@@ -357,6 +390,7 @@ public final class LinuxBubblewrapBackend {
         CompletableFuture<String> stdout = CompletableFuture.supplyAsync(() -> readBounded(process.getInputStream(), capturedBytes, hardBytes, overflow, killing, unit));
         CompletableFuture<String> stderr = CompletableFuture.supplyAsync(() -> readBounded(process.getErrorStream(), capturedBytes, hardBytes, overflow, killing, unit));
         boolean timedOut = false;
+        boolean cancelled = false;
         try {
             if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
                 timedOut = true;
@@ -367,10 +401,17 @@ public final class LinuxBubblewrapBackend {
                 process.destroyForcibly();
                 process.waitFor(CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS);
             }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
+        } catch (InterruptedException ignored) {
+            // InterruptedException clears the flag. Keep it clear until we have stopped the
+            // systemd scope, drained its pipes, and verified the cgroup is empty; restoring it
+            // here would make every cleanup wait immediately abort and strand staging data.
+            cancelled = true;
             stopAndConfirmUnit(unit);
-            throw new IOException("sandbox execution was interrupted", interrupted);
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                try { process.waitFor(CLEANUP_WAIT_SECONDS, TimeUnit.SECONDS); }
+                catch (InterruptedException repeatedCancellation) { cancelled = true; }
+            }
         }
         boolean launcherExited = !process.isAlive();
         boolean scopeGone = waitForScopeGone(unit);
@@ -389,7 +430,7 @@ public final class LinuxBubblewrapBackend {
         String out = join(stdout);
         String err = join(stderr);
         String combined = out.isBlank() ? err : err.isBlank() ? out : out + "\n[stderr]\n" + err;
-        return new Captured(exitCode, combined, timedOut, overflow.get(), cleanupConfirmed(launcherExited, scopeGone),
+        return new Captured(exitCode, combined, timedOut, cancelled, overflow.get(), cleanupConfirmed(launcherExited, scopeGone),
                 combined.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > Math.max(0, hardBytes - 1024));
     }
 
@@ -496,8 +537,9 @@ public final class LinuxBubblewrapBackend {
         if (executable == null || !executable.isAbsolute()) return new ControlReply(-1, "invalid systemctl path");
         List<String> command = new ArrayList<>(List.of(executable.toString(), "--user", "--no-pager", "--no-ask-password"));
         command.addAll(List.of(args));
+        Process process = null;
         try {
-            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            process = new ProcessBuilder(command).redirectErrorStream(true).start();
             if (!process.waitFor(3, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(1, TimeUnit.SECONDS);
@@ -505,6 +547,14 @@ public final class LinuxBubblewrapBackend {
             }
             byte[] bytes = process.getInputStream().readNBytes(16 * 1024);
             return new ControlReply(process.exitValue(), new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (InterruptedException interrupted) {
+            INTERRUPTED_DURING_SYSTEMCTL.set(true);
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+                try { process.waitFor(1, TimeUnit.SECONDS); }
+                catch (InterruptedException repeated) { INTERRUPTED_DURING_SYSTEMCTL.set(true); }
+            }
+            return new ControlReply(-1, "systemctl interrupted");
         } catch (Exception unavailable) { return new ControlReply(-1, "systemctl unavailable"); }
     }
 
@@ -635,7 +685,7 @@ public final class LinuxBubblewrapBackend {
     }
 
     private record Insn(int code, int jt, int jf, int k) { }
-    private record Captured(int exitCode, String output, boolean timedOut,
+    private record Captured(int exitCode, String output, boolean timedOut, boolean cancelled,
                             boolean outputLimitExceeded, boolean cleanupConfirmed,
                             boolean outputTruncated) { }
 

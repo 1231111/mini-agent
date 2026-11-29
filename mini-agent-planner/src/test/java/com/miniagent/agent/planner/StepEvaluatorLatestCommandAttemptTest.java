@@ -75,16 +75,16 @@ class StepEvaluatorLatestCommandAttemptTest {
     }
 
     @Test
-    void onlySignedAndCleanedSandboxTimeoutIsSafeToRetry(@TempDir Path data) throws Exception {
+    void onlySignedAndCleanedSandboxTimeoutIsRecoverable(@TempDir Path data) throws Exception {
         withSandbox(data, (executor, runtime, workspace) -> {
             runtime.timedOut = true;
             ToolResult timedOut = run(executor, workspace);
 
             assertThat(timedOut.status()).isEqualTo(ToolStatus.TIMEOUT);
-            assertThat(executor.verifySafeRetryReceipt(timedOut.legacyText(), COMMAND)).isTrue();
+            assertThat(executor.verifyRecoverableFailureReceipt(timedOut.legacyText(), COMMAND)).isTrue();
             assertThat(executor.verifyCurrentReceipt(timedOut.legacyText(), COMMAND)).isFalse();
             String tampered = timedOut.legacyText().replace("\"cleanupConfirmed\":true", "\"cleanupConfirmed\":false");
-            assertThat(executor.verifySafeRetryReceipt(tampered, COMMAND)).isFalse();
+            assertThat(executor.verifyRecoverableFailureReceipt(tampered, COMMAND)).isFalse();
         });
     }
 

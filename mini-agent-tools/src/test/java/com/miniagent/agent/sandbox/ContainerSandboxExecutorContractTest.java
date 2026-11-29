@@ -69,6 +69,109 @@ class ContainerSandboxExecutorContractTest {
         Files.writeString(workspace.resolve("main.py"), "print('later version')\n");
         assertThat(executor.verifyCurrentReceipt(result.legacyText(), "python3 -m unittest")).isFalse();
     }
+
+    @Test void confirmedNativeCancellationProducesTerminalReceiptWithoutRecoveryAuthorization() throws Exception {
+        SandboxProperties nativeProperties = new SandboxProperties() {
+            @Override public List<String> validationErrors() { return List.of(); }
+            @Override public void requireValid() { }
+        };
+        nativeProperties.setMode("linux-bwrap");
+        nativeProperties.setReceiptSigningKey("stable-test-signing-key-with-at-least-32-characters");
+        LinuxBubblewrapBackend cancelledBackend = new LinuxBubblewrapBackend("Linux", "amd64",
+                Path.of("/usr/bin/bwrap"), Path.of("/usr/bin/systemd-run"), Path.of("/usr/bin/systemctl")) {
+            @Override public void probe(SandboxProperties ignored) { }
+            @Override public ExecutionResult execute(WorkspaceSandbox staging, String command, int timeoutSeconds,
+                                                     SandboxProperties ignored, String executionId,
+                                                     Runnable markDispatched) {
+                markDispatched.run();
+                return new ExecutionResult(143, "cancelled by test", false, false, false, true, true);
+            }
+        };
+        SandboxRunJournal journal = new SandboxRunJournal(nativeProperties, null, java.time.Clock.systemUTC());
+        ContainerSandboxExecutor executor = new ContainerSandboxExecutor(nativeProperties, null, journal, cancelledBackend);
+
+        ToolResult result = executor.execute(params("sleep 30"), workspace);
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(executor.verifyRecoverableFailureReceipt(result.legacyText(), "sleep 30")).as(result.legacyText()).isFalse();
+        var receipt = JSON.readTree(result.legacyText());
+        assertThat(receipt.path("status").asText()).isEqualTo("cancelled");
+        assertThat(receipt.path("errorCode").asText()).isEqualTo("CANCELLED");
+        assertThat(receipt.path("cancelled").asBoolean()).isTrue();
+        assertThat(receipt.path("cleanupConfirmed").asBoolean()).isTrue();
+        assertThat(receipt.path("sourceUnchanged").asBoolean()).isTrue();
+        // Cancellation is safe to feed into the planner's verified recovery path,
+        // but is never advertised as a blind/direct tool replay.
+        assertThat(receipt.path("retriable").asBoolean()).isFalse();
+        assertThat(receipt.path("oomKilled").asBoolean()).isFalse();
+        assertThat(journal.isBlocked()).isFalse();
+        assertThat(Files.exists(data.resolve("sandbox-runs").resolve(
+                receipt.path("executionId").asText() + ".json"))).isFalse();
+    }
+
+    @Test void preflightCancellationIsCleanedWithoutClaimingCommandDispatch() throws Exception {
+        SandboxProperties nativeProperties = new SandboxProperties() {
+            @Override public List<String> validationErrors() { return List.of(); }
+            @Override public void requireValid() { }
+        };
+        nativeProperties.setMode("linux-bwrap");
+        nativeProperties.setReceiptSigningKey("stable-test-signing-key-with-at-least-32-characters");
+        LinuxBubblewrapBackend cancelledProbe = new LinuxBubblewrapBackend("Linux", "amd64",
+                Path.of("/usr/bin/bwrap"), Path.of("/usr/bin/systemd-run"), Path.of("/usr/bin/systemctl")) {
+            @Override public void probe(SandboxProperties ignored) throws IOException {
+                Thread.currentThread().interrupt();
+                throw new IOException("preflight interrupted");
+            }
+        };
+        SandboxRunJournal journal = new SandboxRunJournal(nativeProperties, null, java.time.Clock.systemUTC());
+        ContainerSandboxExecutor executor = new ContainerSandboxExecutor(nativeProperties, null, journal, cancelledProbe);
+
+        ToolResult result = executor.execute(params("sleep 30"), workspace);
+
+        assertThat(result.errorCode()).isEqualTo(ToolErrorCode.CANCELLED);
+        var receipt = JSON.readTree(result.legacyText());
+        assertThat(receipt.path("status").asText()).isEqualTo("cancelled");
+        assertThat(receipt.path("cancelled").asBoolean()).isTrue();
+        assertThat(receipt.path("dispatched").asBoolean()).isFalse();
+        assertThat(receipt.path("cleanupConfirmed").asBoolean()).isTrue();
+        assertThat(journal.isBlocked()).isFalse();
+        assertThat(Files.exists(data.resolve("sandbox-staging/run-" + receipt.path("executionId").asText()))).isFalse();
+        assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    }
+
+    @Test void journalFailureAfterKnownExecutionClearsTheRetryClaim() throws Exception {
+        SandboxProperties nativeProperties = new SandboxProperties() {
+            @Override public List<String> validationErrors() { return List.of(); }
+            @Override public void requireValid() { }
+        };
+        nativeProperties.setMode("linux-bwrap");
+        nativeProperties.setReceiptSigningKey("stable-test-signing-key-with-at-least-32-characters");
+        LinuxBubblewrapBackend failedBackend = new LinuxBubblewrapBackend("Linux", "amd64",
+                Path.of("/usr/bin/bwrap"), Path.of("/usr/bin/systemd-run"), Path.of("/usr/bin/systemctl")) {
+            @Override public void probe(SandboxProperties ignored) { }
+            @Override public ExecutionResult execute(WorkspaceSandbox staging, String command, int timeoutSeconds,
+                                                     SandboxProperties ignored, String executionId,
+                                                     Runnable markDispatched) {
+                markDispatched.run();
+                return new ExecutionResult(143, "cancelled by test", false, false, false, true, true);
+            }
+        };
+        SandboxRunJournal journal = new SandboxRunJournal(nativeProperties, null, java.time.Clock.systemUTC()) {
+            @Override public synchronized void complete(String id, boolean cleanupConfirmed) throws IOException {
+                throw new IOException("simulated journal persistence failure");
+            }
+        };
+        ContainerSandboxExecutor executor = new ContainerSandboxExecutor(nativeProperties, null, journal, failedBackend);
+
+        ToolResult result = executor.execute(params("sleep 30"), workspace);
+
+        var receipt = JSON.readTree(result.legacyText());
+        assertThat(receipt.path("cleanupConfirmed").asBoolean()).isFalse();
+        assertThat(receipt.path("errorCode").asText()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(receipt.path("retriable").asBoolean()).isFalse();
+        assertThat(executor.verifyRecoverableFailureReceipt(result.legacyText(), "sleep 30")).isFalse();
+    }
+
     @Test void durableReservationAndSourceHashExistBeforeTheContainerCanBeCreated() throws Exception {
         var runtime = new FakeRuntime();
         runtime.onCreate = input -> {

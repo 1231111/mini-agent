@@ -88,6 +88,38 @@ class SandboxRunJournalTest {
     }
 
     @Test
+    void scheduledReaperPublishesLastSuccessfulScanWithoutStoringFilesystemDetails() throws Exception {
+        Instant now = Instant.parse("2026-11-29T10:00:00Z");
+        SandboxRunJournal journal = new SandboxRunJournal(properties, new FakeRuntime(),
+                Clock.fixed(now, ZoneOffset.UTC));
+
+        journal.scheduledReap();
+
+        assertThat(journal.isBlocked()).isFalse();
+        assertThat(journal.reaperStatus().lastAttemptAt()).isEqualTo(now);
+        assertThat(journal.reaperStatus().lastSuccessfulAt()).isEqualTo(now);
+        assertThat(journal.reaperStatus().lastFailedAt()).isNull();
+        assertThat(journal.reaperStatus().lastFailureReason()).isEqualTo("not_checked");
+    }
+
+    @Test
+    void scheduledReaperPublishesBoundedFailureCodeAndKeepsDispatchBlocked() throws Exception {
+        Instant now = Instant.parse("2026-11-29T10:00:00Z");
+        SandboxRunJournal journal = new SandboxRunJournal(properties, new FakeRuntime(),
+                Clock.fixed(now, ZoneOffset.UTC));
+        Files.writeString(journal.directory().resolve("corrupt-path-secret.json"), "not-json");
+
+        journal.scheduledReap();
+
+        assertThat(journal.isBlocked()).isTrue();
+        assertThat(journal.reaperStatus().lastAttemptAt()).isEqualTo(now);
+        assertThat(journal.reaperStatus().lastSuccessfulAt()).isNull();
+        assertThat(journal.reaperStatus().lastFailedAt()).isEqualTo(now);
+        assertThat(journal.reaperStatus().lastFailureReason()).isEqualTo("reconciliation_io_failure");
+        assertThat(journal.reaperStatus().lastFailureReason()).doesNotContain("corrupt-path-secret");
+    }
+
+    @Test
     void competingReaperLockDefersCleanupAndTemporarilyBlocksNewWork() throws Exception {
         FakeRuntime runtime = new FakeRuntime();
         SandboxRunJournal journal = new SandboxRunJournal(properties, runtime, fixedClock(3_000_000));
