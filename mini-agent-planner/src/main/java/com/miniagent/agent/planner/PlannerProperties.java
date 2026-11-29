@@ -15,6 +15,11 @@ public class PlannerProperties {
     static final int MAX_REPLAN_RETRIES_LIMIT = 4;
 
     private boolean enabled = true;
+    /** Configured true for deployed agents; legacy callers may explicitly opt into source grounding. */
+    private boolean sourceEvidenceRequired;
+
+    public boolean isSourceEvidenceRequired() { return sourceEvidenceRequired; }
+    public void setSourceEvidenceRequired(boolean value) { sourceEvidenceRequired = value; }
 
     /** 默认/自动/只读模式也由模型按执行依赖选择 DAG；不改变任何工具授权。 */
     private boolean autoPlanning = true;

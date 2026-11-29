@@ -291,7 +291,7 @@ class PlanningLoopResumeRecoveryTest {
     }
 
     @Test
-    void explicitContinueActuallyReplansCancelledDependencyInsteadOfReturningDependencyFailed() {
+    void recoveryClarificationPreservesAcceptedReceiptsAndUnfinishedObligations() {
         String sessionId = "s_resume_cancelled_dependency";
         String executionId = "exec_resume_cancelled_dependency";
         Goal originalGoal = new Goal("goal", "制作页面并运行验收测试", "", "code",
@@ -332,25 +332,27 @@ class PlanningLoopResumeRecoveryTest {
                 recovery, mock(TodoStateProjector.class), mock(NodeExecutor.class),
                 new PlannerMetrics(), lock, mock(ToolSuccessStats.class));
 
-        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(mock(ChatModel.class), "", "继续", null,
+        ChatModel recoveryChat = mock(ChatModel.class);
+        RecoveryTestModels.replan(recoveryChat);
+        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(recoveryChat, "", "继续", null,
                 List.of(), TaskPlan.of(originalGoal.objective()), sessionId, "fence", executionId,
                 null, PlanningRoute.resume("state", "RESUME_CURRENT_GRAPH"));
 
         assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.BLOCKED_ON_HUMAN);
-        assertThat(outcome.reason()).isEqualTo("INTENT_NEEDS_CLARIFICATION");
+        assertThat(outcome.reason()).isEqualTo("RECOVERY_ANALYSIS_BLOCKED");
         verify(compiler, times(1)).compileWithCorrection(any(ChatModel.class), anyString(),
                 any(TaskPlan.class), anyString(), anyList(), any(TaskGraph.class));
         StateSnapshot resumed = stateStore.get(sessionId).orElseThrow();
-        assertThat(resumed.recoveryCount()).isEqualTo(4);
-        assertThat(resumed.graph()).isEqualTo(clarification.graph());
-        assertThat(resumed.execution().get(PlanningLoop.RECOVERY_CLARIFICATION).toString())
-                .contains("done", "SUCCESS");
-        assertThat(stateStore.events(sessionId))
-                .anySatisfy(event -> {
-                    assertThat(event.type()).isEqualTo(DomainEventType.RECOVERY_APPLIED);
-                    assertThat(event.payload()).containsEntry("explicitUserResume", true)
-                            .containsEntry("kind", FailureKind.DEPENDENCY_FAILED.name());
-                });
+        assertThat(resumed.recoveryCount()).isEqualTo(3);
+        assertThat(resumed.graph().byId("done")).isEqualTo(snapshot.graph().byId("done"));
+        assertThat(resumed.graph().byId("blocked")).isEqualTo(snapshot.graph().byId("blocked"));
+        assertThat(resumed.graph().byId("cancelled").status()).isEqualTo(TaskNodeStatus.AWAITING_CONFIRM);
+        assertThat(resumed.graph().byId("cancelled").lastError()).contains(question);
+        assertThat(resumed.graph().byId("cancelled").doneWhen())
+                .isEqualTo(snapshot.graph().byId("cancelled").doneWhen());
+        assertThat(resumed.execution()).containsKey(PlanningLoop.EXECUTION_HUMAN_WAIT);
+        assertThat(stateStore.events(sessionId)).noneSatisfy(event ->
+                assertThat(event.type()).isEqualTo(DomainEventType.RECOVERY_APPLIED));
         assertThat(outcome.reason()).isNotEqualTo("DEPENDENCY_FAILED");
     }
 

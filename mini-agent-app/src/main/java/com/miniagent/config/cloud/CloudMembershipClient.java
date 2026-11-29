@@ -58,6 +58,11 @@ public class CloudMembershipClient {
      */
     @Autowired
     private UserRepository users;
+    @Autowired private CloudAccountIdentity identities;
+    @Value("${agent.auth.cloud.admin-key:}")
+    private String adminKey = "";
+    @Value("${agent.auth.cloud.billing-key:}")
+    private String billingKey = "";
     private final RestClient client;
 
     public CloudMembershipClient(
@@ -105,6 +110,88 @@ public class CloudMembershipClient {
     public boolean available() {
         return !baseUrl.isEmpty() && !internalKey.isEmpty();
     }
+
+    /** A configured but broken account service must not look like desktop BYOK mode. */
+    public boolean configured() { return !baseUrl.isEmpty(); }
+
+    public EntitlementView entitlementForLocalUser(Long localUserId) {
+        var identity = identities.resolve(localUserId);
+        return call("GET", "/api/membership/entitlement?userId=" + identity.accountUserId(), null,
+                new TypeReference<Envelope<EntitlementView>>() {}, identity.agentToken());
+    }
+
+    public void updateQuotaForLocalUser(Long localUserId, Long override) {
+        // The caller already locks this same users row in shared-database mode.
+        if (identities.sharedDatabase()) return;
+        var identity = identities.resolve(localUserId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("userId", identity.accountUserId());
+        body.put("dailyTokenLimitOverride", override);
+        // This is a trusted server administration call, never a device-token request.
+        call("POST", "/api/membership/admin/user-quota", body,
+                new TypeReference<Envelope<Object>>() {}, null);
+    }
+
+    public BudgetReceipt reserveBudget(Long localUserId,String requestId,long tokens) {
+        var identity=identities.resolve(localUserId);
+        return budgetCall("reserve",identity,requestId,Map.of("tokens",tokens));
+    }
+
+    public BudgetReceipt settleBudget(Long localUserId,String requestId,long actualTokens) {
+        var identity=identities.resolve(localUserId);
+        return budgetCall("settle",identity,requestId,Map.of("actualTokens",actualTokens));
+    }
+
+    public BudgetReceipt releaseBudget(Long localUserId,String requestId,boolean uncertain) {
+        var identity=identities.resolve(localUserId);
+        return budgetCall("release",identity,requestId,Map.of("uncertain",uncertain));
+    }
+
+    /** Retry against the immutable account owner saved before provider dispatch. */
+    public BudgetReceipt settleBudgetForAccount(long accountUserId,String requestId,long actualTokens) {
+        return budgetCall("settle",new CloudAccountIdentity.Identity(0,accountUserId,null),requestId,
+                Map.of("actualTokens",actualTokens));
+    }
+    public BudgetReceipt releaseBudgetForAccount(long accountUserId,String requestId,boolean uncertain) {
+        return budgetCall("release",new CloudAccountIdentity.Identity(0,accountUserId,null),requestId,
+                Map.of("uncertain",uncertain));
+    }
+
+    private BudgetReceipt budgetCall(String operation,CloudAccountIdentity.Identity identity,
+                                     String requestId,Map<String,Object> values) {
+        Map<String,Object> body=new LinkedHashMap<>(values);
+        body.put("userId",identity.accountUserId());body.put("requestId",requestId);
+        return call("POST","/api/membership/token-budget/"+operation,body,
+                new TypeReference<Envelope<BudgetReceipt>>() {},null);
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record BudgetReceipt(String requestId,String status,long reservedTokens,long actualTokens) {}
+
+    public Object reconcileBudget(Long localUserId,String requestId,long actualTokens,
+                                  String actor,String reason) {
+        var identity=identities.resolve(localUserId);
+        return call("POST","/api/membership/admin/token-budget/reconcile",Map.of(
+                "userId",identity.accountUserId(),"requestId",requestId,"actualTokens",actualTokens,
+                "actor",actor,"reason",reason),new TypeReference<Envelope<Object>>() {},null);
+    }
+
+    public List<BudgetReservationView> pendingBudgetReservations(Long localUserId) {
+        var identity=identities.resolve(localUserId);
+        return call("GET","/api/membership/admin/token-budget/pending?userId="+identity.accountUserId(),null,
+                new TypeReference<Envelope<List<BudgetReservationView>>>() {},null);
+    }
+
+    public List<Object> budgetAudit(Long localUserId,String requestId) {
+        var identity=identities.resolve(localUserId);
+        return call("GET","/api/membership/admin/token-budget/audit?userId="+identity.accountUserId()
+                +"&requestId="+java.net.URLEncoder.encode(requestId,StandardCharsets.UTF_8),null,
+                new TypeReference<Envelope<List<Object>>>() {},null);
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record BudgetReservationView(Long userId,String requestId,String status,long reservedTokens,
+            long actualTokens,java.time.LocalDate usageDay,java.time.LocalDateTime createdAt,long ageSeconds) {}
 
     // ==================== 对外的三个能力 ====================
 
@@ -169,14 +256,18 @@ public class CloudMembershipClient {
 
     /** Report one idempotent model-call usage event from the durable outbox. */
     public void reportUsage(String eventId, long userId, long inputTokens, long outputTokens, int llmCalls) {
+        reportUsage(eventId,userId,inputTokens,outputTokens,llmCalls,false);
+    }
+
+    public void reportUsage(String eventId,long userId,long inputTokens,long outputTokens,int llmCalls,boolean budgeted) {
         Map<String, Object> body = new LinkedHashMap<>();
         if (eventId != null && !eventId.isBlank()) body.put("eventId", eventId);
         body.put("userId", userId);
         body.put("inputTokens", inputTokens);
         body.put("outputTokens", outputTokens);
         body.put("llmCalls", llmCalls);
-        call("POST", "/api/membership/usage", body, new TypeReference<Envelope<Void>>() {
-        });
+        body.put("budgeted",budgeted);
+        call("POST", "/api/membership/usage", body, new TypeReference<Envelope<Void>>() {},null);
     }
 
     /**
@@ -189,8 +280,10 @@ public class CloudMembershipClient {
      * 调用方必须自己决定是否吞掉 —— 记账失败不该让对话失败。</p>
      */
     public void reportCallUsage(Map<String, Object> body) {
-        call("POST", "/api/membership/usage/calls/record", body, new TypeReference<Envelope<Void>>() {
-        });
+        var identity=identities.resolve(((Number)body.get("userId")).longValue());
+        Map<String,Object> cloudBody=new LinkedHashMap<>(body);
+        cloudBody.put("userId",identity.accountUserId());
+        call("POST", "/api/membership/usage/calls/record", cloudBody, new TypeReference<Envelope<Void>>() {},null);
     }
 
     /**
@@ -216,6 +309,11 @@ public class CloudMembershipClient {
     // ==================== 传输与解包 ====================
 
     private <T> T call(String method, String path, Object body, TypeReference<Envelope<T>> type) {
+        return call(method, path, body, type, currentAgentToken());
+    }
+
+    private <T> T call(String method, String path, Object body, TypeReference<Envelope<T>> type,
+                       String agentToken) {
         if (!available()) {
             // 区分两种"不可用"：没配地址是部署没做，配了地址没配密钥是配漏了一项。
             // 合成一句话会让运维去改错地方。
@@ -231,9 +329,21 @@ public class CloudMembershipClient {
             RestClient.RequestBodySpec spec = client.method(org.springframework.http.HttpMethod.valueOf(method))
                     .uri(baseUrl + path)
                     .header(HEADER_INTERNAL_KEY, internalKey);
+            if (path.startsWith("/api/membership/admin/")) {
+                if (adminKey == null || adminKey.isBlank()) throw new IllegalStateException("未配置独立账号服务管理凭证");
+                spec=spec.header("X-Account-Admin-Key",adminKey);
+            }
+            if (path.startsWith("/api/membership/token-budget/")) {
+                if (billingKey == null || billingKey.isBlank()) throw new IllegalStateException("未配置独立账号服务计费凭证");
+                spec=spec.header("X-Account-Billing-Key",billingKey);
+            }
+            if (path.equals("/api/membership/usage/calls/record") || (path.equals("/api/membership/usage") && body instanceof Map<?,?> usage
+                    && Boolean.TRUE.equals(usage.get("budgeted")))) {
+                if(billingKey==null || billingKey.isBlank())throw new IllegalStateException("未配置可信计费凭证");
+                spec=spec.header("X-Account-Billing-Key",billingKey);
+            }
             // 有客户机令牌就带上：它绑定了 userId，服务端据此拒绝写别人的数据。
             // 异步线程上没有当前用户，此时只带全局密钥（过渡期仍可用）。
-            String agentToken = currentAgentToken();
             if (agentToken != null) spec = spec.header(HEADER_AGENT_TOKEN, agentToken);
             raw = ("POST".equals(method)
                     ? spec.contentType(MediaType.APPLICATION_JSON).body(body)

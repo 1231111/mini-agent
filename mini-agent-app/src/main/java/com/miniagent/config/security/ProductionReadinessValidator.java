@@ -14,6 +14,11 @@ import java.util.Base64;
 import java.util.List;
 import java.net.URI;
 import java.time.ZoneId;
+import com.miniagent.agent.mcp.McpProperties;
+import com.miniagent.agent.permission.ToolRiskPolicy;
+import com.miniagent.agent.sandbox.SandboxProperties;
+import com.miniagent.agent.sandbox.SandboxRuntimeProbe;
+import org.springframework.boot.context.properties.bind.Binder;
 
 /** Fails fast when a production process would otherwise start insecurely. */
 @Component
@@ -23,6 +28,12 @@ public class ProductionReadinessValidator {
 
     @Autowired
     private Environment environment;
+
+    @Autowired
+    private SandboxProperties sandboxProperties;
+
+    @Autowired
+    private SandboxRuntimeProbe sandboxRuntimeProbe;
 
     @PostConstruct
     void validate() {
@@ -48,11 +59,13 @@ public class ProductionReadinessValidator {
         validateEncryptionKey(encryptionKey, errors);
         validateJwtSecret(errors);
         requireProductionSecret("agent.account.cloud.internal-key", "ACCOUNT_INTERNAL_KEY", 32, errors);
+        validateAccountBudgetKeys(errors);
         if (environment.getProperty(
                 "agent.auth.cloud.membership.simulated-payment-enabled", Boolean.class, false)) {
             errors.add("simulated membership payment must remain disabled in production");
         }
         validateIndependentJudge(errors);
+        validateJudgeContext(environment, errors);
         validateStreamingTimeouts(environment, errors);
         boolean antivirusRequired = environment.getProperty(
                 "file.upload.antivirus.required", Boolean.class, false);
@@ -132,6 +145,37 @@ public class ProductionReadinessValidator {
                     + "(agent.tools.exec-policy must be block)");
         }
         validateProcessEnvironmentPassthrough(errors);
+        validateSandbox(environment, errors);
+        if (sandboxProperties.enabled() && errors.stream().noneMatch(error -> error.startsWith("sandbox "))) {
+            try {
+                sandboxRuntimeProbe.verifyAvailable();
+            } catch (Exception unavailable) {
+                errors.add("sandbox runtime readiness failed: " + unavailable.getMessage());
+            }
+        }
+        if (!environment.getProperty("agent.planner.source-evidence-required", Boolean.class, true)) {
+            errors.add("research source evidence must be required in production");
+        }
+        if (environment.getProperty("agent.tools.local-filesystem-access", Boolean.class, false)) {
+            errors.add("host filesystem access must be disabled in production");
+        }
+        var alwaysHumanTools = ToolRiskPolicy.parse(environment.getProperty(
+                "agent.permissions.always-human-tools", ToolRiskPolicy.DEFAULT_HUMAN_TOOLS));
+        if (!alwaysHumanTools.containsAll(ToolRiskPolicy.parse(ToolRiskPolicy.DEFAULT_HUMAN_TOOLS))) {
+            errors.add("high-impact tools must require fresh human approval in production");
+        }
+        McpProperties mcp = Binder.get(environment).bind("agent.mcp", McpProperties.class)
+                .orElseGet(McpProperties::new);
+        if (mcp.isEnabled()) {
+            for (McpProperties.Server server : mcp.getServers()) {
+                if (!server.getAllowedTools().isEmpty() && !server.hasOwnerBinding()) {
+                    errors.add("MCP server " + server.getId() + " must declare its authenticated tenant and user owner");
+                }
+            }
+        }
+        if (StringUtils.isNotBlank(environment.getProperty("agent.tools.allowed-read-roots", ""))) {
+            errors.add("global additional file roots are forbidden in production; use owner workspaces");
+        }
         if (environment.getProperty("agent.tools.allow-absolute-write", Boolean.class, false)) {
             errors.add("absolute file writes must be disabled in production");
         }
@@ -153,6 +197,7 @@ public class ProductionReadinessValidator {
         if (!environment.getProperty("agent.browser.headless", Boolean.class, false)) {
             errors.add("the production browser must run headless");
         }
+        validateBrowserEgress(environment, errors);
         try {
             ZoneId.of(environment.getProperty("agent.quota.zone-id", ""));
         } catch (Exception e) {
@@ -161,6 +206,47 @@ public class ProductionReadinessValidator {
         if (!errors.isEmpty()) {
             throw new IllegalStateException("Production readiness validation failed: "
                     + String.join("; ", errors));
+        }
+    }
+
+    static void validateSandbox(Environment environment, List<String> errors) {
+        var sandbox = Binder.get(environment).bind("agent.tools.sandbox",
+                com.miniagent.agent.sandbox.SandboxProperties.class)
+                .orElseGet(com.miniagent.agent.sandbox.SandboxProperties::new);
+        errors.addAll(sandbox.validationErrors());
+        if (sandbox.isTestOnlyMode()) errors.add("sandbox test mode is forbidden in production");
+        if (sandbox.isLinuxBubblewrapMode()) {
+            errors.add("sandbox linux-bwrap remains experimental until adversarial Linux host acceptance is recorded");
+        }
+    }
+
+    static void validateBrowserEgress(Environment environment, List<String> errors) {
+        if (!environment.getProperty("agent.browser.egress-proxy-required", Boolean.class, false)) {
+            errors.add("the production browser must require a controlled egress proxy");
+        }
+        try {
+            URI proxy = URI.create(environment.getProperty("agent.browser.egress-proxy", "").trim());
+            if (!"http".equalsIgnoreCase(proxy.getScheme()) || proxy.getHost() == null
+                    || proxy.getPort() < 1 || proxy.getPort() > 65535 || proxy.getRawUserInfo() != null
+                    || proxy.getRawQuery() != null || proxy.getRawFragment() != null
+                    || (proxy.getRawPath() != null && !proxy.getRawPath().isEmpty() && !"/".equals(proxy.getRawPath()))) {
+                throw new IllegalArgumentException("invalid egress proxy");
+            }
+        } catch (RuntimeException invalid) {
+            errors.add("agent.browser.egress-proxy must be an explicit HTTP proxy URL with host and port, without credentials or path");
+        }
+    }
+
+    void validateAccountBudgetKeys(List<String> errors) {
+        if (StringUtils.isBlank(environment.getProperty("agent.auth.cloud.base-url", ""))) return;
+        String billing = requireProductionSecret("agent.auth.cloud.billing-key", "CLOUD_ACCOUNT_BILLING_KEY", 32, errors);
+        String admin = requireProductionSecret("agent.auth.cloud.admin-key", "CLOUD_ACCOUNT_ADMIN_KEY", 32, errors);
+        String internal = environment.getProperty("agent.auth.cloud.internal-key",
+                environment.getProperty("ACCOUNT_INTERNAL_KEY", ""));
+        if (StringUtils.isNotBlank(billing) && StringUtils.isNotBlank(admin) && billing.trim().equals(admin.trim())
+                || StringUtils.isNotBlank(internal) && (internal.trim().equals(StringUtils.trimToEmpty(billing))
+                    || internal.trim().equals(StringUtils.trimToEmpty(admin)))) {
+            errors.add("account internal, billing and administrator credentials must be distinct");
         }
     }
 
@@ -272,6 +358,20 @@ public class ProductionReadinessValidator {
      * startup error instead of allowing the runtime to silently fall back to
      * the execution model.
      */
+    static void validateJudgeContext(Environment environment, List<String> errors) {
+        String value = environment.getProperty("agent.planner.judge-context-window",
+                environment.getProperty("AGENT_JUDGE_CONTEXT_WINDOW", "")).trim();
+        int minimum = com.miniagent.agent.todo.LlmJudgeTodoValidator.minimumProductionContextWindow();
+        try {
+            if (value.isEmpty() || Integer.parseInt(value) < minimum) {
+                errors.add("AGENT_JUDGE_CONTEXT_WINDOW must explicitly declare the real independent judge context capacity"
+                        + " and be at least " + minimum + " (fixed prompt, message/output reserves and 8192 UTF-8 data bytes)");
+            }
+        } catch (NumberFormatException malformed) {
+            errors.add("AGENT_JUDGE_CONTEXT_WINDOW must be an integer matching the actual independent judge model capacity");
+        }
+    }
+
     private void validateIndependentJudge(List<String> errors) {
         if (!environment.getProperty("agent.planner.require-independent-judge", Boolean.class, false)) {
             return;

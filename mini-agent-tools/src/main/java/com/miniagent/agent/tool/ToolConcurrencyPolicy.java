@@ -3,6 +3,7 @@ package com.miniagent.agent.tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.impl.ExecCommandParams;
+import com.miniagent.agent.tool.impl.SandboxExecParams;
 import com.miniagent.agent.tool.impl.LyriaMusicParams;
 import com.miniagent.agent.tool.impl.MiniMaxMusicParams;
 import com.miniagent.agent.tool.impl.SongGenerateParams;
@@ -224,6 +225,10 @@ public final class ToolConcurrencyPolicy {
             "，命令进程可能仍在后台运行。先跑一条只读命令核验"
                     + "（如 tasklist / pgrep -a java），确认没有残留进程再重试，"
                     + "并把 timeout 参数调大（上限 " + ExecCommandParams.MAX_TIMEOUT_SECONDS + "s）", 0);
+    private static final ToolExecutionProfile SANDBOX = new ToolExecutionProfile(
+            SandboxExecParams.DEFAULT_TIMEOUT_SECONDS, SandboxExecParams.OUTER_MARGIN_SECONDS,
+            10, ToolConcurrencyScope.SESSION, "", "", ToolTimeoutRecovery.ABORT,
+            "，隔离worker清理状态需核验，禁止自动重放；原工作区没有容器写回", 0);
 
     /**
      * 云端异步任务档（{@code song_generate}）：不碰本地共享资源，无锁。
@@ -326,6 +331,7 @@ public final class ToolConcurrencyPolicy {
 
             // ── 参数化预算（内层预算随调用方声明变化） ──
             case EXEC_TOOL -> EXEC_WRITE;
+            case SandboxExecParams.TOOL_NAME -> SANDBOX;
 
             // ── 浏览器动作族（click / type / press / scroll / navigate） ──
             default -> name.startsWith("browser_") ? BROWSER : ToolExecutionProfile.DEFAULT;
@@ -355,6 +361,7 @@ public final class ToolConcurrencyPolicy {
      * {@code mvnw package} 不该共用同一个数。其余工具直接退回静态版。</p>
      */
     public static ToolExecutionProfile profileOf(String name, String argumentsJson) {
+        if (SandboxExecParams.TOOL_NAME.equals(name)) return SANDBOX.withBudget(SandboxExecParams.timeoutOf(argumentsJson));
         if (isExec(name)) {
             return (execReadOnly(argumentsJson) ? EXEC_READ : EXEC_WRITE)
                     .withBudget(ExecCommandParams.requestedTimeoutSecondsOf(argumentsJson));
@@ -488,7 +495,7 @@ public final class ToolConcurrencyPolicy {
             return ToolSideEffect.READ_ONLY;
         }
         if (Set.of("write_file", "edit_file", "undo_last_file_change", "todo", "memory", "skill_manage",
-                "browser_screenshot", "browser_clear_session").contains(name)) return ToolSideEffect.WRITE;
+                "browser_screenshot", "browser_clear_session", SandboxExecParams.TOOL_NAME).contains(name)) return ToolSideEffect.WRITE;
         return ToolSideEffect.EXTERNAL_WRITE;
     }
 

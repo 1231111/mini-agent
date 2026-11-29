@@ -35,6 +35,12 @@ public class AgentMemoryIndexOutboxEntity extends BaseMemoryEntity {
     @Column(name = "last_error", length = 1000)
     private String lastError;
 
+    @Column(name = "claim_token", length = 64)
+    private String claimToken;
+
+    @Column(name = "lease_until")
+    private LocalDateTime leaseUntil;
+
     public enum Operation { UPSERT, DELETE }
     public enum Status { PENDING, PROCESSING, DONE, FAILED }
 
@@ -51,4 +57,8 @@ public class AgentMemoryIndexOutboxEntity extends BaseMemoryEntity {
     public void setNextAttemptAt(LocalDateTime nextAttemptAt) { this.nextAttemptAt = nextAttemptAt; }
     public String getLastError() { return lastError; }
     public void setLastError(String lastError) { this.lastError = lastError; }
+    public String getClaimToken() { return claimToken; }
+    public void setClaimToken(String claimToken) { this.claimToken = claimToken; }
+    public LocalDateTime getLeaseUntil() { return leaseUntil; }
+    public void setLeaseUntil(LocalDateTime leaseUntil) { this.leaseUntil = leaseUntil; }
 }

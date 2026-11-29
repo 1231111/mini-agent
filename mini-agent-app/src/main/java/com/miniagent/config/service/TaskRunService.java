@@ -11,6 +11,8 @@ import com.miniagent.config.cloud.TokenEntitlementGate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -48,6 +50,12 @@ public class TaskRunService implements SessionLock {
     private int maxPerUser = 2;
     @Value("${agent.replica.run-lock-ttl-seconds:7200}")
     private long runLockTtlSeconds = 7200L;
+    @Value("${agent.task-run.orphan-reap-page-size:100}")
+    private int orphanReapPageSize = 100;
+    @Value("${agent.task-run.orphan-reap-max-pages:4}")
+    private int orphanReapMaxPages = 4;
+    /** Keyset cursor advances past live runs as well as recovered ones, so a busy first page cannot starve later runs. */
+    private long orphanScanAfterId;
     /** 仅 local 模式：本机用户正在运行的任务数 */
     private final ConcurrentHashMap<Long, AtomicInteger> localRunningCount = new ConcurrentHashMap<>();
     /** 仅 local 模式：会话 → fencing token。 */
@@ -80,27 +88,55 @@ public class TaskRunService implements SessionLock {
     }
 
     @PostConstruct
-    public void recoverOrphanedRuns() {
-        List<AgentTaskRun> running = repository.findByStatus(AgentTaskRun.Status.RUNNING);
-        if (running.isEmpty()) {
-            return;
-        }
-        LocalDateTime now = LocalDateTime.now();
+    @Scheduled(fixedDelayString = "${agent.task-run.orphan-reap-ms:30000}")
+    public synchronized void recoverOrphanedRuns() {
+        int pageSize = Math.max(1, Math.min(500, orphanReapPageSize));
+        int maximumPages = Math.max(1, Math.min(20, orphanReapMaxPages));
         int recovered = 0;
-        for (AgentTaskRun run : running) {
-            if (taskConcurrency != null
-                    && taskConcurrency.isSessionLocked(run.getSessionId())) {
-                continue;
+        for (int page = 0; page < maximumPages; page++) {
+            List<AgentTaskRun> running;
+            try {
+                running = repository.findStatusAfter(AgentTaskRun.Status.RUNNING,
+                        orphanScanAfterId, PageRequest.of(0, pageSize));
+            } catch (RuntimeException unavailable) {
+                log.warn("Orphan task-run scan deferred afterId={}", orphanScanAfterId, unavailable);
+                return;
             }
-            int updated = repository.finishIfRunning(run.getId(), AgentTaskRun.Status.RUNNING,
-                    AgentTaskRun.Status.INTERRUPTED, now,
-                    "Process restarted; previous run interrupted");
-            recovered += updated;
-            if (updated == 1) recordTerminalMetric(AgentTaskRun.Status.INTERRUPTED, run.getStartedAt(), now);
+            if (running.isEmpty()) {
+                orphanScanAfterId = 0;
+                break;
+            }
+            for (AgentTaskRun run : running) {
+                // Advance even when the lease is live/unknown or a write fails. A later sweep retries it.
+                orphanScanAfterId = run.getId();
+                try {
+                    if (orphanLeaseState(run.getSessionId()) != RedisTaskConcurrency.SessionLeaseState.ABSENT)
+                        continue;
+                    LocalDateTime now = LocalDateTime.now();
+                    int updated = repository.finishIfRunning(run.getId(), AgentTaskRun.Status.RUNNING,
+                            AgentTaskRun.Status.INTERRUPTED, now, "Execution lease expired; previous run interrupted");
+                    recovered += updated;
+                    if (updated == 1) recordTerminalMetric(AgentTaskRun.Status.INTERRUPTED, run.getStartedAt(), now);
+                } catch (RuntimeException unavailable) {
+                    // Never infer a lost lease from an unavailable authority store or database.
+                    log.warn("Orphan task-run recovery deferred runId={} session={}", run.getId(), run.getSessionId(), unavailable);
+                }
+            }
+            if (running.size() < pageSize) {
+                orphanScanAfterId = 0;
+                break;
+            }
         }
         if (recovered > 0) {
             log.warn("Recovered {} orphaned RUNNING task(s) as INTERRUPTED", recovered);
         }
+    }
+
+    private RedisTaskConcurrency.SessionLeaseState orphanLeaseState(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return RedisTaskConcurrency.SessionLeaseState.UNKNOWN;
+        if (taskConcurrency != null) return taskConcurrency.inspectSessionLease(sessionId);
+        return localSessionLocks.containsKey(sessionId)
+                ? RedisTaskConcurrency.SessionLeaseState.PRESENT : RedisTaskConcurrency.SessionLeaseState.ABSENT;
     }
 
     public StartResult tryStart(Long userId, String sessionId) {

@@ -31,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Component
 public class PlannerStateStore {
+    /** Trusted execution context, persisted before tool dispatch for crash recovery. */
+    public static final String ENV_WORKSPACE_ROOT = "workspaceRoot";
 
     /** 计划审批状态存放在 StateSnapshot.execution 的这个键下。 */
     public static final String EXECUTION_PLAN_APPROVAL = "planApproval";
@@ -331,7 +333,7 @@ public class PlannerStateStore {
         String k = key(sessionId);
         StateSnapshot snap = new StateSnapshot(
                 1L, k, executionId, goal, graph,
-                Map.of(), Map.of(), List.of(), 0, PlanRevision.initial("initial_compile"),
+                Map.of(), capturedEnvironment(), List.of(), 0, PlanRevision.initial("initial_compile"),
                 intent, source, degraded);
         DomainEvent ev = new DomainEvent(
                 "ev_" + UUID.randomUUID().toString().substring(0, 8),
@@ -347,6 +349,13 @@ public class PlannerStateStore {
             }
         }
         return snap;
+    }
+
+    private static Map<String, Object> capturedEnvironment() {
+        var root = com.miniagent.agent.tool.WorkspaceContext.getRootOverride();
+        if (root == null) return Map.of();
+        try { return Map.of(ENV_WORKSPACE_ROOT, root.toRealPath().toString()); }
+        catch (java.io.IOException invalid) { throw new IllegalStateException("Task workspace cannot be pinned", invalid); }
     }
 
     /**
@@ -430,6 +439,10 @@ public class PlannerStateStore {
                 && revision.parentPlanVersion() != cur.planVersion()) {
             throw new IllegalArgumentException("planRevision parent does not match current plan");
         }
+        Map<String, Object> environment = new java.util.LinkedHashMap<>(next.environment());
+        Object pinnedRoot = cur.environment().get(ENV_WORKSPACE_ROOT);
+        if (pinnedRoot != null) environment.put(ENV_WORKSPACE_ROOT, pinnedRoot);
+        else environment.putAll(capturedEnvironment());
         return new StateSnapshot(
                 cur.version() + 1,
                 sessionId,
@@ -437,7 +450,7 @@ public class PlannerStateStore {
                 next.goal() != null ? next.goal() : cur.goal(),
                 next.graph() != null ? next.graph() : cur.graph(),
                 next.execution(),
-                next.environment(),
+                environment,
                 next.knowledgeRefs(),
                 next.recoveryCount(), revision, next.intent(), next.compilationSource(), next.degraded());
     }

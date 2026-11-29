@@ -297,6 +297,7 @@ public class SubjectErasureService {
             chatMemory.evict(session);
             jdbc.update("DELETE FROM agent_events WHERE tenant_id=? AND session_id=?", tenantId, session);
             jdbc.update("DELETE FROM agent_trace_steps WHERE session_id=?", session);
+            jdbc.update("DELETE FROM agent_invocation_approvals WHERE session_id=?", session);
             jdbc.update("DELETE FROM chat_messages WHERE conversation_id=?", session);
             jdbc.update("DELETE FROM chat_tasks WHERE user_id=? AND session_id=?", userId, session);
         }

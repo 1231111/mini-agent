@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Optional;
 
 public interface AgentMemoryEntryRepository extends JpaRepository<AgentMemoryEntryEntity, Long> {
+    List<AgentMemoryEntryEntity> findTop500ByIdGreaterThanOrderByIdAsc(Long afterId);
 
     Optional<AgentMemoryEntryEntity> findByIdAndTenantId(Long id, String tenantId);
 

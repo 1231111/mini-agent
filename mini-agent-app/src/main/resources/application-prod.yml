@@ -25,15 +25,35 @@ spring:
         sslMode: VERIFY_IDENTITY
 
 agent:
+  replica:
+    # Active workers renew; crashed workers release authority within two minutes.
+    run-lock-ttl-seconds: ${AGENT_RUN_LOCK_TTL_SECONDS:120}
+  browser:
+    egress-proxy-required: true
+    egress-proxy: ${AGENT_BROWSER_EGRESS_PROXY:}
+    headless: true
+    evaluate-enabled: false
   tools:
+    local-filesystem-access: false
+    exec-policy: block
+    sandbox:
+      # Docker is retired. linux-bwrap is an experimental Linux-only opt-in and
+      # requires a successful live host probe; Windows/macOS remain unsupported.
+      mode: ${AGENT_SANDBOX_MODE:disabled}
+    allow-absolute-write: false
     # Direct routes negotiate a capability before exposing the full tool schema.
     # Planner-provided allowlists and ToolPipeline permissions remain authoritative.
     direct-route-dynamic-discovery: true
   planner:
+    source-evidence-required: true
     require-independent-judge: true
     judge-model-name: ${AGENT_JUDGE_MODEL_NAME:}
     judge-base-url: ${AGENT_JUDGE_BASE_URL:}
     judge-api-key: ${AGENT_JUDGE_API_KEY:}
+    # Required: the real independent judge model's context capacity. Startup checks
+    # reserve fixed instructions/framing/output plus 8 KiB serialized acceptance data.
+    # Runtime checks the full actual payload and asks to split it when it cannot fit.
+    judge-context-window: ${AGENT_JUDGE_CONTEXT_WINDOW:0}
 
 file:
   upload:

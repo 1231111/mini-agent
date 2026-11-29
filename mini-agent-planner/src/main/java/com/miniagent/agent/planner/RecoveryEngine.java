@@ -54,6 +54,14 @@ public class RecoveryEngine {
                 node == null ? "" : node.capability());
         FailureClass fc = mapClass(kind, node == null ? 0 : node.retryCount(),
                 policy, errorCode);
+        // A confirmed offline test/compile failure requires an actual source
+        // repair. Re-running the identical sandbox command cannot correct it.
+        // UNKNOWN, timeout and infrastructure failures retain their existing
+        // reconciliation/transient handling rather than being called safe to retry.
+        if ("sandbox_exec".equals(tool)
+                && (errorCode == ToolErrorCode.EXECUTION_FAILED || errorCode == ToolErrorCode.CONFLICT)) {
+            fc = FailureClass.REWRITE_GRAPH;
+        }
         String fix = switch (fc) {
             case LOCAL_REPAIR -> "修正参数/纠偏后重试同一工具";
             case REPLACE_TOOL -> "更换同类能力工具";
@@ -242,6 +250,14 @@ public class RecoveryEngine {
         if (node == null) {
             return Optional.empty();
         }
+        if (node.status() == TaskNodeStatus.SUCCESS || node.status() == TaskNodeStatus.CANCELLED
+                || dx.failureClass() == FailureClass.REWRITE_GRAPH
+                || dx.failureClass() == FailureClass.REVISE_GOAL) {
+            // These classes require a validated replacement graph. Resetting the
+            // same node used to claim a strategy change without changing any
+            // action, and REVISE_GOAL silently appended a guessed constraint.
+            return Optional.empty();
+        }
         // This is not a failed attempt: it may already have applied a side effect.
         // Only an explicit reconciliation/reset may make the node executable again.
         if (node.status() == TaskNodeStatus.OUTCOME_UNKNOWN
@@ -249,6 +265,33 @@ public class RecoveryEngine {
                 || node.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN) {
             log.warn("Recovery 拒绝恢复结果未知节点 session={} task={}", sessionId, node.id());
             return Optional.empty();
+        }
+        ExecutionEvidence observed = ExecutionEvidence.fromEnvelope(node.output());
+        String priorSignature = RecoveryStrategyHistory.failureSignature(node, dx);
+        String evidenceSignature = RecoveryStrategyHistory.evidenceSignature(observed);
+        boolean safeTransientRetry = node.retryCount() > 0
+                && ActionRetryPolicy.forCapability(node.capability()).withinLocalAttempts(node.retryCount())
+                && (dx.kind() == FailureKind.TIMEOUT || dx.kind() == FailureKind.RESOURCE_EXHAUSTED)
+                && com.miniagent.agent.tool.ToolConcurrencyPolicy.isReadOnly(
+                        dx.tool(), argumentsJson(node.toolArguments()));
+        List<Object> attempts;
+        try { attempts = RecoveryStrategyHistory.attemptRecords(cur.execution().get(RecoveryStrategyHistory.ATTEMPTS_KEY)); }
+        catch (IllegalArgumentException invalidHistory) {
+            log.warn("Recovery rejected invalid strategy history session={} task={}", sessionId, node.id());
+            return Optional.empty();
+        }
+        if (!safeTransientRetry) {
+            for (Object raw : attempts) {
+                if (raw instanceof Map<?, ?> attempt
+                        && cur.executionId().equals(attempt.get("executionId"))
+                        && cur.sessionId().equals(attempt.get("sessionId"))
+                        && priorSignature.equals(attempt.get("failureSignature"))
+                        && evidenceSignature.equals(attempt.get("evidenceSignature"))
+                        && RecoveryStrategyHistory.strategyFingerprint(cur.graph()).equals(attempt.get("strategyFingerprint"))) {
+                    log.warn("Recovery 拒绝重复无进展规则策略 session={} task={}", sessionId, node.id());
+                    return Optional.empty();
+                }
+            }
         }
 
         String recoveryContext = "上一轮失败: " + abbreviate(dx.reason(), 600)
@@ -277,12 +320,6 @@ public class RecoveryEngine {
         // 这里不再拆「准备/执行」过程节点。
 
         Goal nextGoal = cur.goal();
-        if (dx.failureClass() == FailureClass.REVISE_GOAL && nextGoal != null) {
-            List<String> cons = new ArrayList<>(nextGoal.constraints());
-            cons.add("recovery: " + abbreviate(dx.reason(), 80));
-            nextGoal = new Goal(nextGoal.goalId(), nextGoal.objective(), nextGoal.signals(),
-                    nextGoal.taskType(), nextGoal.entities(), cons, nextGoal.successCriteria());
-        }
 
         Map<String, Object> exec = RecoveryBudget.consume(cur, dx.failureClass(),
                 properties.getMaxRecoveries(), limit, false);
@@ -292,6 +329,11 @@ public class RecoveryEngine {
         StateSnapshot patched = cur.revisePlan(nextGraph, nextGoal,
                 "recovery_" + dx.failureClass().name().toLowerCase())
                 .withExecution(exec).withRecoveryInc();
+        try { patched = RecoveryStrategyHistory.rememberApplied(patched, cur, node, dx, observed, null, nextGraph); }
+        catch (IllegalArgumentException invalidHistory) {
+            log.warn("Recovery rejected invalid diagnostic history session={} task={}", sessionId, node.id());
+            return Optional.empty();
+        }
         try {
             // The graph transition and its recovery audit are one durable workflow
             // transition.  Appending after commit used to leave a successful state
@@ -358,5 +400,10 @@ public class RecoveryEngine {
             return "";
         }
         return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    private static String argumentsJson(Map<String, Object> arguments) {
+        try { return PlannerStateJson.MAPPER.writeValueAsString(arguments); }
+        catch (Exception invalid) { return ""; }
     }
 }

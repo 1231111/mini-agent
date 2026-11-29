@@ -11,6 +11,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.security.MessageDigest;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -42,7 +44,7 @@ public class DesktopInteractionService {
         }
     }
     private record Observation(String id, String owner, DesktopBackend.Window window,
-                               List<DesktopBackend.Window> windows, Instant expires) {}
+                               List<DesktopBackend.Window> windows, Instant expires, String contentFingerprint) {}
 
     /** Trusted approval boundary: never extend an observation or consume native input here. */
     public Optional<Instant> observationExpiresAt(Long userId, String tenant, String session, String id) {
@@ -123,7 +125,7 @@ public class DesktopInteractionService {
             if (!ImageIO.write(capture.image(), "png", image.toFile())) throw new IllegalStateException("PNG编码器不可用");
             var windows = backend.windows();
             var expires = clock.instant().plusSeconds(120);
-            observation = new Observation(id, owner, capture.window(), windows, expires);
+            observation = new Observation(id, owner, capture.window(), windows, expires, fingerprint(capture.image()));
             leaseUntil = expires;
             ObjectNode result = JSON.createObjectNode(); result.put("success", true);
             result.put("observationId", id); result.put("expiresAt", expires.toString());
@@ -151,6 +153,7 @@ public class DesktopInteractionService {
             if (activeLease == null || activeLease.revoked.get())
                 return ToolResult.failure(ToolErrorCode.CANCELLED, "桌面操作已取消，请重新观察。", false);
             validate(action, observation.window());
+            Observation approvedObservation = observation;
             DesktopBackend.Window target = observation.window();
             if ("focus".equals(action.action())) {
                 target = observation.windows().stream().filter(w -> w.id().equals(action.targetWindowId())).findFirst()
@@ -164,6 +167,15 @@ public class DesktopInteractionService {
             started = true;
             backend.activate(target);
             checkActive(activeLease);
+            if (!"focus".equals(action.action())) {
+                var current = backend.capture(target);
+                checkActive(activeLease);
+                if (!WindowsDesktopBackend.sameTarget(target, current.window())
+                        || !WindowsDesktopBackend.sameTarget(target, backend.foreground())
+                        || !approvedObservation.contentFingerprint().equals(fingerprint(current.image()))) {
+                    throw new StaleDesktopObservation();
+                }
+            }
             backend.execute(target, action);
             checkActive(activeLease);
             ToolResult observed = captureObservation(owner);
@@ -176,6 +188,9 @@ public class DesktopInteractionService {
             Thread.currentThread().interrupt();
             observation = null;
             result = ToolResult.unknown("桌面动作被中断，部分输入可能已生效；请重新观察，禁止直接重试。", null);
+        } catch (StaleDesktopObservation e) {
+            result = ToolResult.failure(ToolErrorCode.CONFLICT,
+                    "STALE_OBSERVATION: 窗口内容已改变，未发送输入；请重新 desktop_observe 并确认操作。", false);
         } catch (Exception e) {
             if (started) observation = null;
             result = started ? ToolResult.unknown("桌面动作回执未确认: " + e.getMessage() + "；请重新观察，禁止直接重试。", null)
@@ -192,6 +207,23 @@ public class DesktopInteractionService {
             if (activeLease != null) activeLease.worker = null;
         }
         return result;
+    }
+    private static final class StaleDesktopObservation extends RuntimeException {}
+    private static String fingerprint(BufferedImage image) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            int width = image.getWidth(), height = image.getHeight();
+            digest.update(java.nio.ByteBuffer.allocate(8).putInt(width).putInt(height).array());
+            byte[] row = new byte[Math.multiplyExact(width, 4)];
+            for (int y = 0; y < height; y++) {
+                java.nio.ByteBuffer pixels = java.nio.ByteBuffer.wrap(row);
+                for (int x = 0; x < width; x++) pixels.putInt(image.getRGB(x, y));
+                digest.update(row);
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
     private static void checkActive(InputLease lease) throws InterruptedException {
         if (lease.revoked.get() || Thread.currentThread().isInterrupted()) throw new InterruptedException("桌面操作已撤销");

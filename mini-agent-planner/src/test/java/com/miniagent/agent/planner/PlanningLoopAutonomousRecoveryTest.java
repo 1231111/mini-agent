@@ -88,7 +88,8 @@ class PlanningLoopAutonomousRecoveryTest {
         }
 
         StateSnapshot completed = scenario.current();
-        assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.COMPLETED);
+        assertThat(outcome.outcome()).as("%s: %s; graph=%s", outcome.reason(), outcome.answer(), completed.graph())
+                .isEqualTo(PlanningLoop.Outcome.COMPLETED);
         assertThat(completed.graph().allTerminalSuccess()).isTrue();
         assertThat(completed.planVersion()).isGreaterThan(scenario.initial.planVersion());
         assertThat(completed.recoveryCount()).isEqualTo(scenario.initial.recoveryCount() + 1);
@@ -320,7 +321,8 @@ class PlanningLoopAutonomousRecoveryTest {
                         ? new DoneWhen(frozen.type(), frozen.criteria(), frozen.path(), List.of(READ_ONLY_CHECK))
                         : frozen;
                 TaskNode replacement = node("focused_inspect", "按命中区域核验游戏入口和状态逻辑", "file_read",
-                        List.of("inventory"), List.of("workspace-inventory"), "source-facts", replacementContract, 90);
+                        List.of("inventory"), List.of("workspace-inventory"), "source-facts", replacementContract, 90)
+                        .withToolArguments(Map.of("pattern", "setAnimationLoop"));
                 TaskNode remainingNotes = node("notes", notes.name(), "deliver", List.of("focused_inspect"),
                         notes.inputs(), "final-notes", notes.doneWhen(), 80);
                 return new GoalCompiler.CompileResult(goal, new TaskGraph(List.of(replacement, remainingNotes)),

@@ -83,6 +83,8 @@ import org.apache.commons.lang3.StringUtils;
 @Service
 @Slf4j
 public class AgentChatApplicationService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.miniagent.agent.permission.SessionPermissionStore workspaceRepairPermissions;
 
     @Value("${web.search.time-zone:Asia/Shanghai}")
     private String searchTimeZone = "Asia/Shanghai";
@@ -233,8 +235,8 @@ public class AgentChatApplicationService {
      * 全部一致。任何"简化版执行"都会让续跑绕过其中某一道，而绕过的那道往往正是安全边界。</p>
      *
      * <p><b>唯一额外动作</b>：把 {@link GoalContinuationContext} 绑到当前线程。它不是提示词约束，
-     * 而是由 {@code ToolPipeline} 在派发边界读取的硬白名单 —— 续跑期间模型只能调用只读工具，
-     * 且有副作用的节点会由 {@code GoalContinuationPolicy.readOnlyNode} 在调度层被过滤掉。
+     * 而是由 {@code ToolPipeline} 在派发边界读取的硬白名单。续跑默认仅允许只读工具；
+     * 受信任用户轮签发的短期任务授权可额外允许工作区修复和离线沙箱，每次派发仍重验实时权限。
      * 该上下文只能由受信任的调用方创建，模型文本无法构造。</p>
      *
      * <p>快照从 {@code plannerStates} 取最新一版，供 {@code AutonomousGoalService} 计算
@@ -247,8 +249,27 @@ public class AgentChatApplicationService {
         if (StringUtils.isBlank(goal.objective())) {
             return new AutonomousGoalService.Outcome(RunStatus.FAILURE, "GOAL_OBJECTIVE_MISSING", null);
         }
+        var owner = userRepository.findById(goal.userId()).orElse(null);
+        if (owner == null || !owner.isEnabled() || !goal.tenantId().equals(String.valueOf(owner.getTenantId()))) {
+            return new AutonomousGoalService.Outcome(RunStatus.FAILURE, "GOAL_OWNER_CHANGED", null);
+        }
+        StateSnapshot current = plannerStates == null ? null : plannerStates.get(goal.sessionId()).orElse(null);
+        if (current == null || !goal.executionId().equals(current.executionId())
+                || contextLoader.currentTaskId(goal.sessionId()) != goal.taskId()
+                || !goal.roundId().equals(Objects.toString(current.execution().get(RecoveryBudget.ROUND_ID), ""))) {
+            return new AutonomousGoalService.Outcome(RunStatus.FAILURE, "STALE_GOAL_CONTINUATION", current);
+        }
+        try {
+            conversationWorkspaceService.requirePinnedRoot(goal.sessionId(), goal.userId(), goal.workspaceRoot());
+        } catch (RuntimeException changed) {
+            return new AutonomousGoalService.Outcome(RunStatus.FAILURE, "GOAL_WORKSPACE_CHANGED", current);
+        }
+        var repairGrant = com.miniagent.agent.planner.WorkspaceRepairAuthority.read(current);
+        if (repairGrant != null && !repairAuthorityCurrent(goal, repairGrant)) repairGrant = null;
+        final var acceptedRepairGrant = repairGrant;
         try (var ignored = GoalContinuationContext.bind(new GoalContinuationContext.Continuation(
-                goal.executionId(), goal.taskId(), goal.roundId(), goal.reason()))) {
+                goal.executionId(), goal.taskId(), goal.roundId(), goal.reason(), true, goal.workspaceRoot(),
+                acceptedRepairGrant, acceptedRepairGrant == null ? null : () -> repairAuthorityCurrent(goal, acceptedRepairGrant)))) {
             AgentResult result = executeAgentWithProgress(
                     goal.userId(), goal.sessionId(), goal.objective(), goal.objective(),
                     null, List.of(), List.of(), List.of(), null, null);
@@ -256,6 +277,38 @@ public class AgentChatApplicationService {
                     ? null : plannerStates.get(goal.sessionId()).orElse(null);
             return new AutonomousGoalService.Outcome(result.status(), result.reason(), snapshot);
         }
+    }
+
+    /** This live verifier runs again at each repair dispatch, including after hook rewrites. */
+    private boolean repairAuthorityCurrent(GoalQueue.Goal goal,
+            com.miniagent.agent.planner.WorkspaceRepairAuthority.Grant grant) {
+        if (workspaceRepairPermissions == null || goal == null || grant == null) return false;
+        try {
+            var owner = userRepository.findById(goal.userId()).orElse(null);
+            if (owner == null || !owner.isEnabled() || !goal.tenantId().equals(String.valueOf(owner.getTenantId()))) return false;
+            StateSnapshot active = plannerStates.get(goal.sessionId()).orElse(null);
+            if (active == null || !grant.equals(com.miniagent.agent.planner.WorkspaceRepairAuthority.read(active))
+                    || contextLoader.currentTaskId(goal.sessionId()) != goal.taskId()) return false;
+            var dispatch = com.miniagent.agent.core.ExecutionTurnContext.current();
+            boolean currentDispatch = dispatch != null
+                    && goal.sessionId().equals(dispatch.sessionId())
+                    && active.executionId().equals(dispatch.executionId())
+                    && Long.toString(active.planVersion()).equals(dispatch.planVersion())
+                    && dispatch.isValid();
+            // markRunning persists UNKNOWN before tool dispatch for crash recovery.
+            // Only the live proposal owning that RUNNING marker may proceed; a
+            // restart, another proposal, or an unresolved prior outcome may not.
+            if (active.graph().nodes().stream().anyMatch(node ->
+                    node.status() == com.miniagent.agent.planner.TaskNodeStatus.OUTCOME_UNKNOWN
+                            || node.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN
+                            && (node.status() != com.miniagent.agent.planner.TaskNodeStatus.RUNNING
+                                || !currentDispatch || !dispatch.bindsNode(node.id())))) return false;
+            var root = conversationWorkspaceService.requirePinnedRoot(goal.sessionId(), goal.userId(), goal.workspaceRoot());
+            var live = workspaceRepairPermissions.get(goal.sessionId());
+            return com.miniagent.agent.planner.WorkspaceRepairAuthority.validRuntime(grant, goal.userId(), goal.tenantId(),
+                    goal.sessionId(), active.sessionId(), goal.executionId(), goal.taskId(), goal.roundId(), root,
+                    live.mode(), live.confirmPolicy(), live.planApproved(), System.currentTimeMillis());
+        } catch (RuntimeException unavailable) { return false; }
     }
 
     /**
@@ -291,16 +344,18 @@ public class AgentChatApplicationService {
      * {@code bind()} 还原。这条链路意味着<b>必须在这里设、在 {@code finally} 里清</b> ——
      * 线程是复用的，漏清会让下一个会话在别人的目录里干活。</p>
      *
-     * <p>未绑定、或绑定目录已失效时什么都不做：默认工作区由
-     * {@code BuiltinTools.effectiveWorkspaceRoot()} 自己兜底，这里覆盖成默认值反而会
-     * 盖掉子 Agent 的隔离目录。</p>
+     * <p>默认使用已认证用户的工作区。无人值守续跑再次核对登记目录，拒绝静默切换项目。</p>
      */
     private void applySessionWorkspace(Long userId, String sessionId) {
-        conversationWorkspaceService.sessionRoot(sessionId, userId).ifPresent(root -> {
+        {
+            var continuation = GoalContinuationContext.current();
+            var root = continuation != null && continuation.unattended()
+                    ? conversationWorkspaceService.requirePinnedRoot(sessionId, userId, continuation.workspaceRoot())
+                    : conversationWorkspaceService.effectiveRoot(sessionId, userId);
             WorkspaceContext.setRootOverride(root);
             WorkspaceContext.setSessionOverride(sessionId);
             log.info("会话工作目录生效: session={}, path={}", sessionId, root);
-        });
+        }
     }
 
     private record PreparedRun(Long tenantId, String projectId, TaskRunService.RunHandle handle, Instant requestedAt) {}
@@ -616,8 +671,7 @@ public class AgentChatApplicationService {
             if (snapshot == null || snapshot.goal() == null || snapshot.graph().isEmpty()) return;
             String roundId = Objects.toString(snapshot.execution().get(RecoveryBudget.ROUND_ID), "");
             if (StringUtils.isBlank(roundId)) return;
-            String workspace = conversationWorkspaceService.effectiveRoot(sessionId, userId)
-                    .toAbsolutePath().normalize().toString();
+            String workspace = Objects.toString(snapshot.environment().get(com.miniagent.agent.planner.PlannerStateStore.ENV_WORKSPACE_ROOT), "");
             long taskId = result.taskId() > 0 ? result.taskId() : fallbackTaskId;
             autonomousGoalService.recordUserOutcome(userId, String.valueOf(tenantId), sessionId,
                     taskId, roundId, workspace, terminalStatus,
@@ -641,7 +695,24 @@ public class AgentChatApplicationService {
     }
 
     public void cancel(Long userId, String sessionId) {
-        requestExecutionStop(sessionId, false);
+        RuntimeException cancellationFailure = null;
+        // An unattended continuation may be QUEUED or CLAIMED before it owns a
+        // TaskRun lease. Revoke that durable authority as well as stopping any
+        // currently running TaskRun; otherwise the queue can dispatch it later.
+        if (autonomousGoalService != null) {
+            try {
+                autonomousGoalService.cancel(userId, sessionId);
+            } catch (RuntimeException failure) {
+                cancellationFailure = failure;
+            }
+        }
+        try {
+            requestExecutionStop(sessionId, false);
+        } catch (RuntimeException failure) {
+            if (cancellationFailure == null) cancellationFailure = failure;
+            else if (failure != cancellationFailure) cancellationFailure.addSuppressed(failure);
+        }
+        if (cancellationFailure != null) throw cancellationFailure;
     }
 
     public void pause(String sessionId) {
@@ -846,7 +917,9 @@ public class AgentChatApplicationService {
                 StateSnapshot active = plannerStates.get(sessionId).orElseThrow(
                         () -> new IllegalStateException("原任务已不存在，请刷新任务状态。"));
                 if (!continuation.executionId().equals(active.executionId())
-                        || contextLoader.currentTaskId(sessionId) != continuation.taskId())
+                        || contextLoader.currentTaskId(sessionId) != continuation.taskId()
+                        || continuation.unattended() && !continuation.recoveryRoundId().equals(
+                                Objects.toString(active.execution().get(RecoveryBudget.ROUND_ID), "")))
                     throw new IllegalStateException("原任务身份已变化，拒绝继续其他任务。 ");
                 planningRoute = com.miniagent.agent.planner.PlanningRoute.resume("control", continuation.wakeupReason());
             } else {

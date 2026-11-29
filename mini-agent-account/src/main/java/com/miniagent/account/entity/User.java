@@ -62,6 +62,9 @@ public class User extends BaseEntity {
     @Column(name = "membership_daily_token_limit")
     private Long membershipDailyTokenLimit;
 
+    @Column(name = "daily_token_limit_override")
+    private Long dailyTokenLimitOverride;
+
     @Column(name = "membership_max_concurrent_tasks")
     private Integer membershipMaxConcurrentTasks;
 

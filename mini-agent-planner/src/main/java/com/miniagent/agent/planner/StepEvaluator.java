@@ -6,15 +6,23 @@ import com.miniagent.agent.todo.AcceptanceEvidenceFiles;
 import com.miniagent.agent.todo.AcceptanceFeedback;
 import com.miniagent.agent.todo.TaskTodoStore;
 import com.miniagent.agent.todo.TodoSemanticValidator;
+import com.miniagent.agent.tool.BuiltinTools;
 import com.miniagent.agent.tool.CapabilityRegistry;
 import com.miniagent.agent.tool.CommandSemantics;
+import com.miniagent.agent.tool.PathGuard;
 import com.miniagent.agent.tool.ToolResult;
 import com.miniagent.agent.tool.ToolStatus;
+import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -58,6 +66,9 @@ public class StepEvaluator {
 
     private final PlannerMetrics metrics;
     private final LlmJudgeTodoValidator llmJudge;
+    private final boolean sourceEvidenceRequired;
+    @Autowired(required = false)
+    private ContainerSandboxExecutor sandboxExecutor;
 
     /** PlannerProperties remains in the constructor for compatibility with existing callers. */
     public StepEvaluator(PlannerProperties ignoredProperties,
@@ -65,6 +76,7 @@ public class StepEvaluator {
                          @Autowired(required = false) LlmJudgeTodoValidator llmJudge) {
         this.metrics = metrics;
         this.llmJudge = llmJudge;
+        this.sourceEvidenceRequired = ignoredProperties != null && ignoredProperties.isSourceEvidenceRequired();
     }
 
     public EvalResult evaluate(TaskNode node, String toolResult, String evidence) {
@@ -118,6 +130,16 @@ public class StepEvaluator {
         String spec = dw.wire();
         String ev = StringUtils.isNotBlank(evidence) ? evidence.trim()
                 : (toolResult == null ? "" : toolResult.trim());
+        if (sourceEvidenceRequired && FactualEvidencePolicy.applies(node)) {
+            if (!dw.semanticChecks().contains(FactualEvidencePolicy.SOURCE_CRITERION)) {
+                return reject("研究节点尚未保留来源核验条件，必须重新规划并冻结验收要求");
+            }
+            if (!FactualEvidencePolicy.hasCurrentSource(ev)) {
+                return EvalResult.feedback(AcceptanceFeedback.missing(FactualEvidencePolicy.SOURCE_CRITERION,
+                        "缺少当前节点取得的完整来源回执，文字自述或搜索摘要不能代替事实核验",
+                        List.of("通过read_file/web_extract/http_get等工具取得与结论对应的可追溯原文片段")));
+            }
+        }
         if (looksLikeFileDelivery(node) && isHollowEvidence(ev)) {
             return reject("file delivery 节点不能用空洞 evidence 放行");
         }
@@ -138,7 +160,7 @@ public class StepEvaluator {
             structural = StringUtils.isBlank(ev) ? EvalResult.feedback(AcceptanceFeedback.missing(dw.criteria(),
                     "缺少语义验收 evidence", List.of("冻结验收条件对应的当前工具事实证据"))) : EvalResult.pass();
         } else if (dw.isCommand()) {
-            structural = checkCommand(commandReceipts, dw.criteria());
+            structural = checkCommandEvidence(commandReceipts, dw.criteria());
         } else if (dw.isValidation()) {
             structural = dw.semanticChecks().isEmpty() ? checkValidation(ev, structuredSuccess)
                     : (StringUtils.isBlank(ev) ? reject("缺少验证 evidence") : EvalResult.pass());
@@ -165,6 +187,10 @@ public class StepEvaluator {
         if (dw.isFile()) {
             semanticEvidence = fileContentForSemanticCheck(dw.path(), artifactHash);
             if (semanticEvidence == null) return reject("文件结构验收通过，但内容尚未验证：无法读取完整文本；请提供独立验证节点");
+            if (sourceEvidenceRequired && FactualEvidencePolicy.applies(node)) {
+                semanticEvidence = FactualEvidencePolicy.withArtifact(semanticEvidence, ev);
+                if (semanticEvidence == null) return reject("文件与来源证据无法组成可信验收材料");
+            }
         }
         // Only stable file content is reusable. Browser/desktop/command and other external state
         // still run their original semantic checks. Structural checks above always execute.
@@ -187,7 +213,7 @@ public class StepEvaluator {
     private boolean stableFileProof(TaskNode node, String evidence, String artifactHash,
                                     SemanticAcceptanceReceipts.Proof proof) {
         return proof.equals(fileAcceptanceProof(node, evidence))
-                && evidence.equals(fileContentForSemanticCheck(node.doneWhen().path(), artifactHash));
+                && FactualEvidencePolicy.artifactIn(evidence).equals(fileContentForSemanticCheck(node.doneWhen().path(), artifactHash));
     }
 
     private SemanticAcceptanceReceipts.Proof fileAcceptanceProof(TaskNode node, String evidence) {
@@ -285,6 +311,41 @@ public class StepEvaluator {
         return GraphEval.pass();
     }
 
+    /** Final mechanical fence after slow review: never reuse a command proof for changed source. */
+    GraphEval revalidateCommandEvidence(TaskGraph graph) {
+        if (graph == null || graph.isEmpty()) return GraphEval.fail("", "eval: empty graph");
+        for (TaskNode node : graph.nodes()) {
+            if (node.doneWhen() == null || !node.doneWhen().isCommand()) continue;
+            if (node.status() != TaskNodeStatus.SUCCESS) {
+                return GraphEval.fail(node.id(), "eval: unfinished node " + node.id());
+            }
+            if (node.toolStatus() != null && node.toolStatus() != ToolStatus.SUCCESS) {
+                return GraphEval.fail(node.id(), "eval: unsuccessful tool status " + node.toolStatus());
+            }
+            CommandReceipt receipt = recordedCommandReceipt(node);
+            if (receipt == null) return GraphEval.fail(node.id(), "command_success 缺少持久化工具回执");
+            EvalResult checked = checkCommandEvidence(List.of(receipt), node.doneWhen().criteria());
+            if (!checked.ok()) return GraphEval.fail(node.id(), checked.reason());
+        }
+        return GraphEval.pass();
+    }
+
+    private EvalResult checkCommandEvidence(List<CommandReceipt> receipts, String expectedCommand) {
+        EvalResult checked = checkCommand(receipts, expectedCommand);
+        if (!checked.ok()) return checked;
+        CommandReceipt receipt = matchingCommandReceipt(receipts, expectedCommand);
+        if (receipt != null && CodeValidationPolicy.isTestCommand(expectedCommand)
+                && !"sandbox_exec".equals(receipt.toolName())) {
+            return reject("代码测试验收必须来自 sandbox_exec；宿主 exec_command 回执未绑定当前源码快照");
+        }
+        if (receipt != null && "sandbox_exec".equals(receipt.toolName())
+                && (sandboxExecutor == null || !sandboxExecutor.verifyCurrentReceipt(
+                        receipt.result().legacyText(), expectedCommand))) {
+            return reject("沙箱测试回执未通过身份、签名、隔离配置或当前源码快照核验；请对交付版本重新运行测试");
+        }
+        return checked;
+    }
+
     private static CommandReceipt recordedCommandReceipt(TaskNode node) {
         String json = node.outputBindings() == null ? null : node.outputBindings().get("__command_receipt");
         JsonNode receipt = jsonObject(json);
@@ -305,21 +366,64 @@ public class StepEvaluator {
         if (graph == null || StringUtils.isBlank(path)) {
             return false;
         }
-        String want = path.replace('\\', '/');
-        int slash = want.lastIndexOf('/');
-        String fileName = slash >= 0 ? want.substring(slash + 1) : want;
+        Path want = fileDeliverableIdentity(path);
+        if (want == null) return false;
         for (TaskNode n : graph.nodes()) {
             DoneWhen dw = n.doneWhen();
             if (dw == null || !dw.isFile() || StringUtils.isBlank(dw.path())) {
                 continue;
             }
-            String got = dw.path().replace('\\', '/');
-            if (want.equalsIgnoreCase(got) || got.endsWith("/" + fileName)
-                    || fileName.equalsIgnoreCase(pathFileName(got))) {
+            if (want.equals(fileDeliverableIdentity(dw.path()))) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** Planning may precede file creation, but a same-name file in another directory is never proof. */
+    private static Path fileDeliverableIdentity(String path) {
+        if (StringUtils.isBlank(path)) return null;
+        try {
+            String normalized = path.replace('\\', '/').trim();
+            while (normalized.startsWith("./")) normalized = normalized.substring(2);
+            Path declared = Path.of(normalized);
+            Path candidate;
+            if (declared.isAbsolute()) {
+                // Acceptance reads absolute declarations literally. The writer's legacy
+                // external "workspace/..." rebase cannot change the requested identity.
+                candidate = declared.toAbsolutePath().normalize();
+            } else {
+                // Reject traversal before the writer can rebase an escaped path. Preserve
+                // its workspace alias and task-specific leaf-name resolution otherwise.
+                String relative = normalized.regionMatches(true, 0, "workspace/", 0, 10)
+                        ? normalized.substring(10) : normalized;
+                Path relativePath = Path.of(relative);
+                if (declared.getRoot() != null || relativePath.getRoot() != null
+                        || relative.matches("^[A-Za-z]:.*")
+                        || relativePath.normalize().startsWith("..")) return null;
+                candidate = BuiltinTools.resolveOutputPath(normalized);
+            }
+            Path root = realDeliverablePath(BuiltinTools.effectiveWorkspaceRoot());
+            Path identity = realDeliverablePath(candidate);
+            return identity.startsWith(root) && PathGuard.isAllowed(candidate) ? identity : null;
+        } catch (IOException | RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Resolve existing ancestors as well, so a missing leaf through a link cannot escape the workspace. */
+    private static Path realDeliverablePath(Path path) throws IOException {
+        Path absolute = path.toAbsolutePath().normalize();
+        Path ancestor = absolute;
+        while (ancestor != null) {
+            try {
+                return ancestor.toRealPath().resolve(ancestor.relativize(absolute)).normalize();
+            } catch (NoSuchFileException missing) {
+                if (Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS)) throw missing;
+                ancestor = ancestor.getParent();
+            }
+        }
+        throw new NoSuchFileException(absolute.toString());
     }
 
     static boolean hasMatchingJudge(TaskGraph graph, String criteria) {
@@ -342,11 +446,6 @@ public class StepEvaluator {
         String expected = command.trim();
         return graph.nodes().stream().anyMatch(node -> node.doneWhen() != null
                 && node.doneWhen().isCommand() && expected.equals(node.doneWhen().criteria().trim()));
-    }
-
-    private static String pathFileName(String path) {
-        int slash = path.lastIndexOf('/');
-        return slash >= 0 ? path.substring(slash + 1) : path;
     }
 
     private EvalResult judge(TaskNode node, String criteria, String evidence) {
@@ -388,10 +487,14 @@ public class StepEvaluator {
         if (receipts == null || StringUtils.isBlank(expectedCommand)) return null;
         for (int i = receipts.size() - 1; i >= 0; i--) {
             CommandReceipt receipt = receipts.get(i);
-            if (receipt == null || !"exec_command".equals(receipt.toolName())) continue;
+            if (receipt == null || !("exec_command".equals(receipt.toolName())
+                    || "sandbox_exec".equals(receipt.toolName()))) continue;
             if (!normalizeCommand(expectedCommand).equals(normalizeCommand(commandArgument(receipt.arguments())))) continue;
-            if (receipt.result() != null && receipt.result().isSuccess()
-                    && checkCommand(receipt.result().legacyText(), true).ok()) return receipt;
+            // The last paired attempt of this exact command supersedes earlier
+            // receipts, including on failure, timeout, unknown or malformed output.
+            // Never search past it for a stale successful verification.
+            return receipt.result() != null && receipt.result().isSuccess()
+                    && checkCommand(receipt.result().legacyText(), true).ok() ? receipt : null;
         }
         return null;
     }
@@ -401,7 +504,7 @@ public class StepEvaluator {
         return receipt == null
                 ? EvalResult.fail(StringUtils.isBlank(expectedCommand)
                     ? "command_success 缺少预期命令 criteria"
-                    : "command_success 缺少与预期命令匹配的成功 exec_command 回执")
+                    : "command_success 缺少与预期命令匹配的成功 sandbox_exec/exec_command 回执")
                 : checkCommand(receipt.result().legacyText(), true);
     }
 

@@ -27,12 +27,18 @@ function loadDailyTokenQuota() {
                 return;
             }
             const quota = result.data;
+            if (quota.available === false || quota.source === 'unreachable') {
+                badge.textContent = '额度暂不可用';
+                badge.title = quota.message || '暂时无法确认 Token 额度，请稍后重试';
+                return;
+            }
             const remaining = quota.availableTokens == null ? '不限' : formatQuotaTokens(quota.availableTokens);
             badge.textContent = '余 ' + remaining;
-            badge.title = quota.userUnlimited
-                ? '今日已用 ' + formatQuotaTokens(quota.userUsedTokens) + ' Token · 当前可用不限'
-                : '今日已用 ' + formatQuotaTokens(quota.userUsedTokens) + ' / '
-                    + formatQuotaTokens(quota.userDailyLimit) + ' Token';
+            badge.title = quota.availableTokens == null
+                ? '今日已用 ' + formatQuotaTokens(quota.usedTokens) + ' Token · 当前可用不限'
+                : '今日已用 ' + formatQuotaTokens(quota.usedTokens) + ' / '
+                    + formatQuotaTokens(quota.dailyLimitTokens) + ' Token · 调用中预占 '
+                    + formatQuotaTokens(quota.reservedTokens);
         }).catch(function () {
             badge.textContent = '额度不可用';
         });

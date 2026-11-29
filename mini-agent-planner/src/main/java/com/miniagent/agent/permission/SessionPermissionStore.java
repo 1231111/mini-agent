@@ -88,12 +88,18 @@ public class SessionPermissionStore {
 
     private final ConcurrentHashMap<String, Cached> bySession =
             new ConcurrentHashMap<>();
-    /** Pending grants are deliberately ephemeral: a restart must require a new approval. */
+    /** Local compatibility state; production shared approvals retain only a live original waiter. */
     private final ConcurrentHashMap<String, AskGrant> pendingAskGrants =
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ApprovedAsk> approvedAskWaiters =
             new ConcurrentHashMap<>();
     private final SessionPermissionPersistence persistence;
+    @Autowired(required = false)
+    private SharedAskPersistence sharedAsks;
+    @Autowired(required = false)
+    private ToolRiskPolicy toolRisk = new ToolRiskPolicy();
+    private static final long WAITER_LEASE_MILLIS = TimeUnit.SECONDS.toMillis(15);
+    private final ConcurrentHashMap<String, String> sharedWaiters = new ConcurrentHashMap<>();
 
     public record ApprovedAsk(AskGrant grant, boolean resumeAttached, boolean approved) {
     }
@@ -107,6 +113,12 @@ public class SessionPermissionStore {
             @Autowired(required = false)
             SessionPermissionPersistence persistence) {
         this.persistence = persistence;
+    }
+
+    /** Explicit construction for replicas/tests; the existing constructors remain compatible. */
+    public SessionPermissionStore(SessionPermissionPersistence permissions, SharedAskPersistence asks) {
+        this.persistence = permissions;
+        this.sharedAsks = asks;
     }
 
     @PostConstruct
@@ -376,6 +388,15 @@ public class SessionPermissionStore {
         String tool = toolName.trim();
         String digest = argumentDigest(tool, arguments);
         long now = System.currentTimeMillis();
+        if (sharedAsks != null) {
+            if (expiresAtEpochMillis <= now) return null;
+            AskGrant grant = new AskGrant(newToken(), tool, digest, expiresAtEpochMillis);
+            if (!sharedAsks.insert(sessionId, new SharedAskPersistence.State(
+                    grant, SharedAskPersistence.Status.PENDING, null, 0L, 0L))) {
+                throw new IllegalStateException("Unable to persist pending tool approval");
+            }
+            return grant;
+        }
         String prefix = sessionId + "\u0000";
         synchronized (approvedAskWaiters) {
             if (expiresAtEpochMillis <= System.currentTimeMillis()) return null;
@@ -451,6 +472,17 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return false;
         }
+        if (sharedAsks != null) {
+            long now = System.currentTimeMillis();
+            var state = sharedAsks.load(sessionId, token.trim()).orElse(null);
+            if (state == null || state.status() != SharedAskPersistence.Status.PENDING
+                    || state.grant().expired(now) || state.waiterToken() != null) return false;
+            String owner = UUID.randomUUID().toString();
+            if (!sharedAsks.compareAndSet(sessionId, state, state.next(state.status(), owner,
+                    Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)))) return false;
+            sharedWaiters.put(pendingKey(sessionId, token.trim()), owner);
+            return true;
+        }
         String key = pendingKey(sessionId, token.trim());
         long now = System.currentTimeMillis();
         synchronized (approvedAskWaiters) {
@@ -480,6 +512,11 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return false;
         }
+        if (sharedAsks != null) {
+            var state = sharedAsks.load(sessionId, token.trim()).orElse(null);
+            return state != null && state.status() == SharedAskPersistence.Status.PENDING
+                    && state.live(System.currentTimeMillis());
+        }
         ApprovedAsk waiting = approvedAskWaiters.get(pendingKey(sessionId, token.trim()));
         return waiting != null && waiting.resumeAttached()
                 && !waiting.approved()
@@ -505,6 +542,7 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return Optional.empty();
         }
+        if (sharedAsks != null) return awaitSharedApproval(sessionId, token.trim(), timeoutMillis, stopRequested);
         String key = pendingKey(sessionId, token.trim());
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMillis));
         while (true) {
@@ -566,6 +604,76 @@ public class SessionPermissionStore {
         approvedAskWaiters.notifyAll();
     }
 
+    /** Only the original live waiter may consume approval; no worker adopts another execution's token. */
+    private Optional<AskGrant> awaitSharedApproval(String session, String token, long timeoutMillis,
+                                                   java.util.function.BooleanSupplier stopRequested)
+            throws InterruptedException {
+        String key = pendingKey(session, token);
+        String owner = sharedWaiters.get(key);
+        if (owner == null) return Optional.empty();
+        long budget = TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMillis));
+        long started = System.nanoTime();
+        try {
+            while (true) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Approval wait interrupted");
+                if ((stopRequested != null && stopRequested.getAsBoolean()) || System.nanoTime() - started >= budget) {
+                    abandonShared(session, token, owner); return Optional.empty();
+                }
+                var state = sharedAsks.load(session, token).orElse(null);
+                long now = System.currentTimeMillis();
+                if (state == null || !owner.equals(state.waiterToken()) || !state.live(now)) {
+                    abandonShared(session, token, owner); return Optional.empty();
+                }
+                if (state.status() == SharedAskPersistence.Status.APPROVED) {
+                    if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.CONSUMED, owner, 0))) {
+                        return Optional.of(state.grant());
+                    }
+                    continue;
+                }
+                if (state.status() != SharedAskPersistence.Status.PENDING) return Optional.empty();
+                if (state.leaseUntilMillis() - now <= WAITER_LEASE_MILLIS / 2) {
+                    if (!sharedAsks.compareAndSet(session, state, state.next(state.status(), owner,
+                            Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)))) continue;
+                }
+                Thread.sleep(Math.min(100L, Math.max(1L,
+                        TimeUnit.NANOSECONDS.toMillis(budget - (System.nanoTime() - started)))));
+            }
+        } catch (InterruptedException interrupted) {
+            abandonShared(session, token, owner); throw interrupted;
+        } catch (RuntimeException failedClosed) {
+            try { abandonShared(session, token, owner); } catch (RuntimeException cleanupFailure) { failedClosed.addSuppressed(cleanupFailure); }
+            throw failedClosed;
+        } finally { sharedWaiters.remove(key, owner); }
+    }
+
+    private void abandonShared(String session, String token, String owner) {
+        for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+            var state = sharedAsks.load(session, token).orElse(null);
+            if (state == null || !owner.equals(state.waiterToken())
+                    || (state.status() != SharedAskPersistence.Status.PENDING && state.status() != SharedAskPersistence.Status.APPROVED)) return;
+            if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.EXPIRED, owner, 0))) return;
+        }
+        throw new IllegalStateException("Unable to abandon tool approval after concurrent updates");
+    }
+
+    private Optional<AskGrant> decideShared(String session, String token, String expectedTool,
+                                            boolean approve, boolean requireResume) {
+        for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+            var state = sharedAsks.load(session, token).orElse(null);
+            long now = System.currentTimeMillis();
+            if (state == null || state.status() != SharedAskPersistence.Status.PENDING || state.grant().expired(now)
+                    || (StringUtils.isNotBlank(expectedTool) && !state.grant().toolName().equals(expectedTool.trim()))) return Optional.empty();
+            // Shared approval never creates a reusable grant for a missing or restarted execution.
+            // The compatibility non-resume API follows the same fail-closed rule in shared mode.
+            if (approve && !state.live(now)) return Optional.empty();
+            var decision = approve ? SharedAskPersistence.Status.APPROVED : SharedAskPersistence.Status.DENIED;
+            if (sharedAsks.compareAndSet(session, state, state.next(decision, state.waiterToken(), state.leaseUntilMillis()))) {
+                return Optional.of(state.grant());
+            }
+        }
+        return Optional.empty();
+    }
+
     /**
      * Rejects a pending invocation and wakes its live execution thread.
      *
@@ -576,6 +684,7 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return false;
         }
+        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, false, false).isPresent();
         String key = pendingKey(sessionId, token.trim());
         long now = System.currentTimeMillis();
         synchronized (approvedAskWaiters) {
@@ -635,6 +744,14 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId)) {
             return 0;
         }
+        if (sharedAsks != null) {
+            int released = 0;
+            for (var state : sharedAsks.pending(sessionId)) {
+                if (!toolRisk.requiresHuman(state.grant().toolName()) && state.live(System.currentTimeMillis())
+                        && decideShared(sessionId, state.grant().token(), state.grant().toolName(), true, true).isPresent()) released++;
+            }
+            return released;
+        }
         String prefix = sessionId + "\u0000";
         long now = System.currentTimeMillis();
         int released = 0;
@@ -646,6 +763,7 @@ public class SessionPermissionStore {
                     continue;
                 }
                 ApprovedAsk waiting = entry.getValue();
+                if (toolRisk.requiresHuman(waiting.grant().toolName())) continue;
                 if (waiting.approved()) {
                     continue;
                 }
@@ -670,6 +788,7 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return Optional.empty();
         }
+        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, true, requireResume);
         String key = pendingKey(sessionId, token.trim());
         AskGrant approved;
         boolean persist;
@@ -744,7 +863,7 @@ public class SessionPermissionStore {
         // 的安全性 —— 那条判据仍然只作用于 askGrants（精确参数摘要 + TTL + 单次令牌），
         // alwaysAllowedTools 是用户另一次显式点选、可随时撤销、作用域仅限本会话的独立维度，
         // 两者互不替代：askGrants 管「这一次具体调用」，alwaysAllowedTools 管「这个工具以后都别问」。
-        if (isAlwaysAllowed(sessionId, toolName)) {
+        if (!toolRisk.requiresHuman(toolName) && isAlwaysAllowed(sessionId, toolName)) {
             return true;
         }
         SessionPerm permission = get(sessionId);
@@ -769,7 +888,7 @@ public class SessionPermissionStore {
     }
 
     public boolean isAskGranted(String sessionId, String toolName) {
-        if (Objects.isNull(toolName)) {
+        if (Objects.isNull(toolName) || toolRisk.requiresHuman(toolName)) {
             return false;
         }
         return get(sessionId).askGrantedTools().contains(toolName);
@@ -785,7 +904,7 @@ public class SessionPermissionStore {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(toolName)) {
             return false;
         }
-        return get(sessionId).alwaysAllowedTools().contains(toolName.trim());
+        return !toolRisk.requiresHuman(toolName) && get(sessionId).alwaysAllowedTools().contains(toolName.trim());
     }
 
     /** 返回当前「始终允许」列表（不可变快照）。 */
@@ -805,6 +924,7 @@ public class SessionPermissionStore {
             return;
         }
         String name = tool.trim();
+        if (toolRisk.requiresHuman(name)) throw new IllegalArgumentException("Tool requires approval for each invocation: " + name);
         update(sessionId, old -> {
             Set<String> always = new HashSet<>(old.alwaysAllowedTools());
             always.add(name);
@@ -901,6 +1021,8 @@ public class SessionPermissionStore {
             if (persistence != null) {
                 persistence.delete(sessionId);
             }
+            if (sharedAsks != null) sharedAsks.delete(sessionId);
+            sharedWaiters.keySet().removeIf(key -> key.startsWith(prefix));
         }
     }
 

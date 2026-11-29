@@ -4,6 +4,9 @@ import java.util.List;
 import java.util.Optional;
 
 public interface ActionJournal {
+    String EFFECT_RETRY_NO_DISPATCH = "EFFECT_RETRY_NO_DISPATCH";
+    String EFFECT_RETRY_VERIFIED_SANDBOX = "EFFECT_RETRY_VERIFIED_SANDBOX";
+
     /** Returns an execution permit only after its RUNNING receipt has durably committed. */
     record Claim(boolean acquired, ActionJournalEntry entry) {
         public Claim {
@@ -22,11 +25,20 @@ public interface ActionJournal {
 
     /**
      * Atomically quarantines the same side effect across different model call IDs.
-     * Confirmed terminal effects can be performed again by a new operation;
-     * RUNNING and UNKNOWN effects can never be taken over automatically.
+     * Only a durably recorded no-dispatch result or an explicitly verified isolated
+     * sandbox receipt may be retried. Host success and unverified failure require readback.
      */
     default Claim claimEffect(ActionJournalKey key, String toolName, String argumentsHash) {
         throw new UnsupportedOperationException("ACTION_JOURNAL_ATOMIC_EFFECT_CLAIM_REQUIRED");
+    }
+
+    static boolean permitsEffectRetry(ActionJournalEntry previous) {
+        return previous != null
+                && (previous.status() == ActionExecutionStatus.FAILED
+                    && EFFECT_RETRY_NO_DISPATCH.equals(previous.errorCode())
+                    || (previous.status() == ActionExecutionStatus.FAILED
+                        || previous.status() == ActionExecutionStatus.SUCCEEDED)
+                    && EFFECT_RETRY_VERIFIED_SANDBOX.equals(previous.errorCode()));
     }
 
     void append(ActionJournalEntry entry);

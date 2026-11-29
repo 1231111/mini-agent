@@ -757,6 +757,8 @@ public class BrowserService {
         worker.networkGuard = networkGuard;
         worker.sessionStateStore = sessionStateStore;
         worker.headless = headless;
+        worker.egressProxy = egressProxy;
+        worker.egressProxyRequired = egressProxyRequired;
         worker.actorOperationTimeoutMillis = actorOperationTimeoutMillis;
         sessionWorkers.put(sessionId, worker);
         return worker;
@@ -1081,11 +1083,18 @@ public class BrowserService {
     @Value("${agent.browser.headless:true}")
     private boolean headless;
 
+    @Value("${agent.browser.egress-proxy:}")
+    private String egressProxy;
+
+    @Value("${agent.browser.egress-proxy-required:false}")
+    private boolean egressProxyRequired;
+
     /**
      * 确保浏览器实例已启动（懒初始化）
      * 首次启动时自动下载 Chromium（约 150MB）
      */
     private synchronized void ensureBrowser() {
+        String proxy = configuredEgressProxy();
         if (Objects.isNull(playwright)) {
             // 检测 Chromium 是否已下载，没有就自动安装
             ensureChromiumInstalled();
@@ -1101,10 +1110,15 @@ public class BrowserService {
             }
             BrowserType.LaunchOptions opts = new BrowserType.LaunchOptions()
                     .setHeadless(headless);
-            String proxy = firstProxyEnv();
             if (StringUtils.isNotBlank(proxy)) {
-                opts.setProxy(new Proxy(proxy).setBypass(PROXY_BYPASS));
-                log.info("浏览器走环境变量代理");
+                // <-loopback> removes Chromium's implicit direct route to local addresses.
+                opts.setProxy(new Proxy(proxy).setBypass(egressProxyRequired ? "<-loopback>" : PROXY_BYPASS));
+                log.info("浏览器已配置出口代理 required={}", egressProxyRequired);
+            }
+            if (egressProxyRequired) {
+                opts.setArgs(List.of("--disable-quic",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                        "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE " + URI.create(proxy).getHost()));
             }
             browser = playwright.chromium().launch(opts);
             captureOwnedBrowserProcess();
@@ -1142,6 +1156,28 @@ public class BrowserService {
             }
         }
         return null;
+    }
+
+    private String configuredEgressProxy() {
+        String configured = StringUtils.trimToEmpty(egressProxy);
+        if (egressProxyRequired && configured.isBlank()) {
+            throw new IllegalStateException("浏览器已要求受控出口代理，但 agent.browser.egress-proxy 未配置；拒绝直连");
+        }
+        String proxy = configured.isBlank() ? firstProxyEnv() : configured;
+        if (StringUtils.isBlank(proxy)) return null;
+        try {
+            URI uri = URI.create(proxy.trim());
+            String scheme = StringUtils.defaultString(uri.getScheme()).toLowerCase(Locale.ROOT);
+            if (!("http".equals(scheme) || !egressProxyRequired && ("https".equals(scheme) || "socks5".equals(scheme)))
+                    || uri.getHost() == null || uri.getPort() < 1 || uri.getPort() > 65535
+                    || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || uri.getRawPath() != null && !uri.getRawPath().isEmpty() && !"/".equals(uri.getRawPath())) {
+                throw new IllegalArgumentException("required proxy must be http://host:port without credentials, path or query");
+            }
+            return proxy.trim();
+        } catch (RuntimeException invalid) {
+            throw new IllegalStateException("agent.browser.egress-proxy 配置无效：" + invalid.getMessage(), invalid);
+        }
     }
 
     /**
@@ -2504,19 +2540,28 @@ public class BrowserService {
         try {
             Page page = getPage(sessionId);
             if (ref == null || ref.isBlank()) return browserError("EXECUTION_FAILED", "输入需要明确的快照 ref 或输入框名称");
+            ElementHandle target;
             if (ref.startsWith("b") && ref.contains(".") || ref.chars().allMatch(Character::isDigit)) {
                 ObservedElement element = resolveObservedElement(sessionId, page, ref);
                 if (element == null) return staleObservation();
-                requireActorInput();
-                element.handle().fill(text, new ElementHandle.FillOptions().setTimeout(CLICK_TIMEOUT_MS));
+                target = element.handle();
             } else {
                 Locator input = page.getByPlaceholder(ref, new Page.GetByPlaceholderOptions().setExact(true));
                 if (input.count() != 1) input = page.getByLabel(ref, new Page.GetByLabelOptions().setExact(true));
                 if (input.count() != 1) return browserError("CONFLICT", "输入框匹配不唯一或不存在，请重新获取快照");
-                requireActorInput();
-                input.fill(text, new Locator.FillOptions().setTimeout(CLICK_TIMEOUT_MS));
+                target = input.elementHandle();
             }
-            return "输入成功: ref=" + ref + "\n\n" + observe(sessionId, page, page.locator("body").ariaSnapshot());
+            requireActorInput();
+            target.fill(text, new ElementHandle.FillOptions().setTimeout(CLICK_TIMEOUT_MS));
+            // Read the same node, not a locator that could now resolve to a replacement.
+            // Return only a boolean: password and other sensitive values must not leak into evidence.
+            boolean verified = Boolean.TRUE.equals(target.evaluate("(el, expected) => el.isConnected && "
+                    + "(('value' in el) ? el.value === expected : el.isContentEditable && el.textContent === expected)", text));
+            if (!verified) {
+                invalidateObservation(sessionId);
+                return unknownAction("输入后的字段值与预期不一致，请重新观察并核对页面状态");
+            }
+            return formActionResult(sessionId, page, "输入值已回读核验", "inputVerified", true);
         } catch (Exception e) {
             invalidateObservation(sessionId);
             return unknownAction("输入结果尚未确认：" + e.getMessage());

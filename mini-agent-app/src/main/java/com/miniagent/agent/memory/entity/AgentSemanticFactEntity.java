@@ -8,8 +8,9 @@ import java.time.LocalDateTime;
 @Table(name = "agent_semantic_facts", indexes = {
     @Index(name = "idx_asf_scope", columnList = "scope_type, scope_id"),
     @Index(name = "idx_asf_subject", columnList = "subject"),
-    @Index(name = "idx_asf_triple", columnList = "subject, predicate")
-})
+    @Index(name = "idx_asf_triple", columnList = "subject, predicate"),
+    @Index(name = "idx_asf_identity", columnList = "fact_identity_key")
+}, uniqueConstraints = @UniqueConstraint(name = "ux_asf_active_identity", columnNames = "active_identity_key"))
 public class AgentSemanticFactEntity extends BaseMemoryEntity {
 
     @Id
@@ -36,7 +37,7 @@ public class AgentSemanticFactEntity extends BaseMemoryEntity {
     private String objectValue;
 
     @Column(name = "confidence")
-    private Double confidence = 0.9;
+    private Double confidence = 0.5;
 
     @Column(name = "valid_from")
     private LocalDateTime validFrom;
@@ -46,6 +47,15 @@ public class AgentSemanticFactEntity extends BaseMemoryEntity {
 
     @Column(name = "source", length = 64)
     private String source;
+
+    @Column(name = "source_ref", length = 512)
+    private String sourceRef;
+
+    @Column(name = "fact_identity_key", length = 64)
+    private String factIdentityKey;
+
+    @Column(name = "active_identity_key", length = 64)
+    private String activeIdentityKey;
 
     @Column(name = "superseded_by")
     private Long supersededBy;
@@ -57,6 +67,14 @@ public class AgentSemanticFactEntity extends BaseMemoryEntity {
         if (validFrom == null) {
             validFrom = getCreatedAt();
         }
+        updateIdentity();
+    }
+
+    @PreUpdate
+    void updateIdentity() {
+        factIdentityKey = com.miniagent.agent.memory.manager.SemanticFactIdentity.key(
+                tenantId, scopeType.name(), scopeId, subject, predicate);
+        activeIdentityKey = validTo == null && supersededBy == null ? factIdentityKey : null;
     }
 
     // --- getters/setters ---
@@ -93,6 +111,10 @@ public class AgentSemanticFactEntity extends BaseMemoryEntity {
 
     public String getSource() { return source; }
     public void setSource(String source) { this.source = source; }
+    public String getSourceRef() { return sourceRef; }
+    public void setSourceRef(String sourceRef) { this.sourceRef = sourceRef; }
+    public String getFactIdentityKey() { return factIdentityKey; }
+    public String getActiveIdentityKey() { return activeIdentityKey; }
 
     public Long getSupersededBy() { return supersededBy; }
     public void setSupersededBy(Long supersededBy) { this.supersededBy = supersededBy; }

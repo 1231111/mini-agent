@@ -63,6 +63,10 @@ public class AgentEpisodeEntity extends BaseMemoryEntity {
     @Column(name = "last_accessed_at")
     private LocalDateTime lastAccessedAt;
 
+    /** Extracted candidates are promoted only after this episode has a durable identity. */
+    @Transient
+    private java.util.List<String> pendingFacts = java.util.List.of();
+
     public enum Outcome {
         SUCCESS, FAILURE, PARTIAL
     }
@@ -71,6 +75,8 @@ public class AgentEpisodeEntity extends BaseMemoryEntity {
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
+    public java.util.List<String> getPendingFacts() { return pendingFacts; }
+    public void setPendingFacts(java.util.List<String> facts) { pendingFacts = facts == null ? java.util.List.of() : facts; }
 
     public String getTenantId() { return tenantId; }
     public void setTenantId(String tenantId) { this.tenantId = tenantId; }

@@ -178,6 +178,14 @@ public class DefaultEventProcessor implements EventProcessor {
         entity.setStatus(AgentMemoryEntryEntity.Status.ACTIVE);
         entity.setSourceType(AgentMemoryEntryEntity.SourceType.valueOf(entry.getSourceType().name()));
         entity.setSourceId(entry.getSourceId());
+        entity.setParentId(entry.getParentId());
+        entity.setVersionNum(entry.getVersionNum());
+        if (entry.getMetadata() != null) {
+            try { entity.setMetadataJson(objectMapper.writeValueAsString(entry.getMetadata())); }
+            catch (com.fasterxml.jackson.core.JsonProcessingException invalidMetadata) {
+                throw new IllegalArgumentException("Memory provenance metadata cannot be serialized", invalidMetadata);
+            }
+        }
         entity.setAccessCount(0);
 
         entity = entryRepository.save(entity);

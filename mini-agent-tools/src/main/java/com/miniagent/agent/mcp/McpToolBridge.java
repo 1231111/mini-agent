@@ -8,6 +8,7 @@ import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.tool.ToolRegistry;
 import com.miniagent.agent.tool.ToolResult;
 import com.miniagent.common.MessageConstants;
+import com.miniagent.common.context.OwnerContext;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -38,6 +39,8 @@ public class McpToolBridge {
     @Autowired
     private ToolRegistry toolRegistry;
     private final ConcurrentHashMap<String, McpStdioClient> clients = new ConcurrentHashMap<>();
+    // Frozen independently of mutable config and reconnect/refresh lifecycle.
+    private final ConcurrentHashMap<String, OwnerContext> boundOwners = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<String>> namesByServer = new ConcurrentHashMap<>();
     private final List<String> registeredNames = new ArrayList<>();
     private final McpReconnectBudget reconnectBudget = new McpReconnectBudget();
@@ -188,6 +191,15 @@ public class McpToolBridge {
         if (StringUtils.isBlank(server.getId())) {
             throw new IllegalArgumentException("server.id 必填");
         }
+        if (!server.hasOwnerBinding()) {
+            throw new IllegalArgumentException("MCP[" + server.getId()
+                    + "] 必须配置 owner-tenant-id 和 owner-user-id；状态型连接禁止跨用户共享");
+        }
+        OwnerContext requestedOwner = new OwnerContext(server.getOwnerUserId(), server.getOwnerTenantId());
+        OwnerContext boundOwner = boundOwners.putIfAbsent(server.getId(), requestedOwner);
+        if (boundOwner != null && !boundOwner.equals(requestedOwner)) {
+            throw new IllegalArgumentException("MCP[" + server.getId() + "] 运行期间不能更换连接归属；需关闭并由运维核对外部状态后重新配置");
+        }
         if (server.getAllowedTools().isEmpty()) {
             McpStdioClient disabled = clients.remove(server.getId());
             if (disabled != null) disabled.close();
@@ -221,6 +233,10 @@ public class McpToolBridge {
         McpProperties.Server cfg = properties.getServers().stream()
                 .filter(server -> serverId.equals(server.getId())).findFirst()
                 .orElseThrow(() -> new IllegalStateException("MCP server configuration disappeared: " + serverId));
+        if (!cfg.hasOwnerBinding() || !Objects.equals(boundOwners.get(serverId),
+                new OwnerContext(cfg.getOwnerUserId(), cfg.getOwnerTenantId()))) {
+            throw new IllegalStateException("MCP 连接归属与配置不一致，拒绝注册工具");
+        }
         requireExactToolAllowlist(cfg, tools);
         List<String> names = new ArrayList<>();
         for (McpStdioClient.McpToolDef t : tools) {
@@ -289,6 +305,16 @@ public class McpToolBridge {
     }
 
     private ToolResult invoke(String serverId, String toolName, String argsJson) {
+        McpProperties.Server configured = properties.getServers().stream()
+                .filter(server -> serverId.equals(server.getId())).findFirst().orElse(null);
+        if (configured == null || !configured.hasOwnerBinding()
+                || !Objects.equals(boundOwners.get(serverId),
+                    new OwnerContext(configured.getOwnerUserId(), configured.getOwnerTenantId()))
+                || !Objects.equals(configured.getOwnerTenantId(), OwnerContext.currentTenantId())
+                || !Objects.equals(configured.getOwnerUserId(), OwnerContext.currentUserId())) {
+            return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                    "MCP 连接未绑定当前已认证用户；请配置匹配的 owner-tenant-id 和 owner-user-id，禁止共享其他用户的进程状态", false);
+        }
         McpStdioClient client = clients.get(serverId);
         if (Objects.isNull(client)) {
             return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
@@ -322,6 +348,7 @@ public class McpToolBridge {
         namesByServer.clear();
         clients.values().forEach(McpStdioClient::close);
         clients.clear();
+        boundOwners.clear();
     }
 
     public List<String> registeredToolNames() {

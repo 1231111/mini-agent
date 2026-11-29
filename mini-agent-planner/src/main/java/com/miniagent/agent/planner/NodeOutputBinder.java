@@ -151,7 +151,9 @@ final class NodeOutputBinder {
         // turns "read package.json" into the whole proof of a research node.
         boolean semanticAcceptance = requireSubmittedJudgeEvidence
                 || dw.isValidation() || !dw.semanticChecks().isEmpty();
-        boolean envelopeAcceptance = semanticAcceptance && !dw.isCommand() && !dw.isFile() && !dw.isMedia();
+        boolean factualAcceptance = FactualEvidencePolicy.applies(node)
+                && dw.semanticChecks().contains(FactualEvidencePolicy.SOURCE_CRITERION);
+        boolean envelopeAcceptance = semanticAcceptance && !dw.isCommand() && (!dw.isFile() || factualAcceptance) && !dw.isMedia();
         if (semanticAcceptance && structuredResult == null) {
             String history = verificationToolEvidence(messages);
             if (StringUtils.isNotBlank(history)) tools = history;
@@ -171,7 +173,9 @@ final class NodeOutputBinder {
             // evidence the executor actually submitted, not a fallback receipt.
             todo = submitted;
         }
-        String executionEvidence = envelopeAcceptance ? ExecutionEvidence.build(todo, messages) : "";
+        String executionEvidence = !envelopeAcceptance ? "" : factualAcceptance
+                ? ExecutionEvidence.buildSources(todo, messages, todo + " " + node.name())
+                : ExecutionEvidence.build(todo, messages);
         if (structuredResult == null && StepEvaluator.looksLikeToolError(tools)) {
             // Do not let an old file path or earlier successful tool hide a failed
             // final action. The evaluator must see the failure before world checks.

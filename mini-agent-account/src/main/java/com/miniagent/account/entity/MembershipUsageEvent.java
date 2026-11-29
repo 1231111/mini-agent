@@ -29,6 +29,9 @@ public class MembershipUsageEvent extends BaseEntity {
     /** Optional client-generated idempotency key; null preserves the legacy report behavior. */
     @Column(name = "event_id", length = 128)
     private String eventId;
+    /** Statistics from a trusted runtime whose provider calls are already reserve/settled. */
+    @Column(name="budgeted",nullable=false)
+    private boolean budgeted;
 
     @Column(name = "plan_code", nullable = false, length = 32)
     private String planCode;

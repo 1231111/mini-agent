@@ -1,6 +1,7 @@
 package com.miniagent.agent.tool;
 
 import com.miniagent.common.SafeSegments;
+import com.miniagent.common.context.OwnerContext;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -26,11 +27,9 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p><b>允许的根</b>（其余一律拒绝，消息里给出放行方式）：</p>
  * <ol>
- *   <li>当前 workspace（子 Agent 会覆盖成自己的隔离目录）；</li>
- *   <li>数据根 {@code miniagent.data.dir}（媒体、上传附件、记忆、技能都在这里，
- *       上传文档的 {@code .extracted.txt} 侧车读取依赖它）；</li>
- *   <li>项目根（{@code user.dir}）—— 编码任务要读真实源码，这是产品能力不是漏洞；</li>
- *   <li>{@code agent.tools.allowed-read-roots} 显式列出的额外根（逗号分隔）。</li>
+ *   <li>服务端验证过的当前 workspace（子 Agent 会覆盖成自己的隔离目录）；</li>
+ *   <li>当前用户的工作目录、上传和生成目录，以及当前会话的媒体目录；</li>
+ *   <li>仅显式本机模式下增加数据根、项目根和 allowed-read-roots；共享服务不开放这些全局根。</li>
  * </ol>
  * 常见密钥库、凭证文件和私钥文件在所有根下默认拒绝；添加额外根不会放宽此 deny rule。
  * 普通源码、配置模板和公开证书不按名称中的 secret/credential 子串拒绝。
@@ -59,6 +58,14 @@ public final class PathGuard {
 
     /** 由配置额外放行的根（{@code agent.tools.allowed-read-roots}）。 */
     private static final Set<Path> EXTRA_ROOTS = ConcurrentHashMap.newKeySet();
+    private static volatile boolean localFilesystemAccess;
+
+    /** Only an explicitly configured single-user host may expose host-wide roots. */
+    public static void setLocalFilesystemAccess(boolean enabled) {
+        localFilesystemAccess = enabled;
+    }
+
+    public static boolean isLocalFilesystemAccess() { return localFilesystemAccess; }
 
     private PathGuard() {
     }
@@ -84,17 +91,38 @@ public final class PathGuard {
     /** 当前允许的根（供日志与自检）。 */
     public static List<Path> allowedRoots() {
         LinkedHashSet<Path> roots = new LinkedHashSet<>();
-        roots.add(BuiltinTools.effectiveWorkspaceRoot());
+        Path override = WorkspaceContext.getRootOverride();
+        if (override != null) roots.add(override.toAbsolutePath().normalize());
         Path dataRoot = dataRoot();
-        if (dataRoot != null) {
-            roots.add(dataRoot);
+        if (localFilesystemAccess) {
+            roots.add(BuiltinTools.effectiveWorkspaceRoot());
+            if (dataRoot != null) roots.add(dataRoot);
+            Path project = projectRoot();
+            if (project != null) roots.add(project);
+            roots.addAll(EXTRA_ROOTS);
+        } else {
+            Long owner = OwnerContext.currentUserId();
+            if (dataRoot != null && owner != null && owner > 0) {
+                String user = owner.toString();
+                if (override == null) addOwnedRoot(roots, dataRoot.resolve("workspace"), user);
+                addOwnedRoot(roots, dataRoot.resolve("media/uploads"), user);
+                addOwnedRoot(roots, dataRoot.resolve("media/generated"), user);
+                String session = WorkspaceContext.getOperationRootSession();
+                if (session == null || session.isBlank()) session = WorkspaceContext.getSessionOverride();
+                if (session != null && !session.isBlank()) {
+                    SafeSegments.requireValid(session, "会话标识");
+                    addOwnedRoot(roots, dataRoot.resolve("media/conversations"), session);
+                }
+            }
         }
-        Path project = projectRoot();
-        if (project != null) {
-            roots.add(project);
-        }
-        roots.addAll(EXTRA_ROOTS);
         return List.copyOf(roots);
+    }
+
+    private static void addOwnedRoot(Set<Path> roots, Path base, String owner) {
+        Path expected = realPathOfNearestExisting(base).resolve(owner).normalize();
+        Path actual = realPathOfNearestExisting(base.resolve(owner));
+        // A user-directory link to a neighbour must not redefine the ownership boundary.
+        if (actual.equals(expected)) roots.add(actual);
     }
 
     private static Path dataRoot() {

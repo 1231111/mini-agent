@@ -87,7 +87,12 @@ public class MiniMaxMusicService {
                 return errorJson(ToolErrorCode.INVALID_ARGUMENT, "缺少主题或歌词",
                         "prompt / lyrics 至少给一个");
             }
-            lyrics = writeLyrics(prompt, params.getTitle());
+            try {
+                lyrics = writeLyrics(prompt, params.getTitle());
+            } catch (MiniMaxException e) {
+                return e.outcome != null ? e.outcome.unknown("unknown", e.getMessage())
+                        : errorJson(e.code(), "MiniMax 写词失败", e.getMessage());
+            }
         }
         return submitMusic(prompt, lyrics, params.getTitle(), instrumental);
     }
@@ -99,8 +104,12 @@ public class MiniMaxMusicService {
         if (StringUtils.isNotBlank(title)) {
             body.put("title", title.trim());
         }
+        MusicRequestOutcome outcome = new MusicRequestOutcome("minimax", "lyrics_generation");
         try {
-            JsonNode resp = post(PATH_LYRICS, body, LYRICS_TIMEOUT_SECONDS);
+            JsonNode resp = post(PATH_LYRICS, body, LYRICS_TIMEOUT_SECONDS, outcome);
+            if (!resp.path("base_resp").path("status_code").isIntegralNumber()) {
+                throw new MiniMaxException(outcome, "MiniMax 写词响应缺少明确状态，需核对原请求");
+            }
             int code = resp.path("base_resp").path("status_code").asInt(-1);
             if (code != 0) {
                 log.warn("MiniMax 写词失败 code={} msg={}", code,
@@ -109,6 +118,7 @@ public class MiniMaxMusicService {
             }
             return text(resp, "lyrics");
         } catch (MiniMaxException e) {
+            if (e.outcome != null) throw e;
             log.warn("MiniMax 写词请求失败: {}", e.getMessage());
             return "";
         }
@@ -133,11 +143,13 @@ public class MiniMaxMusicService {
         audio.put("format", "mp3");
         body.set("audio_setting", audio);
 
+        MusicRequestOutcome outcome = new MusicRequestOutcome("minimax", "music_generation");
         JsonNode resp;
         try {
-            resp = post(PATH_MUSIC, body, MUSIC_TIMEOUT_SECONDS);
+            resp = post(PATH_MUSIC, body, MUSIC_TIMEOUT_SECONDS, outcome);
         } catch (MiniMaxException e) {
-            return errorJson(e.code(), "MiniMax 生歌失败", e.getMessage());
+            return e.outcome != null ? e.outcome.unknown("unknown", e.getMessage())
+                    : errorJson(e.code(), "MiniMax 生歌失败", e.getMessage());
         }
         int code = resp.path("base_resp").path("status_code").asInt(0);
         if (code != 0) {
@@ -148,31 +160,26 @@ public class MiniMaxMusicService {
         JsonNode data = resp.path("data");
         int status = data.path("status").asInt(0);
         if (status == 1) {
-            return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "歌曲仍在合成",
-                    "同步接口返回合成中，请稍后用相同参数重试");
+            return outcome.unknown("processing", "歌曲仍在合成，原请求可能已计费；禁止重新提交生成请求");
         }
         String audioField = text(data, "audio");
         if (StringUtils.isBlank(audioField)) {
-            return errorJson(ToolErrorCode.EMPTY_RESULT, "响应没有音频",
-                    snippet(resp));
+            return outcome.unknown("accepted_without_audio", "供应商响应未交付音频，需核对原请求");
         }
         byte[] bytes;
         try {
             bytes = audioField.startsWith("http") ? download(audioField) : decodeHex(audioField);
         } catch (GuardedHttpClient.NetworkRejectedException rejected) {
-            return errorJson(ToolErrorCode.PERMISSION_DENIED,
-                    "MiniMax 返回的音频下载地址违反网络安全策略",
-                    "已拒绝访问 localhost、私有网络或重定向到私有网络的地址");
+            return outcome.unknown("delivery_failed", "歌曲可能已生成，但音频下载地址违反网络安全策略；需核对原请求");
         }
         if (bytes == null || bytes.length == 0) {
             if (audioField.startsWith("http")) {
-                return errorJson(ToolErrorCode.EXECUTION_FAILED, "音频下载或格式校验失败",
-                        "未将未经验证的远端音频链接作为成功交付");
+                return outcome.unknown("delivery_failed", "音频下载或格式校验失败；需核对原请求，禁止重新生成");
             }
-            return errorJson(ToolErrorCode.EMPTY_RESULT, "音频解码失败", snippet(resp));
+            return outcome.unknown("delivery_failed", "音频解码失败；需核对原请求，禁止重新生成");
         }
         if (!GuardedMediaDownloader.isRecognizedAudio(bytes)) {
-            return errorJson(ToolErrorCode.EXECUTION_FAILED, "音频格式校验失败", "响应未包含已识别的音频容器");
+            return outcome.unknown("delivery_failed", "音频格式校验失败；需核对原请求，禁止重新生成");
         }
         String filename = "minimax_" + System.currentTimeMillis() + "_"
                 + ThreadLocalRandom.current().nextInt(10000) + ".mp3";
@@ -181,42 +188,48 @@ public class MiniMaxMusicService {
             log.info("MiniMax 生歌已落盘: {}（{} 字节） title={}", url, bytes.length, title);
             return "![生成的歌曲](" + url + ")";
         } catch (IllegalStateException noOwner) {
-            return errorJson(ToolErrorCode.INTERNAL_ERROR, "无法落盘：缺少登录用户上下文",
-                    noOwner.getMessage());
+            return outcome.unknown("delivery_failed", "音频已生成但无法落盘：缺少登录用户上下文；禁止重新生成");
         } catch (Exception e) {
             log.warn("MiniMax 落盘失败: {}", e.getMessage());
-            return errorJson(ToolErrorCode.INTERNAL_ERROR, "落盘失败", e.getMessage());
+            return outcome.unknown("delivery_failed", "音频已生成但落盘失败；需恢复交付，禁止重新生成");
         }
     }
 
-    private JsonNode post(String path, ObjectNode body, int timeoutSeconds) {
+    private JsonNode post(String path, ObjectNode body, int timeoutSeconds, MusicRequestOutcome outcome) {
         String root = StringUtils.removeEnd(baseUrl.trim(), "/");
         HttpRequest request = HttpRequest.newBuilder(URI.create(root + path))
                 .timeout(Duration.ofSeconds(timeoutSeconds))
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
+                .header("X-Request-ID", outcome.requestId())
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
         HttpResponse<String> response;
         try {
             response = HTTP.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (IOException e) {
-            throw new MiniMaxException(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "网络异常：" + e.getMessage());
+            throw new MiniMaxException(outcome, "MiniMax 请求回执丢失，无法确认是否已受理");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new MiniMaxException(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "请求被中断");
+            throw new MiniMaxException(outcome, "MiniMax 请求被中断，无法确认是否已受理");
+        }
+        outcome.observeRequestId(response.headers().firstValue("x-request-id").orElse(null));
+        if (response.statusCode() >= 500 || response.statusCode() == 408 || response.statusCode() == 202) {
+            try { outcome.observe(MAPPER.readTree(response.body())); } catch (Exception ignored) {}
+            throw new MiniMaxException(outcome, "MiniMax 返回 HTTP " + response.statusCode() + "，无法确认原请求最终状态");
         }
         if (response.statusCode() != 200) {
             throw new MiniMaxException(SongGenerationService.errorCodeFor(response.statusCode()),
                     "HTTP " + response.statusCode() + "：" + snippet(response.body()));
         }
         try {
-            return MAPPER.readTree(response.body());
+            JsonNode parsed = MAPPER.readTree(response.body());
+            if (parsed == null || !parsed.isObject()) throw new IllegalArgumentException("missing response object");
+            outcome.observe(parsed);
+            return parsed;
         } catch (Exception e) {
-            throw new MiniMaxException(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "响应不是合法 JSON：" + snippet(response.body()));
+            throw new MiniMaxException(outcome, "MiniMax 响应无法解析，需核对原请求");
         }
     }
 
@@ -318,10 +331,18 @@ public class MiniMaxMusicService {
 
     private static final class MiniMaxException extends RuntimeException {
         private final ToolErrorCode code;
+        private final MusicRequestOutcome outcome;
 
         MiniMaxException(ToolErrorCode code, String message) {
             super(message);
             this.code = code == null ? ToolErrorCode.EXECUTION_FAILED : code;
+            this.outcome = null;
+        }
+
+        MiniMaxException(MusicRequestOutcome outcome, String message) {
+            super(message);
+            this.code = ToolErrorCode.OUTCOME_UNKNOWN;
+            this.outcome = outcome;
         }
 
         ToolErrorCode code() {

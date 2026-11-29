@@ -78,6 +78,19 @@ class PlannerCompilerContractTest {
                 .contains("代码改动目标没有对应的代码交付节点"));
     }
 
+    @Test
+    void everyChangedSourceMustHaveATransitiveIndependentTest() {
+        TaskGraph first = codeGraph("first.js", "first.js");
+        TaskNode second = new TaskNode("other", "实现第二个源码文件", "code", List.of(), List.of(),
+                List.of("second.js"), TaskNodeStatus.PENDING, 80, DoneWhen.file("second.js"), "", "", 0, "");
+        List<TaskNode> nodes = new ArrayList<>(first.nodes());
+        nodes.add(second);
+        PlanValidationReport report = new PlanValidator().validate(new TaskGraph(nodes),
+                TaskPlan.of("重构代码并运行测试").withArtifactDeliveryRequested(true), null, null);
+        assertThat(report.errors()).anySatisfy(error -> assertThat(error.type())
+                .isEqualTo(PlanValidationReport.ValidationError.Type.MISSING_CODE_VALIDATION));
+    }
+
     private static TaskGraph codeGraph(String outputLabel, String declaredPath) {
         return new TaskGraph(List.of(
                 new TaskNode("implementation", "实现业务代码并交付功能", "code", List.of(), List.of(),

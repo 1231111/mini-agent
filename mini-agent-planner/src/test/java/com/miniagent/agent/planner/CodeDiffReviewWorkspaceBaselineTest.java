@@ -73,6 +73,8 @@ class CodeDiffReviewWorkspaceBaselineTest {
             assertThat(review.passed()).isTrue();
             ArgumentCaptor<ChatRequest> request = ArgumentCaptor.forClass(ChatRequest.class);
             verify(reviewer).chat(request.capture());
+            assertThat(request.getValue().parameters().maxOutputTokens())
+                    .isEqualTo(com.miniagent.agent.todo.LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS);
             String payload = ((dev.langchain4j.data.message.UserMessage)
                     request.getValue().messages().get(1)).singleText();
             assertThat(payload).contains("index.html", "inside-before", "inside-after")
@@ -288,6 +290,8 @@ class CodeDiffReviewWorkspaceBaselineTest {
         assertThat(review.hasChanges()).isTrue();
         ArgumentCaptor<ChatRequest> request = ArgumentCaptor.forClass(ChatRequest.class);
         verify(reviewer).chat(request.capture());
+        assertThat(request.getValue().parameters().maxOutputTokens()).isEqualTo(512)
+                .isEqualTo(com.miniagent.agent.todo.LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS);
         String payload = ((dev.langchain4j.data.message.UserMessage)
                 request.getValue().messages().get(1)).singleText();
         assertThat(payload).contains("UNTRUSTED_CODE_DIFF", "index.html", "<main>before</main>",

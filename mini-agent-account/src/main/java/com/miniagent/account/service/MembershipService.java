@@ -36,11 +36,8 @@ import java.util.concurrent.ThreadLocalRandom;
 /**
  * 会员等级与充值。
  *
- * <h3>套餐 token 数是展示元数据，不是 Agent 的本地限额</h3>
- *
- * <p>Agent 不强制执行租户或用户的 token 日限额。用户配置的模型 API key
- * 由对应模型服务商按其账户策略限流/计费。会员套餐中的 {@code dailyTokenLimit}
- * 与租户表中保留的旧字段仅作兼容和展示，不是用量或计费真相源。
+ * <p>配置账号服务的执行实例通过 {@link TokenBudgetLedgerService} 在每次模型调用前预占，
+ * 响应后按实际用量结算；套餐和管理员覆盖值共同决定用户每日额度。
  *
  * <h3>用量明细</h3>
  *
@@ -75,6 +72,9 @@ public class MembershipService {
     private MembershipUsageEventRepository usageEvents;
     @Autowired
     private com.miniagent.account.repository.UserDailyUsageRepository dailyUsage;
+
+    @Autowired(required = false)
+    private TokenBudgetLedgerService tokenBudgets;
 
     /** 与客户机配额日切同一时区，避免「云端的今天」和「本机的今天」差一天。 */
     @Value("${agent.quota.zone-id:Asia/Shanghai}")
@@ -225,10 +225,9 @@ public class MembershipService {
      * {@code membership_usage_events}（历史上报，旧表）。过渡期里两套数据可能一方有、一方没有，
      * 取大的那个更保守 —— 宁可提前拦，也不要因为统计口径切换而让实际超额。</p>
      *
-     * <p>这里只做判定，不做扣减：额度是「今天累计到多少」，不是「还剩多少余额」，
-     * 所以不存在并发扣减的问题，也就不需要悲观锁。</p>
+     * <p>权威额度包含已用量和调用中的预占，账务服务通过用户行锁与调用预占串行。</p>
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public EntitlementView entitlementOf(Long userId) {
         LocalDate today = LocalDate.now(quotaZone);
         // 只查一次：limit 和 planCode 来自同一个订阅视图，查两次会多一次数据库往返。
@@ -241,13 +240,20 @@ public class MembershipService {
                 today.atStartOfDay(), today.plusDays(1).atStartOfDay());
         long fromEvents = legacy == null ? 0 : legacy.inputTokens() + legacy.outputTokens();
         long used = Math.max(fromDetails, fromEvents);
+        long reserved = 0;
+        if (tokenBudgets != null) {
+            var balance = tokenBudgets.balance(userId);
+            limit = balance.limitTokens();
+            used = balance.usedTokens();
+            reserved = balance.reservedTokens();
+        }
 
         LocalDate resetAt = today.plusDays(1);
         if (limit <= 0) {
             return new EntitlementView(true, planCode, 0, used, -1, resetAt, "");
         }
-        boolean allowed = used < limit;
-        long remaining = Math.max(0, limit - used);
+        boolean allowed = used < limit && reserved < limit - used;
+        long remaining = Math.max(0, limit - used - reserved);
         return new EntitlementView(allowed, planCode, limit, used, remaining, resetAt,
                 allowed ? "" : "今日 token 额度已用完（" + used + " / " + limit + "），"
                         + resetAt + " 后恢复。");

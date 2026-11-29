@@ -58,6 +58,9 @@ class RecoveryBudgetContractTest {
             assertThat(RecoveryBudget.roundUsed(next)).isZero();
             assertThat(RecoveryBudget.classUsed(next, FailureClass.LOCAL_REPAIR)).isZero();
             assertThat(next.execution()).containsEntry(PlannerStateStore.EXECUTION_RECOVERY_COUNT_TOTAL, 1);
+            // A user round restores budget, not permission to repeat an unchanged
+            // failed strategy. A real paired read supplies new diagnostic state.
+            next = withNewReadEvidence(store, next, "actual source contents after user correction");
             StateSnapshot second = engine.recover(SESSION, next, diagnosis()).orElseThrow();
             assertThat(second.recoveryCount()).isEqualTo(2);
             assertThat(second.execution()).containsEntry(PlannerStateStore.EXECUTION_RECOVERY_COUNT_TOTAL, 2)
@@ -141,7 +144,15 @@ class RecoveryBudgetContractTest {
         for (int i = 0; i < 5; i++) base = store.commit(SESSION, base.version(), base.withRecoveryInc());
         PlannerProperties properties = properties(1, 1);
         GoalCompiler compiler = mock(GoalCompiler.class);
-        TaskGraph replacement = new TaskGraph(List.of(work().withStatus(TaskNodeStatus.PENDING)));
+        // A reset of the same failed node is correctly rejected as unchanged.
+        // This budget test proposes a real new source read before retrying the
+        // unchanged frozen report obligation, so an applied recovery is eligible.
+        TaskNode sourceRead = new TaskNode("fresh-source", "补取当前源文件事实", "file_read", List.of("done"),
+                List.of(), List.of("current-source-facts"), TaskNodeStatus.PENDING, 50, DoneWhen.note(),
+                "read_file", Map.of("path", "source.txt"), "", List.of(), "", 0, "");
+        TaskNode report = work().withStatus(TaskNodeStatus.PENDING)
+                .withIdentityAndDependencies("work", List.of("fresh-source"));
+        TaskGraph replacement = new TaskGraph(List.of(sourceRead, report));
         when(compiler.compileWithCorrection(any(), anyString(), any(), anyString(), anyList(), any()))
                 .thenReturn(new GoalCompiler.CompileResult(base.goal(), replacement, false,
                         GoalCompiler.CompilationSource.MODEL, "", TaskIntent.fromGoal(base.goal())));
@@ -167,7 +178,7 @@ class RecoveryBudgetContractTest {
         try (var round = RecoveryBudget.bindRound("user-replan", true)) {
             base = normalize(store, base);
             Object attempt = ReflectionTestUtils.invokeMethod(loop, "tryLlmReplan", SESSION, "fence", base,
-                    base.graph().byId("work").withStatus(TaskNodeStatus.RUNNING), dx, recoveryModel, "continue",
+                    base.graph().byId("work"), dx, recoveryModel, "continue",
                     TaskPlan.of("complete report"), List.of(), false);
             assertThat(attempt).isNotNull();
             StateSnapshot replanned = store.get(SESSION).orElseThrow();
@@ -214,6 +225,7 @@ class RecoveryBudgetContractTest {
             assertThat(resumed.execution()).doesNotContainKeys("recoveryBudgetBlocked", PlanningLoop.EXECUTION_HUMAN_WAIT);
             assertThat(RecoveryBudget.roundUsed(resumed)).isZero();
             StateSnapshot next = markFailed(store, resumed);
+            next = withNewReadEvidence(store, next, "actual source state after the user supplied the missing file");
             assertThat(recovery.recover(SESSION, next, diagnosis())).isPresent();
         }
     }
@@ -225,6 +237,15 @@ class RecoveryBudgetContractTest {
                 TaskNodeStatus.SUCCESS, 90, DoneWhen.note(), "", "", 0, "accepted");
         store.init(SESSION, "execution-contract", goal, new TaskGraph(List.of(done, work())));
         return store;
+    }
+
+    private static StateSnapshot withNewReadEvidence(PlannerStateStore store, StateSnapshot snapshot, String receipt) {
+        List<dev.langchain4j.data.message.ChatMessage> messages = List.of(
+                AiMessage.from(dev.langchain4j.agent.tool.ToolExecutionRequest.builder()
+                        .id("new-current-read").name("read_file").arguments("{\"path\":\"source.txt\"}").build()),
+                dev.langchain4j.data.message.ToolExecutionResultMessage.from("new-current-read", "read_file", receipt));
+        TaskNode node = snapshot.graph().byId("work").withOutput(ExecutionEvidence.build("", messages));
+        return store.commit(SESSION, snapshot.version(), snapshot.withGraph(snapshot.graph().replace(node)));
     }
     private static TaskNode work() {
         return new TaskNode("work", "complete remaining work", "research", List.of("done"), List.of(), List.of(),

@@ -675,6 +675,8 @@ public class PlanningLoop {
             }
             case NONE -> { }
         }
+        snap = resetRoundRecoveryBudget(sessionId, snap);
+        snap = authorizeWorkspaceRepair(sessionId, snap);
 
         if (compiled.degraded()) {
             log.warn("PlanningLoop 使用降级编译结果执行 session={} source={} reason={}",
@@ -813,9 +815,25 @@ public class PlanningLoop {
                         continue;
                     }
                 }
+                // Renew before the final evidence reads: lease I/O may itself
+                // block long enough for the workspace to change.
+                if (!sessionLock.renewSessionLock(sessionId, fencingToken)) {
+                    return RunOutcome.failed("任务执行租约已失效，已停止确认完成。", "SESSION_LOCK_LOST");
+                }
                 if (codeReviewRequired && (codeDiffReviewService == null
                         || !codeDiffReviewService.isCurrent(codeReviewBaseline, acceptedCodeReviewHash))) {
                     acceptedCodeReviewHash = "";
+                    continue;
+                }
+                // A source may have changed after graph evaluation but before the
+                // review captured its diff. The reviewed source must still be the
+                // source certified by the command receipts, after every slow gate.
+                StepEvaluator.GraphEval currentCommandEvidence = stepEvaluator.revalidateCommandEvidence(snap.graph());
+                if (!currentCommandEvidence.ok()) {
+                    acceptedAnswer = null;
+                    acceptedCodeReviewHash = "";
+                    // Re-enter the normal graph-evaluation recovery path with its
+                    // exact failing node and frozen acceptance contract.
                     continue;
                 }
                 // Acceptance can run a slow model or read external state. Fence
@@ -1037,7 +1055,6 @@ public class PlanningLoop {
                         "OUTCOME_UNKNOWN");
             }
             boolean anyFail = false;
-            boolean noProgressAbort = false;
             TaskGraph g = snap.graph();
             List<NodeOutcome> pendingOutcomes = new ArrayList<>();
             for (ActionSpec action : proposal.actions()) {
@@ -1203,11 +1220,22 @@ public class PlanningLoop {
                     anyFail = true;
                     String failureReason = AgentLoop.NO_PROGRESS.equals(step.endReason())
                             ? clip(step.text(), AWAITING_HINT_CHARS) : ev.reason();
+                    StepEvaluator.CommandReceipt failedCommand = failedFrozenCommand(node, step.commandReceipts());
                     g = g.replace(node.withStatus(TaskNodeStatus.FAILED)
-                            .withToolStatus(step.structuredResult() == null
+                            .withToolStatus(failedCommand != null ? failedCommand.result().status() : step.structuredResult() == null
                                     ? null : step.structuredResult().status()).withError(failureReason)
-                            .withOutput(bound.evidence(), bound.bindings()));
-                    FailureDiagnosis dx = feedback != null
+                            .withOutput(ExecutionEvidence.build(clip(failureReason, 400), step.messages()), bound.bindings()));
+                    // A later todo submission or read must not replace the real
+                    // verifier failure with its own successful result. Classify
+                    // the latest paired invocation of the frozen command first.
+                    FailureDiagnosis dx = failedCommand != null
+                            ? recoveryEngine.diagnose(node, failedCommand.toolName(),
+                                    failureReason + "\n" + failedCommand.result().message(),
+                                    failedCommand.result().errorCode())
+                            : noProgress
+                            ? recoveryEngine.diagnoseSemanticFailure(node, diagnoseTool(node, step.lastTool()),
+                                    "NO_PROGRESS: " + failureReason)
+                            : feedback != null
                             ? recoveryEngine.diagnoseAcceptance(node, diagnoseTool(node, step.lastTool()), feedback)
                             : semanticAcceptance && !noProgress
                             ? recoveryEngine.diagnoseSemanticFailure(node, diagnoseTool(node, step.lastTool()), failureReason)
@@ -1224,27 +1252,12 @@ public class PlanningLoop {
                         log.warn("状态冲突，触发 replan: {}", e.getMessage());
                         break;
                     }
-                    if (AgentLoop.NO_PROGRESS.equals(step.endReason())) {
-                        // A repeated tool/result fingerprint is not a normal execution
-                        // failure to feed back into the same model loop. Persist it as a
-                        // failed node and stop this graph run; a later explicit user retry
-                        // starts a fresh, inspectable attempt.
-                        unfinishedReason = AgentLoop.NO_PROGRESS;
-                        unfinishedDetail = failureReason;
-                        noProgressAbort = true;
-                        continue;
-                    }
                     RecoveryAttempt recovery = applyRecoveryOrCancel(sessionId, fencingToken, snap, node, dx, action.taskId(),
                             chat, userMessage, taskPlan, history);
                     if (recovery.stop() != null) return recovery.stop();
                     snap = recovery.snapshot();
                     g = snap.graph();
                 }
-            }
-            if (noProgressAbort) {
-                todoProjector.project(sessionId,
-                        stateStore.get(sessionId).map(StateSnapshot::graph).orElse(g));
-                break executionLoop;
             }
             if (!anyFail) {
                 try {
@@ -1800,6 +1813,7 @@ public class PlanningLoop {
                 && EvidenceRepairPolicy.active(repairSnapshot, focusTask);
         LoopTurnPolicy effectivePolicy = evidenceRepair ? new EvidenceRepairPolicy(policy,
                 EvidenceRepairPolicy.allowedPaths(repairSnapshot, focusTask),
+                EvidenceRepairPolicy.allowedUrls(repairSnapshot, focusTask),
                 () -> EvidenceRepairPolicy.reserve(stateStore, sessionId, proposal.executionId(),
                         proposal.basedOnPlanVersion(), focusTask)) : policy;
         TaskNode recoveryFocus = repairSnapshot == null ? null : repairSnapshot.graph().byId(focusTask);
@@ -2331,6 +2345,18 @@ public class PlanningLoop {
         static RecoveryAttempt applied(StateSnapshot snapshot) { return new RecoveryAttempt(snapshot, null); }
     }
 
+    static PlanValidationReport recoveryStrategyValidation(StateSnapshot snapshot, TaskNode node,
+                                                           FailureDiagnosis diagnosis, TaskGraph candidate) {
+        try {
+            RecoveryStrategyHistory.Check checked = RecoveryStrategyHistory.checkCandidate(snapshot, node, diagnosis,
+                    ExecutionEvidence.fromEnvelope(node.output()), candidate);
+            return new PlanValidationReport(checked.allowed() ? List.of() : List.of(checked.code() + ": " + checked.reason()),
+                    List.of(), true);
+        } catch (IllegalArgumentException invalid) {
+            return new PlanValidationReport(List.of("RECOVERY_STRATEGY_INVALID: 恢复历史或候选因果图无法核验"), List.of(), true);
+        }
+    }
+
     private RecoveryAttempt rejectRecovery(String sessionId, StateSnapshot snap, String reason) {
         StateSnapshot latest = stateStore.get(sessionId).orElse(snap);
         todoProjector.project(sessionId, latest);
@@ -2340,6 +2366,30 @@ public class PlanningLoop {
     }
 
     /** Normalize the trusted request round; automatic wakes never mint a new allowance. */
+    private StateSnapshot authorizeWorkspaceRepair(String sessionId, StateSnapshot snapshot) {
+        if (com.miniagent.agent.core.GoalContinuationContext.active()) return snapshot;
+        StateSnapshot authorized = WorkspaceRepairAuthority.grant(snapshot,
+                com.miniagent.agent.permission.PermissionContext.sessionId(),
+                com.miniagent.common.context.OwnerContext.currentUserId(),
+                com.miniagent.common.context.OwnerContext.effectiveTenantId(),
+                com.miniagent.agent.core.TaskExecutionContext.currentTaskId(),
+                com.miniagent.agent.tool.WorkspaceContext.getRootOverride(),
+                com.miniagent.agent.permission.PermissionContext.mode(),
+                com.miniagent.agent.permission.PermissionContext.confirmPolicy(),
+                com.miniagent.agent.permission.PermissionContext.planApproved(), System.currentTimeMillis());
+        if (authorized.execution().equals(snapshot.execution())) return snapshot;
+        try { return stateStore.commit(sessionId, snapshot.version(), authorized); }
+        catch (PlannerStateStore.VersionConflictException stale) {
+            StateSnapshot latest = stateStore.get(sessionId).orElse(snapshot);
+            if (!java.util.Objects.equals(snapshot.executionId(), latest.executionId())
+                    || !java.util.Objects.equals(snapshot.sessionId(), latest.sessionId())
+                    || !java.util.Objects.equals(snapshot.execution().get(RecoveryBudget.ROUND_ID),
+                            latest.execution().get(RecoveryBudget.ROUND_ID)))
+                throw new IllegalStateException("Workspace authorization lost its original execution scope");
+            return latest;
+        }
+    }
+
     private StateSnapshot resetRoundRecoveryBudget(String sessionId, StateSnapshot snap) {
         Map<String, Object> exec = RecoveryBudget.prepare(snap);
         if (exec.equals(snap.execution())) return snap;
@@ -2391,8 +2441,10 @@ public class PlanningLoop {
             return RecoveryAttempt.applied(stateStore.get(sessionId).orElse(snap));
         }
         if (!atLimit) {
-            log.warn("Recovery 失败 task={}", taskId);
-            return RecoveryAttempt.applied(stateStore.get(sessionId).orElse(snap));
+            StateSnapshot latest = stateStore.get(sessionId).orElse(snap);
+            if (latest.version() != snap.version()) return RecoveryAttempt.applied(latest);
+            return blockRecoveryAnalysis(sessionId, snap, node,
+                    "没有通过校验的新恢复策略；已保留失败证据和产物，请补充真实状态或修订方案后继续。");
         }
         log.warn("Recovery 耗尽，保留节点等待用户继续 task={}", taskId);
         TaskNode latest = snap.graph().byId(node.id());
@@ -2458,7 +2510,8 @@ public class PlanningLoop {
             return RecoveryAttempt.notApplicable();
         }
         TaskNode currentFailedNode = snap.graph().byId(node.id());
-        if (currentFailedNode == null || currentFailedNode.status() == TaskNodeStatus.OUTCOME_UNKNOWN
+        if (currentFailedNode == null || currentFailedNode.status() == TaskNodeStatus.SUCCESS
+                || currentFailedNode.status() == TaskNodeStatus.OUTCOME_UNKNOWN
                 || currentFailedNode.status() == TaskNodeStatus.RUNNING
                 || currentFailedNode.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN)
             return RecoveryAttempt.notApplicable();
@@ -2471,7 +2524,7 @@ public class PlanningLoop {
         // model decision separates absent observations from actual defects;
         // no language-specific error matching decides the next business action.
         FailureRecoveryPlanner.Decision decision = null;
-        if (dx.kind() == FailureKind.EVAL_FAILED) {
+        {
             ChatModel recoveryChat = goalCompiler.resolvePlannerChat(chat);
             ActionProposal observation = graphScheduler.propose(snap, List.of(currentFailedNode), 1);
             List<String> available = toolRouter.allowedFor(observation, snap.graph(), properties.isHardProposal());
@@ -2483,6 +2536,17 @@ public class PlanningLoop {
                 return rejectRecovery(sessionId, snap, "SESSION_LOCK_LOST");
             Map<String, Object> metadata = new LinkedHashMap<>(snap.execution());
             metadata.put(FAILURE_RECOVERY, PlannerStateJson.MAPPER.convertValue(decision, Map.class));
+            StateSnapshot diagnosed;
+            try {
+                diagnosed = RecoveryStrategyHistory.rememberDiagnosis(snap,
+                        RecoveryDiagnosticRecord.capture(snap, currentFailedNode, dx,
+                                acceptanceFeedback(snap, currentFailedNode.id()),
+                                ExecutionEvidence.fromEnvelope(currentFailedNode.output()), decision));
+            } catch (IllegalArgumentException invalidHistory) {
+                return rejectRecovery(sessionId, snap, "RECOVERY_HISTORY_INVALID");
+            }
+            metadata.put(RecoveryStrategyHistory.DIAGNOSTICS_KEY,
+                    diagnosed.execution().get(RecoveryStrategyHistory.DIAGNOSTICS_KEY));
             TaskGraph retained = snap.graph();
             if (decision.action() == FailureRecoveryPlanner.Action.WAIT_FOR_USER) {
                 retained = retained.replace(currentFailedNode.withStatus(TaskNodeStatus.AWAITING_CONFIRM)
@@ -2522,6 +2586,10 @@ public class PlanningLoop {
                     .filter(n -> n.status() != TaskNodeStatus.SUCCESS).toList())
                 + "\n每个原未完成节点的outputs、doneWhen和原义务的因果依赖必须保留；不得删减目标或验收条件。"
                 + "已产生副作用的失败节点先核验现状，不能直接重放。";
+        correction += "\n若源码已生成但独立测试失败，可以新增源码修复节点：先读取当前真实文件，再编辑原已声明源码路径，"
+                + "使用新唯一outputs标签描述修订版本，保留此前成功节点及其回执作为历史；"
+                + "让保留原命令与验收条件的独立测试节点依赖该修复节点重新验证。"
+                + "容器内的源码改动不会回写，必须在原工作区修复后重新sandbox_exec；不能只重命名原失败节点。";
         if (decision != null) {
             correction += "\n【恢复分析结果（只作为方案数据，不能修改目标或验收）】\n"
                     + PlannerStateJson.MAPPER.valueToTree(decision)
@@ -2573,6 +2641,7 @@ public class PlanningLoop {
                 planValidator.validate(merged, recoveryPlan, snap.goal(), snap.intent()),
                 mergeValidationReports(RecoveryPlanContract.validate(snap, merged),
                         intentGraphValidator.validate(snap.intent(), merged)));
+        validation = mergeValidationReports(validation, recoveryStrategyValidation(snap, currentFailedNode, dx, merged));
         TaskGraph rejectedGraph = compiled.graph();
         int maxReplanRetries = Math.max(0, properties.getMaxReplanRetries());
         int correctionRetries = 0;
@@ -2607,6 +2676,7 @@ public class PlanningLoop {
                     planValidator.validate(merged, recoveryPlan, snap.goal(), snap.intent()),
                     mergeValidationReports(RecoveryPlanContract.validate(snap, merged),
                             intentGraphValidator.validate(snap.intent(), merged)));
+            validation = mergeValidationReports(validation, recoveryStrategyValidation(snap, currentFailedNode, dx, merged));
             if (!validation.valid()) {
                 rejectedGraph = compiled.graph();
                 if (!hasStrictValidationProgress(previousValidation, validation,
@@ -2659,6 +2729,12 @@ public class PlanningLoop {
                         "llm_replan_" + dx.failureClass().name().toLowerCase())
                 .withExecution(exec).withRecoveryInc();
         patched = RecoveryExecutionGuard.register(patched, snap, merged);
+        try {
+            patched = RecoveryStrategyHistory.rememberApplied(patched, snap, currentFailedNode, dx,
+                    ExecutionEvidence.fromEnvelope(currentFailedNode.output()), decision, merged);
+        } catch (IllegalArgumentException invalidHistory) {
+            return rejectRecovery(sessionId, snap, "RECOVERY_HISTORY_INVALID");
+        }
         if (!sessionLock.renewSessionLock(sessionId, fencingToken)) {
             return rejectRecovery(sessionId, snap, "SESSION_LOCK_LOST");
         }
@@ -3177,6 +3253,24 @@ public class PlanningLoop {
             }
         }
         return List.copyOf(receipts);
+    }
+
+    static StepEvaluator.CommandReceipt failedFrozenCommand(TaskNode node,
+                                                           List<StepEvaluator.CommandReceipt> receipts) {
+        if (node == null || node.doneWhen() == null || !node.doneWhen().isCommand() || receipts == null) return null;
+        String expected = node.doneWhen().criteria().replace("\r\n", "\n").trim();
+        for (int i = receipts.size() - 1; i >= 0; i--) {
+            StepEvaluator.CommandReceipt receipt = receipts.get(i);
+            if (receipt == null || !("sandbox_exec".equals(receipt.toolName())
+                    || "exec_command".equals(receipt.toolName()))) continue;
+            String actual = commandFromArguments(receipt.arguments()).replace("\r\n", "\n").trim();
+            if (!expected.equals(actual)) continue;
+            // The latest attempt is authoritative. An earlier failure cannot
+            // override a later success, and unrelated commands cannot diagnose
+            // this node's frozen verifier.
+            return receipt.result() != null && !receipt.result().isSuccess() ? receipt : null;
+        }
+        return null;
     }
 
     private static String commandEvidence(StepExec step, TaskNode node) {

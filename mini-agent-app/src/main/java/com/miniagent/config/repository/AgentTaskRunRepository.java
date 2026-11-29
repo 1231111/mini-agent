@@ -10,6 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import org.springframework.data.domain.Pageable;
 
 public interface AgentTaskRunRepository extends JpaRepository<AgentTaskRun, Long> {
 
@@ -19,6 +20,30 @@ public interface AgentTaskRunRepository extends JpaRepository<AgentTaskRun, Long
     long countByUserIdAndStatus(Long userId, AgentTaskRun.Status status);
 
     List<AgentTaskRun> findByStatus(AgentTaskRun.Status status);
+
+    @Query("""
+            select r from AgentTaskRun r where r.status = :status and r.id > :afterId
+            order by r.id asc
+            """)
+    List<AgentTaskRun> findStatusAfter(@Param("status") AgentTaskRun.Status status,
+                                      @Param("afterId") long afterId, Pageable page);
+
+    @Query("""
+            select r from AgentTaskRun r where r.status = :status and r.finishedAt >= :since
+            and not exists (select n.id from AgentTaskRun n where n.sessionId = r.sessionId and n.id > r.id)
+            order by r.id desc
+            """)
+    List<AgentTaskRun> findLatestInterrupted(@Param("status") AgentTaskRun.Status status,
+                                           @Param("since") LocalDateTime since, Pageable page);
+
+    @Query("""
+            select r from AgentTaskRun r where r.status = :status and r.finishedAt >= :since and r.id < :beforeId
+            and not exists (select n.id from AgentTaskRun n where n.sessionId = r.sessionId and n.id > r.id)
+            order by r.id desc
+            """)
+    List<AgentTaskRun> findLatestInterruptedBefore(@Param("status") AgentTaskRun.Status status,
+                                                 @Param("since") LocalDateTime since,
+                                                 @Param("beforeId") long beforeId, Pageable page);
 
     boolean existsBySessionIdAndStatus(String sessionId, AgentTaskRun.Status status);
 

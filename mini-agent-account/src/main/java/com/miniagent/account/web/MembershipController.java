@@ -54,9 +54,12 @@ public class MembershipController {
     }
 
     public record UsageRequest(Long userId, Long inputTokens, Long outputTokens, Integer llmCalls,
-                               @Size(max = 128) @Pattern(regexp = ".*\\S.*") String eventId) {
+                               @Size(max = 128) @Pattern(regexp = ".*\\S.*") String eventId,boolean budgeted) {
+        public UsageRequest(Long userId,Long inputTokens,Long outputTokens,Integer llmCalls,String eventId) {
+            this(userId,inputTokens,outputTokens,llmCalls,eventId,false);
+        }
         public UsageRequest(Long userId, Long inputTokens, Long outputTokens, Integer llmCalls) {
-            this(userId, inputTokens, outputTokens, llmCalls, null);
+            this(userId, inputTokens, outputTokens, llmCalls, null,false);
         }
     }
 
@@ -174,7 +177,14 @@ public class MembershipController {
         long input = req.inputTokens() == null ? 0 : req.inputTokens();
         long output = req.outputTokens() == null ? 0 : req.outputTokens();
         int calls = req.llmCalls() == null ? 0 : req.llmCalls();
-        usageEvents.recordUsage(req.userId(), input, output, calls, req.eventId());
+        if(req.budgeted()) {
+            var attributes=(org.springframework.web.context.request.ServletRequestAttributes)
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+            if(attributes==null || !Boolean.TRUE.equals(attributes.getRequest().getAttribute(InternalKeyFilter.ATTR_TRUSTED_BILLING)))
+                throw new org.springframework.web.server.ResponseStatusException(HttpStatus.FORBIDDEN,
+                        "统计免重复扣费标记仅可信执行服务可用");
+            usageEvents.recordUsage(req.userId(),input,output,calls,req.eventId(),true);
+        } else usageEvents.recordUsage(req.userId(), input, output, calls, req.eventId());
         return ApiResponse.ok(null);
     }
 

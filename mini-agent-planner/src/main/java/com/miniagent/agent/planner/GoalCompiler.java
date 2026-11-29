@@ -40,6 +40,8 @@ import java.util.stream.Collectors;
  */
 @Component
 public class GoalCompiler {
+    @Autowired(required = false)
+    private com.miniagent.common.llm.ModelTokenBudget tokenBudget;
 
     private static final Logger log = LoggerFactory.getLogger(GoalCompiler.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -187,10 +189,13 @@ public class GoalCompiler {
             file_exists 填 path，可加 criteria 做内容验收。
             llm_judge、validation_passed 可填 criteria。
             command_success 必须在 criteria 中逐字写明预期执行的完整 command；验收只接受
-            调度器记录的 exec_command 实际调用参数与结果，普通 evidence 文本中的 exit_code=0 不算回执。
+            调度器记录的实际调用参数与结果，普通 evidence 文本中的 exit_code=0 不算回执。
+            代码测试只能由 sandbox_exec 在禁网且限制资源的容器副本中运行，并须通过签名、任务身份和当前源码快照核验；宿主 exec_command 的测试回执不能通过验收。
+            镜像由运维固定；容器内的源码改动会丢弃，必须先用 edit_file/write_file 修复真实工作区，再运行独立测试节点。
+            测试成功回执绑定源码快照，验证后再修改源码会使验收失效，必须重新测试。
             修复、实现或重构代码时，必须增加依赖代码改动节点的独立测试节点，使用
             command_success 并填写实际测试命令；命令须实际启动测试运行器，不能用 echo、构建但跳过测试、
-            shell 失败兜底或管道命令冒充测试；命令须遵守 exec_command 授权策略，未获授权或无法执行时
+            shell 失败兜底或管道命令冒充测试；宿主 exec_command 仍须遵守授权策略，但不能代替代码测试验收；未获授权、沙箱未配置或无法执行时
             任务保持未完成并如实说明，不得降级成 note_required 或口头宣称通过。
             doneWhen.checks 是需要逐项验证的语义条件数组；criteria/checks 都会实际调用验收，
             不会因文件存在、工具返回 success 或文字中提及该条件而自动通过。
@@ -430,6 +435,7 @@ public class GoalCompiler {
         dedicatedPlanner = DedicatedChatModel.openAiOrNull(
                 properties.getPlannerModelName(), properties.getPlannerBaseUrl(),
                 properties.getPlannerApiKey(), properties.getPlannerTimeoutSeconds());
+        dedicatedPlanner = com.miniagent.common.llm.BudgetedModels.chat(dedicatedPlanner, tokenBudget);
         if (dedicatedPlanner != null) {
             log.info("GoalCompiler 专用规划模型已就绪: model={}",
                     properties.getPlannerModelName());

@@ -81,7 +81,10 @@ public class GoalQueue {
             WHERE goal_id=? AND row_version=? AND deadline_ms>? AND
               ((goal_state='QUEUED' AND next_wakeup_ms<=?) OR (goal_state='CLAIMED' AND lease_until_ms<=?))
             """, token, now + leaseMillis, now, expected.id(), expected.version(), now, now, now);
-        return changed == 1 ? get(expected.id()) : Optional.empty();
+        // The row can be reclaimed while this process is paused after the UPDATE.
+        // Never adopt the replacement worker's token when reloading the result.
+        return changed == 1 ? get(expected.id()).filter(goal -> goal.state() == State.CLAIMED
+                && token.equals(goal.leaseToken())) : Optional.empty();
     }
     public boolean renew(Goal claim, long now, long leaseMillis) {
         return jdbc.update("UPDATE agent_pending_goals SET lease_until_ms=?,updated_ms=? WHERE goal_id=? AND goal_state='CLAIMED' AND lease_token=? AND lease_until_ms>? AND deadline_ms>?",
@@ -91,8 +94,8 @@ public class GoalQueue {
         return jdbc.update("""
             UPDATE agent_pending_goals SET goal_state=?,wakeup_reason=?,progress_hash=?,no_progress=?,
               next_wakeup_ms=?,lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=?
-            WHERE goal_id=? AND goal_state='CLAIMED' AND lease_token=?
-            """, state.name(), reason, hash, noProgress, nextWake, now, claim.id(), claim.leaseToken()) == 1;
+            WHERE goal_id=? AND goal_state='CLAIMED' AND lease_token=? AND lease_until_ms>?
+            """, state.name(), reason, hash, noProgress, nextWake, now, claim.id(), claim.leaseToken(), now) == 1;
     }
     public void suspendForUser(long owner, String session, long now) {
         jdbc.update("UPDATE agent_pending_goals SET goal_state='SUPERSEDED',wakeup_reason='USER_REQUEST',lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=? WHERE user_id=? AND session_id=? AND goal_state IN ('QUEUED','CLAIMED','WAITING_HUMAN')", now, owner, session);

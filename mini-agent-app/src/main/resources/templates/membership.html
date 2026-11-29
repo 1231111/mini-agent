@@ -255,7 +255,7 @@
         box.appendChild(plan);
 
         var metrics = el('div', 'metrics');
-        metrics.appendChild(metric('套餐参考 token 数（Agent 不拦截）', fmtTokens(view.dailyTokenLimit)));
+        metrics.appendChild(metric('套餐每日 Token 额度', fmtTokens(view.dailyTokenLimit)));
         metrics.appendChild(metric('并发任务上限', view.maxConcurrentTasks > 0 ? view.maxConcurrentTasks : '不限'));
         metrics.appendChild(metric('到期时间', fmtExpire(view.expireAt)));
         if (view.sourceOrderNo) {
@@ -274,18 +274,20 @@
     function renderQuota(q) {
         var box = $('quotaBox');
         box.textContent = '';
-        var limit = q.userUnlimited ? '不限量' : fmtTokens(q.userDailyLimit);
+        if (q.available === false || q.source === 'unreachable') {
+            box.appendChild(el('div', 'muted', q.message || '暂时无法确认 Token 额度，请稍后重试'));
+            return;
+        }
+        var limit = q.dailyLimitTokens === 0 ? '不限量' : fmtTokens(q.dailyLimitTokens);
         var remaining = q.availableTokens === null ? '不限量' : fmtTokens(q.availableTokens);
         var metrics = el('div', 'metrics');
-        metrics.appendChild(metric('今日已用', fmtTokens(q.userUsedTokens)));
+        metrics.appendChild(metric('今日已用', fmtTokens(q.usedTokens)));
         metrics.appendChild(metric('每日额度', limit));
         metrics.appendChild(metric('当前可用', remaining));
-        metrics.appendChild(metric('用户剩余', q.userUnlimited ? '不限量' : fmtTokens(q.userRemainingTokens)));
-        metrics.appendChild(metric('租户共享剩余', q.tenantUnlimited ? '不限量' : fmtTokens(q.tenantRemainingTokens)));
-        metrics.appendChild(metric('额度来源', q.quotaSource === 'ADMIN_OVERRIDE' ? '管理员设置' :
-            (q.quotaSource === 'MEMBERSHIP' ? '会员套餐' : '租户默认')));
+        metrics.appendChild(metric('调用中预占', fmtTokens(q.reservedTokens)));
+        metrics.appendChild(metric('额度来源', q.source === 'account' ? '账号服务（会员套餐或管理员设置）' : '本地自有模型'));
         box.appendChild(metrics);
-        box.appendChild(el('div', 'muted', '统计日期 ' + q.usageDate + ' · 时区 ' + q.timeZone));
+        if(q.resetAt) box.appendChild(el('div', 'muted', '额度重置时间 ' + q.resetAt));
     }
 
     function loadQuota() {

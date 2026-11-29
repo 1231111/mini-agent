@@ -179,6 +179,7 @@ class PlanningLoopRecoveryContinuationTest {
                         : frozen, TaskNodeStatus.PENDING);
         GoalCompiler compiler = mock(GoalCompiler.class);
         ChatModel chat = mock(ChatModel.class);
+        RecoveryTestModels.replan(chat);
         when(compiler.compileWithCorrection(any(ChatModel.class), anyString(), any(TaskPlan.class),
                 anyString(), anyList(), any(TaskGraph.class))).thenReturn(new GoalCompiler.CompileResult(
                 goal, new TaskGraph(List.of(invalid)), false, GoalCompiler.CompilationSource.MODEL, "",
@@ -202,7 +203,8 @@ class PlanningLoopRecoveryContinuationTest {
         assertThat(store.events(session)).noneMatch(event -> event.type() == DomainEventType.RECOVERY_APPLIED);
         verify(compiler).compileWithCorrection(any(ChatModel.class), anyString(), any(TaskPlan.class),
                 anyString(), anyList(), any(TaskGraph.class));
-        verifyNoInteractions(chat, executor);
+        verify(chat).chat(any(ChatRequest.class));
+        verifyNoInteractions(executor);
     }
 
     private static PlanningLoop loop(PlannerProperties properties, PlannerStateStore store,

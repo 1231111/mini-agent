@@ -3,6 +3,8 @@ package com.miniagent.agent.memory.repository;
 import com.miniagent.agent.memory.entity.AgentMemoryEntryEntity;
 import com.miniagent.agent.memory.entity.AgentSemanticFactEntity;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -10,6 +12,11 @@ import java.util.List;
 import java.util.Optional;
 
 public interface AgentSemanticFactRepository extends JpaRepository<AgentSemanticFactEntity, Long> {
+
+    /** Locking read sees committed replacements even under MySQL REPEATABLE READ. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT f FROM AgentSemanticFactEntity f WHERE f.activeIdentityKey = :identity")
+    List<AgentSemanticFactEntity> findCurrentForUpdate(@Param("identity") String identity);
 
     List<AgentSemanticFactEntity> findByTenantIdAndScopeTypeAndScopeId(
         String tenantId, AgentMemoryEntryEntity.ScopeType scopeType, String scopeId);

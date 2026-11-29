@@ -28,7 +28,7 @@ import java.util.concurrent.Semaphore;
 public class AutonomousGoalService {
     private static final Logger LOG = LoggerFactory.getLogger(AutonomousGoalService.class);
     private static final Set<String> RETRYABLE = Set.of("OUTER_ROUNDS_EXHAUSTED", "QUOTA_ABORT",
-            "JUDGE_UNAVAILABLE", "JUDGE_INFRASTRUCTURE_FAILURE", "MODEL_CALL_TIMEOUT");
+            "JUDGE_UNAVAILABLE", "JUDGE_INFRASTRUCTURE_FAILURE", "MODEL_CALL_TIMEOUT", "PROCESS_RESTARTED");
     public record Outcome(RunStatus status, String reason, StateSnapshot snapshot) { }
     @FunctionalInterface public interface Runner { Outcome run(GoalQueue.Goal goal); }
     private record Active(GoalQueue.Goal goal, Thread thread) { }
@@ -62,9 +62,12 @@ public class AutonomousGoalService {
         GoalQueue.State state = status == RunStatus.SUCCESS ? GoalQueue.State.COMPLETED
                 : status == RunStatus.CANCELED ? GoalQueue.State.CANCELLED
                 : canWake(status, reason, snapshot) ? GoalQueue.State.QUEUED : GoalQueue.State.WAITING_HUMAN;
+        boolean missingWorkspace = workspace == null || workspace.isBlank();
+        if (state == GoalQueue.State.QUEUED && missingWorkspace) state = GoalQueue.State.WAITING_HUMAN;
         queue.register(new GoalQueue.Goal(hash(session + ":" + task + ":" + snapshot.executionId()), user,
-                tenant, session, task, snapshot.executionId(), round, snapshot.goal().objective(), workspace,
-                state, state == GoalQueue.State.QUEUED ? "UNFINISHED_SAFE_WORK" : safeReason(reason),
+                tenant, session, task, snapshot.executionId(), round, snapshot.goal().objective(), workspace == null ? "" : workspace,
+                state, missingWorkspace ? "ORIGINAL_WORKSPACE_MISSING"
+                        : state == GoalQueue.State.QUEUED ? "UNFINISHED_SAFE_WORK" : safeReason(reason),
                 now + delay(), now + Math.max(1000, Math.min(3_600_000, windowMillis)), 0, 0,
                 progress(snapshot), null, 0, 0), now);
         return state;
@@ -72,6 +75,16 @@ public class AutonomousGoalService {
     static boolean canWake(RunStatus status, String reason, StateSnapshot snapshot) {
         return status == RunStatus.FAILURE && RETRYABLE.contains(reason)
                 && GoalContinuationPolicy.blockReason(snapshot).isEmpty();
+    }
+
+    /** Repair the registration crash window without rearming an existing queue or its budget. */
+    public void recoverInterrupted(long user, String tenant, String session, long task, String round,
+                                   String workspace, StateSnapshot snapshot) {
+        if (!enabled || snapshot == null || snapshot.goal() == null || round == null || round.isBlank()) return;
+        String id = hash(session + ":" + task + ":" + snapshot.executionId());
+        if (queue.get(id).isPresent()) return;
+        recordUserOutcome(user, tenant, session, task, round, workspace, RunStatus.FAILURE,
+                "PROCESS_RESTARTED", snapshot);
     }
     public void userRequest(long user, String session) { queue.suspendForUser(user, session, clock.millis()); }
     public void cancel(long user, String session) {
@@ -90,8 +103,8 @@ public class AutonomousGoalService {
         queue.eraseOwner(user, tenant, clock.millis());
     }
 
-    @Scheduled(fixedDelayString = "${agent.goals.scan-ms:1000}")
-    public void tick() {
+    @Scheduled(fixedDelayString = "${agent.goals.renew-ms:1000}", scheduler = "goalLeaseScheduler")
+    public void renewClaims() {
         if (!enabled) return;
         long now = clock.millis();
         for (Active work : active.values()) {
@@ -102,9 +115,21 @@ public class AutonomousGoalService {
                 LOG.warn("Cannot renew goal claim {}", work.goal().id(), unavailable);
             }
         }
+    }
+
+    @Scheduled(fixedDelayString = "${agent.goals.scan-ms:1000}")
+    public void tick() {
+        if (!enabled) return;
+        long now = clock.millis();
         for (GoalQueue.Goal due : queue.due(now, 8)) {
             if (!slots.tryAcquire()) return;
-            var claimed = queue.claim(due, now, lease(), Math.max(1, Math.min(20, maxWakeups)));
+            java.util.Optional<GoalQueue.Goal> claimed;
+            try { claimed = queue.claim(due, now, lease(), Math.max(1, Math.min(20, maxWakeups))); }
+            catch (RuntimeException unavailable) {
+                slots.release();
+                LOG.warn("Cannot claim goal {}", due.id(), unavailable);
+                continue;
+            }
             if (claimed.isEmpty()) { slots.release(); continue; }
             GoalQueue.Goal goal = claimed.get();
             try { executor.execute(() -> execute(goal)); }
@@ -117,7 +142,8 @@ public class AutonomousGoalService {
     }
 
     private void execute(GoalQueue.Goal goal) {
-        active.put(goal.id(), new Active(goal, Thread.currentThread()));
+        Active worker = new Active(goal, Thread.currentThread());
+        active.put(goal.id(), worker);
         try {
             if (!queue.renew(goal, clock.millis(), lease())) return;
             Outcome outcome = runner.run(goal);
@@ -138,7 +164,7 @@ public class AutonomousGoalService {
                     goal.noProgress() + 1, clock.millis() + delay(), clock.millis());
             LOG.warn("Goal continuation stopped id={} session={}", goal.id(), goal.sessionId(), failure);
         } finally {
-            active.remove(goal.id()); slots.release(); Thread.interrupted();
+            active.remove(goal.id(), worker); slots.release(); Thread.interrupted();
         }
     }
     private long delay() { return Math.max(100, Math.min(60_000, retryDelayMillis)); }

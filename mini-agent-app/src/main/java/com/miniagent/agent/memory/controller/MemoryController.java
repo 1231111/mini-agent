@@ -1,6 +1,8 @@
 package com.miniagent.agent.memory.controller;
 
 import com.miniagent.common.ApiResponse;
+import com.miniagent.agent.memory.MemoryIndexOutboxService;
+import com.miniagent.agent.memory.entity.AgentMemoryIndexOutboxEntity;
 import com.miniagent.web.dto.resp.MemoryIdDTO;
 import com.miniagent.web.dto.resp.ProcedureWriteResultDTO;
 import com.miniagent.web.dto.resp.ProcedureProposalReviewRequest;
@@ -34,6 +36,46 @@ public class MemoryController {
 
     @Autowired
     private MemoryManager memoryManager;
+
+    @Autowired
+    private MemoryIndexOutboxService indexOutbox;
+
+    @GetMapping("/admin/index")
+    public ApiResponse<Map<String, Long>> indexStatus(HttpServletRequest request) {
+        requireSystemAdmin(request);
+        return ApiResponse.ok(indexOutbox.queueCounts());
+    }
+
+    @GetMapping("/admin/index/failed")
+    public ApiResponse<List<AgentMemoryIndexOutboxEntity>> failedIndexItems(HttpServletRequest request) {
+        requireSystemAdmin(request);
+        return ApiResponse.ok(indexOutbox.failedItems());
+    }
+
+    @PostMapping("/admin/index/replay-failed")
+    public ApiResponse<Integer> replayFailedIndexItems(HttpServletRequest request) {
+        AuthenticatedUser admin = requireSystemAdmin(request);
+        int replayed = indexOutbox.replayFailed();
+        org.slf4j.LoggerFactory.getLogger(MemoryController.class)
+                .info("Memory index failures replayed admin={} count={}", admin.userId(), replayed);
+        return ApiResponse.ok(replayed);
+    }
+
+    @PostMapping("/admin/index/rebuild")
+    public ApiResponse<MemoryIndexOutboxService.RebuildBatch> rebuildIndex(
+            @RequestParam(defaultValue = "0") long afterId, HttpServletRequest request) {
+        AuthenticatedUser admin = requireSystemAdmin(request);
+        var result = indexOutbox.rebuild(afterId);
+        org.slf4j.LoggerFactory.getLogger(MemoryController.class)
+                .info("Memory index rebuild queued admin={} cursor={} count={}", admin.userId(), afterId, result.enqueued());
+        return ApiResponse.ok(result);
+    }
+
+    private AuthenticatedUser requireSystemAdmin(HttpServletRequest request) {
+        AuthenticatedUser user = requireUser(request);
+        if (user.role() != UserRole.SYSTEM_ADMIN) throw new AccessDeniedException("System administrator required");
+        return user;
+    }
 
     @Autowired
     private SessionAuthorizationService sessionAuthorization;
@@ -145,6 +187,7 @@ public class MemoryController {
         // tenant/user/project scope from the patch body.
         update.setTenantId(stored.getTenantId());
         update.setScope(stored.getScope());
+        bindUserAssertion(update, user);
         memoryManager.updateMemory(user.tenantKey(), id, update);
         return ApiResponse.ok(null);
     }
@@ -172,6 +215,10 @@ public class MemoryController {
         AuthenticatedUser user = requireUser(request);
         assertWritable(user);
         bindScopedRecord(fact, user);
+        fact.setId(null);
+        fact.setSource("USER_STATED");
+        fact.setSourceRef("user:" + user.userId() + ":assertion:" + java.util.UUID.randomUUID());
+        fact.setConfidence(0.7);
         memoryManager.writeFact(fact);
         return ApiResponse.ok(null);
     }
@@ -433,6 +480,20 @@ public class MemoryController {
             entry.setScope(MemoryScope.ofUser(user.tenantKey(), String.valueOf(user.userId())));
         }
         requireRequestedScope(user, entry.getScope());
+        entry.setId(null);
+        entry.setStatus(MemoryStatus.ACTIVE);
+        entry.setVersionNum(1);
+        entry.setParentId(null);
+        entry.setAccessCount(0);
+        bindUserAssertion(entry, user);
+    }
+
+    /** Public API accepts an assertion, never a caller-issued tool receipt or verification score. */
+    private void bindUserAssertion(MemoryEntry entry, AuthenticatedUser user) {
+        entry.setSourceType(SourceType.USER_STATED);
+        entry.setSourceId("user:" + user.userId() + ":assertion:" + java.util.UUID.randomUUID());
+        entry.setConfidence(0.7);
+        entry.setMetadata(Map.of("assertedBy", String.valueOf(user.userId()), "verification", "UNVERIFIED"));
     }
 
     private void bindQueryToPrincipal(MemoryQuery query, AuthenticatedUser user) {

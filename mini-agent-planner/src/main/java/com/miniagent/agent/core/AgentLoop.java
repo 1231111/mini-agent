@@ -3593,7 +3593,7 @@ public class AgentLoop {
         state.toolsInvoked.add(toolName);
         state.noteStructuredResult(toolName, structuredResult);
         if ("read_file".equals(toolName) || "list_files".equals(toolName)
-                || "exec_command".equals(toolName)) state.explorationCount++;
+                || "exec_command".equals(toolName) || "sandbox_exec".equals(toolName)) state.explorationCount++;
         if (isRetrievalTool(toolName)) {
             state.retrievalCalls++;
         }
@@ -3625,7 +3625,7 @@ public class AgentLoop {
                 boolean testCommand = CodeValidationPolicy.isTestCommand(command);
                 if (testCommand) {
                     if (structuredResult.isSuccess()) {
-                        taskTodoStore.recordTrustedCodeValidation(state.sessionId, command, structuredResult);
+                        taskTodoStore.recordHostCodeValidationAttempt(state.sessionId, command);
                     } else if (structuredResult.status() != ToolStatus.AWAITING_USER) {
                         taskTodoStore.recordCodeValidationFailure(state.sessionId);
                     }
@@ -3743,10 +3743,10 @@ public class AgentLoop {
             }
             messages.add(new SystemMessage(
                     "【代码验证门禁】本任务的代码尚无改动之后真实成功的测试回执，不能结束或宣称完成。"
-                            + "请用 exec_command 实际运行与改动相关的测试；失败时先读取错误、修复后再运行。"
+                            + "代码测试只能用 sandbox_exec 实际运行；host exec_command 回执不能作为代码测试证明。沙箱不可用时保持未完成并说明原因。失败时先读取错误、修复后再运行。"
                             + "独立 HTML/JS 产物没有项目测试框架时，请将自检写成 test_*.test.js 并用 Node 内置测试运行器执行：node --test test_*.test.js。"
                             + "单独运行 node check.js / node test.js 不会生成可信测试回执。"
-                            + "只有真实 exec_command 回执且退出码为 0 才能通过，不得用 evidence 文本代替。"));
+                            + "沙箱回执必须通过签名、当前任务身份和当前源码快照校验，且退出码为 0；不得用 evidence 文本代替。"));
             return null;
         }
 

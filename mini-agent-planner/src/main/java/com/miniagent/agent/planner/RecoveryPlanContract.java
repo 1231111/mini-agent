@@ -41,6 +41,20 @@ final class RecoveryPlanContract {
         for (TaskNode original : before.graph().nodes()) {
             if (original.status() == TaskNodeStatus.SUCCESS) {
                 successfulIds.add(original.id());
+                TaskNode retained = candidateById.get(original.id());
+                // Tests may pass only the unfinished subgraph before the caller
+                // merges successes. If a receipt is present it must be exactly
+                // the retained success, never a re-executable or altered copy.
+                if (retained != null && !original.equals(retained)) {
+                    errors.add(error(original.id(), "恢复计划修改了已完成节点的状态、冻结契约或实际回执：" + original.name()));
+                }
+                for (TaskNode alternative : candidate.nodes()) {
+                    if (!Objects.equals(original.id(), alternative.id())
+                            && !original.outputs().isEmpty()
+                            && alternative.outputs().stream().anyMatch(original.outputs()::contains)) {
+                        errors.add(error(alternative.id(), "恢复计划不能以新节点重复生成已完成的命名产出：" + original.outputs()));
+                    }
+                }
                 continue;
             }
             if (!requiredIds.contains(original.id())) continue;
@@ -57,6 +71,10 @@ final class RecoveryPlanContract {
             }
 
             TaskNode replacement = matches.get(0);
+            if (replacement.status() == TaskNodeStatus.SUCCESS) {
+                errors.add(error(original.id(), "恢复计划不能把原未完成义务直接声明为成功：" + original.name()));
+                continue;
+            }
             if (!replacement.outputs().containsAll(original.outputs())
                     || !preserves(original.doneWhen(), replacement.doneWhen())) {
                 errors.add(error(original.id(),

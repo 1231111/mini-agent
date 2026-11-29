@@ -28,4 +28,9 @@ public interface MembershipUsageEventRepository
     UsageSum sumBetween(@Param("userId") Long userId,
                         @Param("from") LocalDateTime from,
                         @Param("to") LocalDateTime to);
+
+    @Query("select coalesce(sum(e.inputTokens + e.outputTokens),0) from MembershipUsageEvent e "
+            +"where e.userId=:userId and e.budgeted=false and e.reportedAt>=:from and e.reportedAt<:to")
+    long unreservedTokensBetween(@Param("userId") Long userId,@Param("from") LocalDateTime from,
+                                @Param("to") LocalDateTime to);
 }

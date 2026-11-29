@@ -33,7 +33,12 @@ public class AccountProductionReadinessValidator {
             errors.add("DB_USERNAME must name a dedicated database user, not root");
         }
         requireSecret("spring.datasource.password", "DB_PASSWORD", 32, errors);
-        requireSecret("agent.account.internal-key", "ACCOUNT_INTERNAL_KEY", 32, errors);
+        String internal=requireSecret("agent.account.internal-key", "ACCOUNT_INTERNAL_KEY", 32, errors);
+        String billing=requireSecret("agent.account.billing-key", "ACCOUNT_BILLING_KEY", 32, errors);
+        String admin=requireSecret("agent.account.admin-key", "ACCOUNT_ADMIN_KEY", 32, errors);
+        if (!billing.isBlank() && (billing.equals(internal)||billing.equals(admin)))
+            errors.add("billing key must be distinct from internal and admin keys");
+        if (!admin.isBlank() && admin.equals(internal)) errors.add("admin key must be distinct from internal key");
         if (environment.getProperty("agent.account.membership.simulated-payment-enabled", Boolean.class, false)) {
             errors.add("simulated membership payment must remain disabled in production");
         }

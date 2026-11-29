@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.memory.entity.*;
 import com.miniagent.agent.memory.MemoryIndexOutboxService;
+import com.miniagent.agent.memory.MemoryTaskLock;
 import com.miniagent.agent.memory.lifecycle.DefaultConsolidationService;
 import com.miniagent.agent.memory.lifecycle.RetentionForgettingPolicy;
 import com.miniagent.agent.memory.lifecycle.WorkingMemoryManager;
@@ -76,6 +77,9 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
     private AgentSemanticFactRepository factRepository;
 
     @Autowired
+    private SemanticFactWriteLock factWriteLock;
+
+    @Autowired
     private AgentProcedureRepository procedureRepository;
 
     @Autowired
@@ -109,6 +113,7 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
     private int maxEpisodes;
 
     private void assertSubjectWritable() {
+        MemoryTaskLock.guardCurrentTransaction();
         Long userId = OwnerContext.currentUserId();
         if (userId != null && subjectErasureService != null) {
             subjectErasureService.assertWritable(OwnerContext.effectiveTenantId(), userId);
@@ -117,6 +122,7 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
 
     private void assertOwnerWritable(String tenantId, AgentMemoryEntryEntity.ScopeType scopeType,
                                      String scopeId) {
+        MemoryTaskLock.guardCurrentTransaction();
         if (subjectErasureService == null) return;
         Long contextUser = OwnerContext.currentUserId();
         String contextTenant = OwnerContext.effectiveTenantId();
@@ -165,7 +171,8 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         entity.setStatus(event.getStatus() != null ?
             AgentEventEntity.EventStatus.valueOf(event.getStatus().name()) : null);
         entity.setProcessed(false);
-        eventRepository.save(entity);
+        entity = eventRepository.save(entity);
+        event.setId(entity.getId());
 
         // 异步处理事件转化为记忆
         try {
@@ -225,24 +232,7 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         assertSubjectWritable();
         entryRepository.findById(id).ifPresent(entity -> {
             assertOwnerWritable(entity);
-            if (update.getContent() != null) {
-                entity.setContent(update.getContent());
-            }
-            if (update.getSummary() != null) {
-                entity.setSummary(update.getSummary());
-            }
-            if (update.getImportance() > 0) {
-                entity.setImportance(update.getImportance());
-            }
-            if (update.getConfidence() > 0) {
-                entity.setConfidence(update.getConfidence());
-            }
-            entryRepository.save(entity);
-
-            // 更新向量
-            if (indexOutbox != null && update.getContent() != null) {
-                indexOutbox.enqueueUpsert(id);
-            }
+            applyUpdate(id, update, entity);
         });
     }
 
@@ -287,6 +277,10 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         if (update.getConfidence() > 0) {
             entity.setConfidence(update.getConfidence());
         }
+        if (update.getSourceType() != null) entity.setSourceType(
+                AgentMemoryEntryEntity.SourceType.valueOf(update.getSourceType().name()));
+        if (update.getSourceId() != null) entity.setSourceId(update.getSourceId());
+        if (update.getMetadata() != null) entity.setMetadataJson(writeJson(update.getMetadata()));
         entryRepository.save(entity);
         if (indexOutbox != null && update.getContent() != null) {
             indexOutbox.enqueueUpsert(id);
@@ -474,9 +468,15 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         AgentMemoryEntryEntity.ScopeType scopeType =
                 AgentMemoryEntryEntity.ScopeType.valueOf(fact.getScope().scopeType().name());
         // 三元组的身份包含归属域；同租户的其他用户/项目不能被这次写入归档。
-        List<AgentSemanticFactEntity> existing = factRepository.findActiveByTriple(
-            fact.getTenantId(), scopeType, fact.getScope().scopeId(),
-            fact.getSubject(), fact.getPredicate());
+        String identity = SemanticFactIdentity.key(fact.getTenantId(), scopeType.name(),
+                fact.getScope().scopeId(), fact.getSubject(), fact.getPredicate());
+        factWriteLock.lock(identity);
+        List<AgentSemanticFactEntity> existing = factRepository.findCurrentForUpdate(identity);
+        // Release the unique current-version slot before inserting its replacement.
+        // The identity row stays locked until this whole history transaction commits.
+        LocalDateTime now = LocalDateTime.now();
+        for (AgentSemanticFactEntity old : existing) old.setValidTo(now);
+        factRepository.saveAllAndFlush(existing);
 
         AgentSemanticFactEntity entity = new AgentSemanticFactEntity();
         entity.setTenantId(fact.getTenantId());
@@ -487,8 +487,10 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         entity.setObjectValue(fact.getObjectValue());
         entity.setConfidence(fact.getConfidence());
         entity.setSource(fact.getSource());
+        entity.setSourceRef(fact.getSourceRef());
 
         entity = factRepository.save(entity);
+        fact.setId(entity.getId());
 
         // 归档旧版本
         for (AgentSemanticFactEntity old : existing) {
@@ -510,6 +512,13 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         }
         AgentSemanticFactEntity fact = found.get();
         assertOwnerWritable(fact.getTenantId(), fact.getScopeType(), fact.getScopeId());
+        String identity = SemanticFactIdentity.key(fact.getTenantId(), fact.getScopeType().name(),
+                fact.getScopeId(), fact.getSubject(), fact.getPredicate());
+        factWriteLock.lock(identity);
+        AgentSemanticFactEntity current = factRepository.findCurrentForUpdate(identity).stream()
+                .filter(row -> Objects.equals(row.getId(), id)).findFirst().orElse(null);
+        if (current == null) return false;
+        fact = current;
         fact.setValidTo(LocalDateTime.now());
         factRepository.save(fact);
         return true;
@@ -639,6 +648,7 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
     @Override
     @Transactional
     public void forget(String tenantId) {
+        MemoryTaskLock.guardCurrentTransaction();
         List<AgentMemoryEntryEntity> actives = entryRepository.findByTenantIdAndStatus(
             tenantId, AgentMemoryEntryEntity.Status.ACTIVE);
 
@@ -715,6 +725,9 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         entity.setSourceType(entry.getSourceType() != null ?
             AgentMemoryEntryEntity.SourceType.valueOf(entry.getSourceType().name()) : null);
         entity.setSourceId(entry.getSourceId());
+        entity.setVersionNum(entry.getVersionNum());
+        entity.setParentId(entry.getParentId());
+        if (entry.getMetadata() != null) entity.setMetadataJson(writeJson(entry.getMetadata()));
         entity.setAccessCount(entry.getAccessCount());
         return entity;
     }
@@ -736,6 +749,16 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         entry.setLastAccessedAt(entity.getLastAccessedAt() != null ?
             entity.getLastAccessedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() : 0);
         entry.setStatus(MemoryStatus.valueOf(entity.getStatus().name()));
+        entry.setVersionNum(entity.getVersionNum() != null ? entity.getVersionNum() : 1);
+        if (entity.getSourceType() != null) entry.setSourceType(SourceType.valueOf(entity.getSourceType().name()));
+        entry.setSourceId(entity.getSourceId());
+        entry.setParentId(entity.getParentId());
+        if (entity.getMetadataJson() != null) {
+            try { entry.setMetadata(objectMapper.readValue(entity.getMetadataJson(), new TypeReference<>() {})); }
+            catch (Exception ignored) { }
+        }
+        entry.setUpdatedAt(entity.getUpdatedAt() != null ?
+                entity.getUpdatedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() : 0);
         entry.setCreatedAt(entity.getCreatedAt() != null ?
             entity.getCreatedAt().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() : 0);
         return entry;
@@ -773,8 +796,9 @@ public class DefaultMemoryManager implements MemoryManager, ProcedurePromptPort 
         fact.setSubject(entity.getSubject());
         fact.setPredicate(entity.getPredicate());
         fact.setObjectValue(entity.getObjectValue());
-        fact.setConfidence(entity.getConfidence() != null ? entity.getConfidence() : 0.9);
+        fact.setConfidence(entity.getConfidence() != null ? entity.getConfidence() : 0.5);
         fact.setSource(entity.getSource());
+        fact.setSourceRef(entity.getSourceRef());
         fact.setSupersededBy(entity.getSupersededBy());
         fact.setValidFrom(entity.getValidFrom() == null ? null :
                 entity.getValidFrom().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli());

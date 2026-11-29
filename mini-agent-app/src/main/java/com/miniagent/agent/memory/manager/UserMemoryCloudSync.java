@@ -225,6 +225,8 @@ public class UserMemoryCloudSync {
         imported.setPredicate(remote.predicate());
         imported.setObjectValue(remote.objectValue());
         imported.setSource("CLOUD_SYNC");
+        imported.setConfidence(0.5);
+        imported.setSourceRef("cloud-user:" + userId + ":revision:" + remote.revision());
         memory.writeFact(imported);
 
         // Refresh the map so a following duplicate row in this same response cannot reapply
@@ -242,7 +244,10 @@ public class UserMemoryCloudSync {
     }
 
     private AgentSemanticFactEntity markSynced(AgentSemanticFactEntity row, UserFactView remote) {
-        row.setSource("CLOUD_SYNC");
+        // Sync acknowledgements must not erase the local assertion/episode provenance.
+        if ("CLOUD_SYNC".equals(row.getSource())) {
+            row.setSourceRef("cloud-user:" + row.getScopeId() + ":revision:" + remote.revision());
+        }
         LocalDateTime sourceAt = LocalDateTime.ofInstant(remote.sourceUpdatedAt(), DB_ZONE);
         if (remote.deleted()) row.setValidTo(sourceAt);
         else row.setValidFrom(sourceAt);

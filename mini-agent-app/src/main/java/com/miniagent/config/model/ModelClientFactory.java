@@ -28,6 +28,8 @@ public class ModelClientFactory {
 
     @Autowired
     private UserModelConfigService userModelConfigService;
+    @Autowired(required = false)
+    private com.miniagent.common.llm.ModelTokenBudget tokenBudget;
 
     @Value("${langchain4j.open-ai.chat-model.timeout:1200s}")
     private Duration timeout;
@@ -98,6 +100,7 @@ public class ModelClientFactory {
                 .timeout(timeout)
                 .returnThinking(thinking)
                 .sendThinking(sendThinking)
+                .maxRetries(0)
                 .build();
 
         JdkHttpClientBuilder httpStream = new JdkHttpClientBuilder()
@@ -114,7 +117,9 @@ public class ModelClientFactory {
                 .sendThinking(sendThinking)
                 .build();
 
-        ResolvedModels resolved = new ResolvedModels(chat, streaming, settings, sendThinking);
+        ResolvedModels resolved = new ResolvedModels(
+                com.miniagent.common.llm.BudgetedModels.chat(chat, tokenBudget),
+                com.miniagent.common.llm.BudgetedModels.streaming(streaming, tokenBudget), settings, sendThinking);
         cache.put(key, resolved);
         return resolved;
     }

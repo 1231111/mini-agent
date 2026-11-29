@@ -58,6 +58,7 @@ public class EventDrivenConsolidationWorker {
             return;
         }
         try {
+            taskLock.assertHeld(LOCK_NAME);
             int quarantined = eventRepository.markUnconsolidatableProcessed();
             if (quarantined > 0) {
                 log.warn("Marked {} legacy memory events without a tenant/session as non-consolidatable", quarantined);
@@ -77,6 +78,7 @@ public class EventDrivenConsolidationWorker {
                     .collect(Collectors.groupingBy(event -> event.getTenantId() + "\u0000"
                             + event.getSessionId() + "\u0000" + event.getTaskId()));
             for (List<AgentEventEntity> taskEvents : byTask.values()) {
+                taskLock.assertHeld(LOCK_NAME);
                 AgentEventEntity first = taskEvents.get(0);
                 try {
                     consolidationService.consolidateTask(
@@ -90,6 +92,7 @@ public class EventDrivenConsolidationWorker {
                             && (event.getTaskId() == null || event.getTaskId().isBlank()))
                     .collect(Collectors.groupingBy(event -> event.getTenantId() + "\u0000" + event.getSessionId()));
             for (List<AgentEventEntity> legacyEvents : legacyGroups.values()) {
+                taskLock.assertHeld(LOCK_NAME);
                 AgentEventEntity first = legacyEvents.get(0);
                 try {
                     consolidationService.consolidate(first.getTenantId(), first.getSessionId());
@@ -120,6 +123,7 @@ public class EventDrivenConsolidationWorker {
             int total = 0;
             var cutoff = java.time.LocalDateTime.now().minusDays(Math.max(1, eventRetentionDays));
             while (batches < Math.max(1, purgeBatchesPerRun)) {
+                taskLock.assertHeld(LOCK_NAME);
                 List<AgentEventEntity> old = eventRepository
                         .findTop500ByProcessedTrueAndCreatedAtBeforeOrderByIdAsc(cutoff);
                 if (old.isEmpty()) {

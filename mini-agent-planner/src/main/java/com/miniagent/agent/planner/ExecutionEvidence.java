@@ -116,6 +116,10 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
     }
 
     private static Capture capture(String claims, List<ChatMessage> messages) {
+        return capture(claims, messages, false, "");
+    }
+
+    private static Capture capture(String claims, List<ChatMessage> messages, boolean sourceExcerpts, String hint) {
         List<ChatMessage> current = currentTurn(messages);
         Map<String, Call> calls = new LinkedHashMap<>();
         Set<String> seenIds = new HashSet<>();
@@ -153,19 +157,27 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
                 }
                 String raw = Objects.requireNonNullElse(result.text(), "");
                 pairedCount++;
-                if (observations.size() >= MAX_OBSERVATIONS) {
-                    truncatedCapture = true;
-                    messageIndex++;
-                    continue;
-                }
                 ToolResult parsed = ToolResult.fromLegacy(raw);
-                boolean truncated = sanitized(raw).length() > MAX_OBSERVATION_CHARS
+                String source = sourceExcerpts && parsed.isSuccess()
+                        ? FactualEvidencePolicy.sourceReceipt(call.request().name(), call.request().arguments(), raw, hint) : null;
+                int receiptLimit = "sandbox_exec".equals(call.request().name()) ? 12_000 : MAX_OBSERVATION_CHARS;
+                boolean truncated = sanitized(raw).length() > receiptLimit
                         || sanitized(call.request().arguments()).length() > 900;
+                String hash = sha256(raw);
+                String receipt = "sandbox_exec".equals(call.request().name()) && sanitized(raw).length() > receiptLimit
+                        ? diagnosticReceipt(raw, parsed.status().name(), parsed.errorCode().name(), parsed.isSuccess(), hash, 2_000)
+                        : bounded(raw, receiptLimit);
                 observations.add(new Observation(call.request().name(),
                         bounded(call.request().arguments(), 900), parsed.status().name(),
-                        bounded(raw, MAX_OBSERVATION_CHARS), call.sequence(), call.batch(),
+                        receipt, call.sequence(), call.batch(),
                         call.messageIndex(), messageIndex, parsed.errorCode().name(),
-                        parsed.isSuccess(), truncated, sha256(raw)));
+                        parsed.isSuccess(), truncated, hash, source));
+                if (observations.size() > MAX_OBSERVATIONS) {
+                    // A long turn must not discard its final failing test before
+                    // the envelope budget even gets a chance to retain it.
+                    observations.remove(oldestDispensable(observations));
+                    truncatedCapture = true;
+                }
             }
             messageIndex++;
         }
@@ -184,7 +196,14 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
 
     /** Build a bounded, valid JSON envelope for semantic acceptance. */
     public static String build(String claims, List<ChatMessage> messages) {
-        Capture captured = capture(claims, messages);
+        return build(claims, capture(claims, messages));
+    }
+
+    static String buildSources(String claims, List<ChatMessage> messages, String hint) {
+        return build(claims, capture(claims, messages, true, hint));
+    }
+
+    private static String build(String claims, Capture captured) {
         ExecutionEvidence evidence = captured.evidence();
         List<Observation> observations = new ArrayList<>(evidence.observations());
         Map<String, Object> envelope = new LinkedHashMap<>();
@@ -208,23 +227,95 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
         if (encoded.length() <= MAX_ENVELOPE_CHARS) return encoded;
         envelope.put("complete", false);
         envelope.put("truncated", true);
-        while (observations.size() > 1 && serialize(envelope).length() > MAX_ENVELOPE_CHARS) {
-            observations.remove(observations.size() - 1);
-        }
-        envelope.put("omittedObservationCount", captured.paired() - observations.size());
-        if (serialize(envelope).length() > MAX_ENVELOPE_CHARS) {
-            envelope.put("observations", List.of());
-            envelope.put("omittedObservationCount", captured.paired());
-        }
-        // Escaping quotes/control characters can double a bounded claim's JSON
-        // size. Shrink the text field, never the encoded JSON document itself.
-        while (serialize(envelope).length() > MAX_ENVELOPE_CHARS) {
+        // Claims are expendable before actual observations. Measure encoded
+        // JSON: a small quoted command output can expand several times here.
+        while (serialize(envelope).length() > MAX_ENVELOPE_CHARS
+                && !envelope.get("claims").toString().isEmpty()) {
             String previous = envelope.get("claims").toString();
-            if (previous.isEmpty()) throw new IllegalStateException("evidence metadata exceeds bound");
             envelope.put("claims", previous.substring(0, previous.length() / 2));
             envelope.put("claimsTruncated", true);
         }
+        while (observations.size() > 1 && serialize(envelope).length() > MAX_ENVELOPE_CHARS) {
+            observations.remove(oldestDispensable(observations));
+            envelope.put("omittedObservationCount", captured.paired() - observations.size());
+        }
+        if (serialize(envelope).length() > MAX_ENVELOPE_CHARS && !observations.isEmpty()) {
+            Observation original = observations.get(0);
+            // An excerpt is deliberately a different, unsigned diagnostic
+            // format. It must never resemble a valid signed success receipt.
+            observations.set(0, diagnosticObservation(original, 0));
+            if (serialize(envelope).length() > MAX_ENVELOPE_CHARS)
+                throw new IllegalStateException("evidence identity metadata exceeds bound");
+            int low = 0, high = Math.min(6_000, original.receipt().length());
+            while (low < high) {
+                int middle = (low + high + 1) / 2;
+                observations.set(0, diagnosticObservation(original, middle));
+                if (serialize(envelope).length() <= MAX_ENVELOPE_CHARS) low = middle;
+                else high = middle - 1;
+            }
+            observations.set(0, diagnosticObservation(original, low));
+        }
         return serialize(envelope);
+    }
+
+    /** Keep the latest failed sandbox even if later bookkeeping/reads follow it. */
+    private static int oldestDispensable(List<Observation> observations) {
+        int protectedIndex = observations.size() - 1;
+        for (int i = observations.size() - 1; i >= 0; i--) {
+            Observation observation = observations.get(i);
+            if ("sandbox_exec".equals(observation.toolName()) && !observation.success()) {
+                protectedIndex = i;
+                break;
+            }
+        }
+        return protectedIndex == 0 ? 1 : 0;
+    }
+
+    private static Observation diagnosticObservation(Observation original, int tailChars) {
+        return new Observation(original.toolName(), original.arguments(), original.status(),
+                diagnosticReceipt(original.receipt(), original.status(), original.errorCode(),
+                        original.success(), original.resultSha256(), tailChars),
+                original.sequence(), original.batch(), original.callMessageIndex(), original.resultMessageIndex(),
+                original.errorCode(), original.success(), true, original.resultSha256(), "");
+    }
+
+    /** Partial diagnostic data carries neither the original kind nor its HMAC. */
+    private static String diagnosticReceipt(String raw, String status, String errorCode,
+                                            boolean success, String hash, int tailChars) {
+        Map<String, Object> excerpt = new LinkedHashMap<>();
+        excerpt.put("kind", "EXECUTION_DIAGNOSTIC_EXCERPT");
+        excerpt.put("diagnosticOnly", true);
+        excerpt.put("truncated", true);
+        excerpt.put("success", false);
+        excerpt.put("originalSuccess", success);
+        excerpt.put("originalStatus", status);
+        excerpt.put("originalErrorCode", errorCode);
+        excerpt.put("originalResultSha256", hash);
+        String output = sanitized(raw);
+        try {
+            JsonNode root = JSON.reader()
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(output);
+            if (root != null && root.isObject()) {
+                for (String key : List.of("error", "errorCode", "exitCode", "exit_code", "timedOut", "cancelled",
+                        "cleanupConfirmed", "sourceUnchanged", "dispatched", "workspaceWriteback",
+                        "sandboxChangesDiscarded", "oomKilled", "outputTruncated", "outputBytes")) {
+                    JsonNode value = root.get(key);
+                    if (value != null && value.isValueNode() && !value.isNull()) {
+                        excerpt.put(key, value.isTextual() ? bounded(value.textValue(), 512) : value);
+                    }
+                }
+                if (root.path("outputTail").isTextual()) output = root.path("outputTail").asText();
+                else if (root.path("output").isTextual()) output = root.path("output").asText();
+            }
+        } catch (Exception invalidJson) {
+            // Opaque tool text still has a useful tail, but cannot acquire
+            // structured fields or a synthetic successful receipt.
+        }
+        int start = Math.max(0, output.length() - tailChars);
+        if (start > 0 && start < output.length() && Character.isLowSurrogate(output.charAt(start))) start++;
+        excerpt.put("outputTail", output.substring(start));
+        excerpt.put("omittedOutputChars", start);
+        return serialize(excerpt);
     }
 
     private record Call(int sequence, int batch, int messageIndex, ToolExecutionRequest request) {}
@@ -243,7 +334,8 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
     /** Metadata lets a judge verify invocation and result order, not array order alone. */
     public record Observation(String toolName, String arguments, String status, String receipt,
                               int sequence, int batch, int callMessageIndex, int resultMessageIndex,
-                              String errorCode, boolean success, boolean truncated, String resultSha256) {
+                              String errorCode, boolean success, boolean truncated, String resultSha256,
+                              String sourceExcerpt) {
         public Observation {
             toolName = Objects.requireNonNullElse(toolName, "").trim();
             arguments = Objects.requireNonNullElse(arguments, "");
@@ -251,11 +343,19 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
             receipt = Objects.requireNonNullElse(receipt, "");
             errorCode = Objects.requireNonNullElse(errorCode, "").trim();
             resultSha256 = Objects.requireNonNullElse(resultSha256, "").trim();
+            sourceExcerpt = Objects.requireNonNullElse(sourceExcerpt, "");
             if (StringUtils.isBlank(toolName) || toolName.length() > 120
                     || arguments.length() > 8_000 || status.length() > 64
-                    || receipt.length() > 24_000 || errorCode.length() > 64) {
+                    || receipt.length() > 24_000 || errorCode.length() > 64 || sourceExcerpt.length() > 1_600) {
                 throw new IllegalArgumentException("invalid execution observation");
             }
+        }
+
+        public Observation(String toolName, String arguments, String status, String receipt,
+                           int sequence, int batch, int callMessageIndex, int resultMessageIndex,
+                           String errorCode, boolean success, boolean truncated, String resultSha256) {
+            this(toolName, arguments, status, receipt, sequence, batch, callMessageIndex, resultMessageIndex,
+                    errorCode, success, truncated, resultSha256, "");
         }
 
         /** Backwards-compatible constructor for existing planner callers. */

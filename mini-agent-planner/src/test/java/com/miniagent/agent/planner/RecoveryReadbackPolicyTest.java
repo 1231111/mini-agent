@@ -87,9 +87,16 @@ class RecoveryReadbackPolicyTest {
 
     @Test
     void parentCheckedPredecessorCanAuthorizeOnlyItsOwnScopeAndIsConsumedOnce() {
-        TaskNode node = node();
-        StateSnapshot snapshot = recovery(node);
+        TaskNode original = node();
+        TaskNode node = new TaskNode(original.id(), original.name(), original.capability(),
+                List.of("readback-predecessor"), original.inputs(), original.outputs(), original.status(),
+                original.priority(), original.doneWhen(), "", "", 0, "");
         ExecutionEvidence evidence = readEvidence();
+        TaskNode dependency = new TaskNode("readback-predecessor", "read current page", "file_read", List.of(),
+                List.of(), List.of("state"), TaskNodeStatus.SUCCESS, 100, DoneWhen.note(), "", "", 0,
+                ExecutionEvidence.build("", readMessages()));
+        StateSnapshot snapshot = recovery(node);
+        snapshot = snapshot.withGraph(new TaskGraph(List.of(dependency, node)));
         var predecessor = new RecoveryExecutionGuard.Verification(snapshot.executionId(),
                 snapshot.planVersion(), "readback-predecessor", evidence);
         RecoveryReadbackPolicy policy = new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE, predecessor);
@@ -101,6 +108,10 @@ class RecoveryReadbackPolicyTest {
         var stale = new RecoveryExecutionGuard.Verification("old-execution", snapshot.planVersion(),
                 "readback-predecessor", evidence);
         assertThat(new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE, stale)
+                .denyToolInvocation("write_file", WRITE)).isNotNull();
+        var fabricated = new RecoveryExecutionGuard.Verification(snapshot.executionId(), snapshot.planVersion(),
+                "not-a-success-dependency", evidence);
+        assertThat(new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE, fabricated)
                 .denyToolInvocation("write_file", WRITE)).isNotNull();
     }
 
@@ -125,6 +136,21 @@ class RecoveryReadbackPolicyTest {
         assertThat(fixture.policy.denyToolInvocation("write_file", "not-json")).contains("无法可靠解析");
     }
 
+    @Test
+    void aReadbackExpiresWithoutTurningAnOldObservationIntoCurrentState() {
+        TaskNode node = node(); StateSnapshot snapshot = recovery(node);
+        var clock = new java.util.concurrent.atomic.AtomicLong(0);
+        RecoveryReadbackPolicy policy = new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE,
+                null, clock::get);
+        read(policy);
+        assertThat(policy.hasFreshReadback()).isTrue();
+        clock.set(RecoveryReadbackPolicy.MAX_READBACK_AGE_NANOS + 1);
+        assertThat(policy.hasFreshReadback()).isFalse();
+        assertThat(policy.denyRewrittenToolInvocation("write_file", WRITE)).isNotNull();
+        read(policy);
+        assertThat(policy.denyRewrittenToolInvocation("write_file", WRITE)).isNull();
+    }
+
     private static void read(RecoveryReadbackPolicy policy) {
         assertThat(policy.denyToolInvocation("read_file", READ)).isNull();
         assertThat(policy.denyRewrittenToolInvocation("read_file", READ)).isNull();
@@ -137,10 +163,13 @@ class RecoveryReadbackPolicyTest {
     }
 
     private static ExecutionEvidence readEvidence() {
-        List<ChatMessage> messages = List.of(
+        return ExecutionEvidence.fromEnvelope(ExecutionEvidence.build("", readMessages()));
+    }
+
+    private static List<ChatMessage> readMessages() {
+        return List.of(
                 AiMessage.from(ToolExecutionRequest.builder().id("read1").name("read_file").arguments(READ).build()),
                 ToolExecutionResultMessage.from("read1", "read_file", ToolResult.success("current page").legacyText()));
-        return ExecutionEvidence.fromEnvelope(ExecutionEvidence.build("", messages));
     }
 
     private static TaskNode node() {

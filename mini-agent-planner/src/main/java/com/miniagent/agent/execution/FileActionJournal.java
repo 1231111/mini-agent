@@ -81,7 +81,7 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
         requireOpen();
         ActionJournalEntry previous = latest.get(key);
         boolean retryable = previous != null && (confirmedEffect
-                ? previous.status().terminal() && previous.status() != ActionExecutionStatus.UNKNOWN
+                ? ActionJournal.permitsEffectRetry(previous)
                 : allowRetry && (previous.status() == ActionExecutionStatus.FAILED
                 || previous.status() == ActionExecutionStatus.TIMEOUT));
         if (previous != null && (!previous.toolName().equals(toolName)

@@ -46,20 +46,30 @@ public class InternalKeyFilter extends OncePerRequestFilter {
     private static final String TOKEN_HEADER = "X-Agent-Token";
     /** 令牌解析出的 userId，放在 request 属性里供控制器使用（控制器应以此为准）。 */
     public static final String ATTR_AGENT_USER_ID = "account.agentUserId";
+    public static final String ATTR_TRUSTED_BILLING = "account.trustedBilling";
 
     @Autowired
     private AgentTokenService agentTokens;
 
     @Value("${agent.account.internal-key:}")
     private String configuredKey;
+    @Value("${agent.account.admin-key:}")
+    private String configuredAdminKey;
+    @Value("${agent.account.billing-key:}")
+    private String configuredBillingKey;
 
     @Autowired
     private ObjectMapper objectMapper;
 
     private byte[] expected;
+    private byte[] adminExpected;
+    private byte[] billingExpected;
 
     @PostConstruct
     void init() {
+        billingExpected=configuredBillingKey==null?new byte[0]:configuredBillingKey.trim().getBytes(StandardCharsets.UTF_8);
+        adminExpected = configuredAdminKey == null ? new byte[0]
+                : configuredAdminKey.trim().getBytes(StandardCharsets.UTF_8);
         expected = configuredKey == null
                 ? new byte[0]
                 : configuredKey.trim().getBytes(StandardCharsets.UTF_8);
@@ -86,6 +96,26 @@ public class InternalKeyFilter extends OncePerRequestFilter {
         }
 
         String agentToken = request.getHeader(TOKEN_HEADER);
+        if (billingExpected.length>0 && constantTimeEquals(billingExpected,request.getHeader("X-Account-Billing-Key")))
+            request.setAttribute(ATTR_TRUSTED_BILLING,Boolean.TRUE);
+        if (stripContextPath(request).startsWith("/api/membership/token-budget/")) {
+            if ((agentToken!=null && !agentToken.isBlank()) || billingExpected.length==0
+                    || !constantTimeEquals(billingExpected,request.getHeader("X-Account-Billing-Key"))) {
+                writeJson(response,HttpServletResponse.SC_FORBIDDEN,ErrorCode.AUTH_FORBIDDEN,
+                        "计费写入需要可信执行服务凭证");return;
+            }
+            chain.doFilter(request,response);return;
+        }
+        if (stripContextPath(request).startsWith("/api/membership/admin/")) {
+            if ((agentToken != null && !agentToken.isBlank()) || adminExpected.length == 0
+                    || !constantTimeEquals(adminExpected, request.getHeader("X-Account-Admin-Key"))) {
+                writeJson(response, HttpServletResponse.SC_FORBIDDEN,
+                        ErrorCode.AUTH_FORBIDDEN, "管理操作需要独立的服务管理凭证");
+                return;
+            }
+            chain.doFilter(request, response);
+            return;
+        }
         if (agentToken != null && !agentToken.isBlank()) {
             Long tokenUserId = agentTokens.resolve(agentToken);
             if (tokenUserId == null) {

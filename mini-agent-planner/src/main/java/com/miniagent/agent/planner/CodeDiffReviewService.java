@@ -649,7 +649,9 @@ public final class CodeDiffReviewService {
                         "本次完整差异超过独立审查模型上下文预算，按安全策略阻止完成；请缩小本任务声明的修改范围");
             }
             List<ChatMessage> messages = List.of(SystemMessage.from(SYSTEM_PROMPT), UserMessage.from(input));
-            var request = dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages).build();
+            var request = dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages)
+                    .parameters(dev.langchain4j.model.chat.request.ChatRequestParameters.builder()
+                            .maxOutputTokens(com.miniagent.agent.todo.LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS).build()).build();
             ChatResponse response = modelCallControl == null ? selectedReviewer.chat(request)
                     : modelCallControl.call(() -> selectedReviewer.chat(request),
                     Duration.ofSeconds(Math.max(1, Math.min(codeReviewTimeoutSeconds, 600))));

@@ -28,7 +28,7 @@ public final class DedicatedChatModel {
                 .baseUrl(baseUrl.trim())
                 .modelName(name.trim())
                 .timeout(timeout)
-                .maxRetries(1)
+                .maxRetries(0)
                 .temperature(0.0)
                 .returnThinking(false)
                 .sendThinking(false)

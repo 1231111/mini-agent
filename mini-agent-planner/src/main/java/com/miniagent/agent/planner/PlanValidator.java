@@ -36,7 +36,9 @@ public class PlanValidator {
                 - 每个代码交付节点都必须在 outputs、file_exists 的 doneWhen.path 或 toolArguments.path 中声明 workspace 相对文件路径；不能等最终审查时再猜路径。
                 - 代码改动必须有独立 shell 测试节点，该节点 command_success 且依赖代码改动节点；测试命令必须实际运行测试，不能跳过或掩盖失败。
                 - 不得通过删除用户要求、缩减 intent.constraints/acceptanceCriteria、空 outputs 或降低验收标准来消除校验错误。被拒绝后逐条修复校验报告，同时保留原始用户意图。
-                """;
+                """ + "\n- research/web 节点必须设置明确语义验收，并在 doneWhen.checks 原样加入："
+                + FactualEvidencePolicy.SOURCE_CRITERION
+                + "\n- 来源只认当前节点实际工具取得的内容；web_search 摘要不能替代原文，必要时web_extract/http_get回读。";
     }
 
     private final PlannerProperties properties;
@@ -182,6 +184,13 @@ public class PlanValidator {
         boolean fileDeliveryAllowed = fileDeliveryRequested(plan);
         Set<String> ids = new HashSet<>();
         for (TaskNode n : g.nodes()) {
+            if (properties.isSourceEvidenceRequired() && FactualEvidencePolicy.applies(n)
+                    && !n.doneWhen().semanticChecks().contains(FactualEvidencePolicy.SOURCE_CRITERION)) {
+                errors.add(new PlanValidationReport.ValidationError(
+                        PlanValidationReport.ValidationError.Type.INVALID_DONE_WHEN, n.id(),
+                        "研究节点缺少冻结的来源核验条件", "在 doneWhen.checks 原样保留："
+                        + FactualEvidencePolicy.SOURCE_CRITERION));
+            }
             // 检查节点ID和名称
             if (StringUtils.isBlank(n.id())) {
                 errors.add(new PlanValidationReport.ValidationError(
@@ -366,13 +375,14 @@ public class PlanValidator {
                 .collect(java.util.stream.Collectors.toSet());
         boolean unknownAffectedModule = changePaths.isEmpty()
                 || changePaths.stream().anyMatch(path -> CodeValidationPolicy.moduleHint(path).isBlank());
-        boolean hasDependentVerification = graph.nodes().stream()
+        List<TaskNode> verifications = graph.nodes().stream()
                 .filter(node -> node.doneWhen() != null && node.doneWhen().isCommand()
                         && CodeValidationPolicy.isTestCommandForModules(
                                 node.doneWhen().criteria(), changedModules, unknownAffectedModule))
-                .anyMatch(verification -> codeChanges.stream().anyMatch(change ->
-                        !verification.id().equals(change.id())
-                                && dependsOnTransitively(graph, verification.id(), change.id())));
+                .toList();
+        boolean hasDependentVerification = codeChanges.stream().allMatch(change ->
+                verifications.stream().anyMatch(verification -> !verification.id().equals(change.id())
+                        && dependsOnTransitively(graph, verification.id(), change.id())));
         if (!hasDependentVerification) {
             String nodeId = codeChanges.get(0).id();
             errors.add(new PlanValidationReport.ValidationError(
@@ -380,7 +390,7 @@ public class PlanValidator {
                     nodeId,
                     "代码改动计划缺少依赖改动节点的测试步骤",
                     "新增独立 shell 测试节点，doneWhen 使用 command_success 并写明实际测试命令；"
-                            + "只接受不会跳过测试或掩盖失败的测试运行器命令及其成功 exec_command 回执。"
+                            + "只接受不会跳过测试或掩盖失败的测试运行器命令及其 sandbox_exec 签名回执，且必须绑定当前源码快照。"
                             + "命令需授权时先等待授权，不得跳过验证"));
         }
     }

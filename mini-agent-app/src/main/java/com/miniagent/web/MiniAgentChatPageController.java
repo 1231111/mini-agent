@@ -922,7 +922,7 @@ public class MiniAgentChatPageController {
      * 而不是在某个外部目录。</p>
      */
     private Path workspaceRootForRequest(Long userId, String sid) {
-        Path fallback = mediaStorage.workspaceDir();
+        Path fallback = conversationWorkspaceService.defaultRoot(userId);
         if (StringUtils.isBlank(sid)) {
             return fallback;
         }
@@ -933,7 +933,7 @@ public class MiniAgentChatPageController {
         if (!sessionAuthorization.owns(userId, sessionId)) {
             throw new SecurityException("会话不属于当前用户");
         }
-        return conversationWorkspaceService.sessionRoot(sessionId, userId).orElse(fallback);
+        return conversationWorkspaceService.effectiveRoot(sessionId, userId);
     }
 
     /**
@@ -1693,7 +1693,7 @@ public class MiniAgentChatPageController {
         String bound = conversation == null ? null : conversation.workspaceRoot;
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("path", StringUtils.isBlank(bound) ? null : bound);
-        view.put("defaultPath", conversationWorkspaceService.defaultRoot().toString());
+        view.put("defaultPath", conversationWorkspaceService.defaultRoot(userId).toString());
         view.put("effectivePath", conversationWorkspaceService.effectiveRoot(sessionId, userId).toString());
         view.put("missing", StringUtils.isNotBlank(bound)
                 && conversationWorkspaceService.sessionRoot(sessionId, userId).isEmpty());
@@ -1753,7 +1753,7 @@ public class MiniAgentChatPageController {
         }
         Map<String, Object> view = new LinkedHashMap<>();
         view.put("path", null);
-        view.put("effectivePath", conversationWorkspaceService.defaultRoot().toString());
+        view.put("effectivePath", conversationWorkspaceService.defaultRoot(userId).toString());
         return ApiResponse.ok(view);
     }
 

@@ -71,6 +71,15 @@ require DB_USERNAME         "在 .env 里设置专用数据库用户（不能使
 require DB_PASSWORD         "在 .env 里设置专用数据库用户的口令"
 require REDIS_PASSWORD       "在 .env 里设置，与宿主机 Redis 的 requirepass 一致"
 require MODEL_CONFIG_ENCRYPTION_KEY "32 字节 Base64（openssl rand -base64 32），用于加密用户填的模型配置"
+# Resolve the same aliases as application.yml before spawning the trusted server.
+# These credentials belong on the server; Electron/desktop must not receive them.
+if [ -n "${ACCOUNT_BASE_URL:-}" ]; then
+  export CLOUD_ACCOUNT_BILLING_KEY="${CLOUD_ACCOUNT_BILLING_KEY:-${ACCOUNT_BILLING_KEY:-}}"
+  export CLOUD_ACCOUNT_ADMIN_KEY="${CLOUD_ACCOUNT_ADMIN_KEY:-${ACCOUNT_ADMIN_KEY:-}}"
+  require ACCOUNT_INTERNAL_KEY "与 Account 服务的 ACCOUNT_INTERNAL_KEY 一致"
+  require CLOUD_ACCOUNT_BILLING_KEY "与 Account 服务的 ACCOUNT_BILLING_KEY 一致，仅可信执行服务器持有"
+  require CLOUD_ACCOUNT_ADMIN_KEY "与 Account 服务的 ACCOUNT_ADMIN_KEY 一致，仅可信管理服务器持有"
+fi
 # 对话密钥由 Spring 从 LLM_API_KEY、MIMO_API_KEY 或
 # ~/.miniagent/config.yml 解析；不要在启动脚本里强制要求环境变量，否则
 # 使用桌面端生成的 MiMo 配置会在真正启动前被错误拦截。

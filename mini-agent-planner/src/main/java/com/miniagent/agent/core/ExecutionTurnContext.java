@@ -59,6 +59,10 @@ public final class ExecutionTurnContext {
         public String sessionId() { return sessionId; }
         public String executionId() { return executionId; }
         public String planVersion() { return planVersion; }
+        /** Only original planner bindings establish ownership; synthetic invocations never do. */
+        public boolean bindsNode(String nodeId) {
+            return nodeId != null && bindings.stream().anyMatch(binding -> nodeId.equals(binding.nodeId()));
+        }
         /** Stable across provider call IDs and proposal retries, isolated for each child branch. */
         public String effectNamespace() { return effectNamespace; }
         public boolean isRejected() { return rejected.get(); }

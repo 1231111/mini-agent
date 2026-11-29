@@ -76,6 +76,11 @@ public class LlmCallUsageService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public RecordOutcome record(RecordCommand command) {
+        return record(command,false);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public RecordOutcome record(RecordCommand command,boolean budgeted) {
         if (command == null || command.userId() == null
                 || command.requestId() == null || command.requestId().isBlank()) {
             log.warn("调用明细缺少 userId 或 requestId，已丢弃");
@@ -86,6 +91,7 @@ public class LlmCallUsageService {
 
         UserLlmCallUsage row = new UserLlmCallUsage();
         row.setUserId(command.userId());
+        row.setBudgeted(budgeted);
         row.setSessionId(truncate(command.sessionId(), 100));
         row.setRequestId(requestId);
         row.setModel(truncate(command.model(), 64));

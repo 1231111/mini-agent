@@ -32,6 +32,8 @@ public class MembershipUsageOutboxService {
     private final UserRepository users;
     private final CloudMembershipClient membership;
     private final PlatformTransactionManager transactions;
+    @org.springframework.beans.factory.annotation.Autowired
+    private CloudAccountIdentity identities;
 
     @Value("${agent.auth.cloud.membership.usage-outbox.lease-seconds:120}")
     private long leaseSeconds;
@@ -55,14 +57,7 @@ public class MembershipUsageOutboxService {
         try {
             Long localUserId = usage.userId() != null ? usage.userId()
                     : conversations.findUserIdBySession(usage.sessionId()).orElse(null);
-            User user = localUserId == null ? null : users.findById(localUserId).orElse(null);
-            if (user == null || user.getExternalId() == null || user.getExternalId().isBlank()) {
-                log.warn("Usage event has no account identity; session={} event={}",
-                        usage.sessionId(), usage.eventId());
-                return;
-            }
-            long cloudUserId = Long.parseLong(user.getExternalId().trim());
-            if (cloudUserId <= 0) throw new IllegalArgumentException("invalid account user id");
+            long cloudUserId = identities.resolve(localUserId).accountUserId();
             if (outbox.findByEventId(usage.eventId()).isPresent()) return;
 
             MembershipUsageOutbox row = new MembershipUsageOutbox();
@@ -70,8 +65,9 @@ public class MembershipUsageOutboxService {
             row.setCloudUserId(cloudUserId);
             row.setInputTokens(Math.max(0, usage.inputTokens()));
             row.setOutputTokens(Math.max(0, usage.outputTokens()));
+            row.setBudgeted(true);
             row.setStatus(MembershipUsageOutbox.Status.PENDING);
-            row.setNextAttemptAt(LocalDateTime.now());
+            row.setNextAttemptAt(utcNow());
             outbox.saveAndFlush(row);
         } catch (DataIntegrityViolationException duplicate) {
             log.debug("Usage event was already queued: {}", usage.eventId());
@@ -99,7 +95,7 @@ public class MembershipUsageOutboxService {
             try {
                 MembershipUsageOutbox row = claimed.row();
                 membership.reportUsage(row.getEventId(), row.getCloudUserId(), row.getInputTokens(),
-                        row.getOutputTokens(), 1);
+                        row.getOutputTokens(), 1,row.isBudgeted());
                 tx.executeWithoutResult(status -> outbox.complete(row.getId(),
                         MembershipUsageOutbox.Status.PROCESSING,
                         MembershipUsageOutbox.Status.DONE, claimed.token()));

@@ -27,6 +27,12 @@ public class AccountExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(AccountExceptionHandler.class);
 
+    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+    public ResponseEntity<ApiResponse<Void>> handleHttp(org.springframework.web.server.ResponseStatusException e) {
+        return ResponseEntity.status(e.getStatusCode())
+                .body(ApiResponse.fail(ErrorCode.AUTH_FORBIDDEN, e.getReason()));
+    }
+
     /** 业务失败：错误码原样返回，HTTP 仍为 200。 */
     @ExceptionHandler(BusinessException.class)
     public ApiResponse<Void> handleBusiness(BusinessException e) {

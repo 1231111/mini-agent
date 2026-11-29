@@ -24,15 +24,22 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
     private static final Set<String> READ_TOOLS = Set.of("read_file", "search_code", "list_files", "image_inspect");
     private final LoopTurnPolicy delegate;
     private final Set<String> paths;
+    private final Set<String> urls;
     private final Supplier<String> reserve;
     private final List<String> allowed;
     private volatile String stopped = "";
 
     EvidenceRepairPolicy(LoopTurnPolicy delegate, Set<String> paths, Supplier<String> reserve) {
+        this(delegate, paths, Set.of(), reserve);
+    }
+
+    EvidenceRepairPolicy(LoopTurnPolicy delegate, Set<String> paths, Set<String> urls, Supplier<String> reserve) {
         this.delegate = delegate;
         this.paths = paths == null ? Set.of() : Set.copyOf(paths);
+        this.urls = urls == null ? Set.of() : Set.copyOf(urls);
         this.reserve = reserve;
         LinkedHashSet<String> tools = new LinkedHashSet<>(READ_TOOLS);
+        if (!this.urls.isEmpty()) tools.addAll(Set.of("web_extract", "http_get"));
         tools.add("todo");
         allowed = List.copyOf(tools);
     }
@@ -60,6 +67,13 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
         if (raw instanceof List<?> list) list.stream().filter(String.class::isInstance).map(String.class::cast).forEach(result::add);
         return Set.copyOf(result);
     }
+    static Set<String> allowedUrls(StateSnapshot snapshot, String nodeId) {
+        Object raw = state(snapshot, nodeId).get("allowedUrls");
+        LinkedHashSet<String> result = new LinkedHashSet<>();
+        if (raw instanceof List<?> list) list.stream().filter(String.class::isInstance).map(String.class::cast)
+                .filter(FactualEvidencePolicy::validWebUrl).forEach(result::add);
+        return Set.copyOf(result);
+    }
     static StateSnapshot put(StateSnapshot snapshot, String nodeId, Map<String, Object> state) {
         Map<String, Object> states = states(snapshot);
         // A plan version is the authorization boundary; retain only this plan's repair state.
@@ -80,7 +94,9 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
         if (previous.get("fingerprints") instanceof List<?> list)
             list.stream().filter(String.class::isInstance).map(String.class::cast).forEach(fingerprints::add);
         String fingerprint = feedback.fingerprint();
-        if (paths.isEmpty() || attempts >= MAX_ATTEMPTS || fingerprints.contains(fingerprint)
+        Set<String> urls = FactualEvidencePolicy.applies(node)
+                ? FactualEvidencePolicy.sourceUrls(ExecutionEvidence.fromEnvelope(evidence)) : Set.of();
+        if ((paths.isEmpty() && urls.isEmpty()) || attempts >= MAX_ATTEMPTS || fingerprints.contains(fingerprint)
                 || count(previous.get("totalCalls")) >= MAX_TOTAL_CALLS) return Map.of();
         fingerprints.add(fingerprint);
         Map<String, Object> next = new LinkedHashMap<>(previous);
@@ -92,6 +108,7 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
         next.put("fingerprints", fingerprints);
         next.put("feedback", PlannerStateJson.MAPPER.convertValue(feedback, Map.class));
         next.put("allowedPaths", List.copyOf(paths));
+        next.put("allowedUrls", List.copyOf(urls));
         if (!next.containsKey("originalEvidence")) next.put("originalEvidence", clip(evidence, 12000));
         return next;
     }
@@ -116,8 +133,9 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
     }
     static String prompt(Map<String, Object> state) {
         return "【同节点只读补证据】原执行已完成，本阶段禁止重新生成、修改、删除产物或执行任何命令。"
-                + "只读取已授权路径，按下列冻结条件缺口提交本轮真实回执，随后由独立验收重新判定。\n"
+                + "只读取已授权路径或原节点已访问的来源URL，按下列冻结条件缺口提交本轮真实回执，随后由独立验收重新判定。\n"
                 + "缺口=" + state.get("feedback") + "\n允许路径=" + state.get("allowedPaths")
+                + "\n允许来源URL=" + state.get("allowedUrls")
                 + "\n原执行回执（只供核验，不代表本次新证据）=" + state.get("originalEvidence");
     }
 
@@ -131,6 +149,11 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
             JsonNode json = PlannerStateJson.MAPPER.readTree(args == null ? "{}" : args);
             if (json == null || !json.isObject()) return denied("补证据参数必须为对象");
             if ("todo".equals(tool)) return denyTodoArgs(args);
+            if ("web_extract".equals(tool) || "http_get".equals(tool)) {
+                String url = json.path("url").asText("");
+                if (!urls.contains(url)) return denied("补证据来源URL未获授权");
+                return null;
+            }
             String path = ProposalTurnPolicy.normalizeWorkspacePath(json.path("path").asText(""));
             if (path.isBlank() || !paths.contains(path)) return denied("补证据路径未获授权，允许路径=" + paths);
             return null;

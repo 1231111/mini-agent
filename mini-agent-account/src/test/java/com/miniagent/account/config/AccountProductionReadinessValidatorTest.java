@@ -19,6 +19,8 @@ class AccountProductionReadinessValidatorTest {
                 .withProperty("spring.data.redis.ssl.enabled", "true")
                 .withProperty("spring.datasource.password", "D".repeat(32))
                 .withProperty("agent.account.internal-key", "I".repeat(32))
+                .withProperty("agent.account.billing-key", "B".repeat(32))
+                .withProperty("agent.account.admin-key", "A".repeat(32))
                 .withProperty("agent.account.memory-token-key", VALID_MEMORY_KEY);
 
         assertDoesNotThrow(() -> new AccountProductionReadinessValidator(environment).validate());

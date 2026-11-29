@@ -6,6 +6,7 @@ import com.miniagent.agent.memory.repository.AgentMemoryEntryRepository;
 import com.miniagent.agent.memory.repository.AgentMemoryIndexOutboxRepository;
 import com.miniagent.agent.memory.retriever.MemoryEntryMapper;
 import com.miniagent.agent.memory.retriever.MilvusHybridSearchEngine;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,193 +20,147 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
-/** Transactional Outbox：索引故障不会回滚主记忆，且可跨进程重启重试。 */
+/** Durable at-least-once reconciliation of the vector index from canonical database state. */
 @Service
 public class MemoryIndexOutboxService {
     private static final Logger log = LoggerFactory.getLogger(MemoryIndexOutboxService.class);
     private static final int MAX_ATTEMPTS = 10;
-
-    /** 与 {@code EventDrivenConsolidationWorker} 共用 {@link MemoryTaskLock} 实现跨实例互斥。 */
     private static final String LOCK_NAME = "memory-index-outbox";
-
-    /**
-     * 锁 TTL 取 5 分钟：远大于单批 50 条的常规耗时（亚秒级），
-     * 同时在实例崩溃后自动过期，不会把队列永久堵死。
-     */
     private static final Duration LOCK_TTL = Duration.ofMinutes(5);
     private static final Duration PROCESSING_LEASE = Duration.ofMinutes(10);
     private static final Duration COMPLETED_RETENTION = Duration.ofDays(14);
-
-    @Autowired
-    private AgentMemoryIndexOutboxRepository outboxRepository;
-    @Autowired
-    private AgentMemoryEntryRepository memoryRepository;
-    @Autowired
-    private ObjectProvider<MilvusHybridSearchEngine> milvusProvider;
-    @Autowired
-    private MemoryTaskLock taskLock;
-    @Autowired
-    private PlatformTransactionManager transactionManager;
-
+    @Autowired private AgentMemoryIndexOutboxRepository outboxRepository;
+    @Autowired private AgentMemoryEntryRepository memoryRepository;
+    @Autowired private ObjectProvider<MilvusHybridSearchEngine> milvusProvider;
+    @Autowired private MemoryTaskLock taskLock;
+    @Autowired private PlatformTransactionManager transactionManager;
+    @Autowired(required = false) private MeterRegistry metrics;
     private MilvusHybridSearchEngine milvus;
-
-    /**
-     * 每条 outbox 记录一个独立事务。
-     *
-     * <p>不能直接用 {@code @Transactional} 标注 {@code process()}：它是类内自调用，
-     * 不经过 Spring 事务代理，注解会静默失效。故此处用编程式事务。
-     */
     private TransactionTemplate txTemplate;
 
-    @PostConstruct
-    void init() {
-        this.txTemplate = new TransactionTemplate(transactionManager);
-        this.milvus = milvusProvider.getIfAvailable();
-    }
-
-    @Transactional
-    public void enqueueUpsert(Long memoryId) {
-        enqueue(memoryId, AgentMemoryIndexOutboxEntity.Operation.UPSERT);
-    }
-
-    @Transactional
-    public void enqueueDelete(Long memoryId) {
-        enqueue(memoryId, AgentMemoryIndexOutboxEntity.Operation.DELETE);
-    }
-
-    private void enqueue(Long memoryId, AgentMemoryIndexOutboxEntity.Operation operation) {
-        if (milvus == null || memoryId == null) {
-            return;
+    @PostConstruct void init() {
+        txTemplate = new TransactionTemplate(transactionManager);
+        milvus = milvusProvider.getIfAvailable();
+        if (metrics != null) {
+            for (var status : AgentMemoryIndexOutboxEntity.Status.values()) {
+                metrics.gauge("miniagent.memory.index.queue", List.of(io.micrometer.core.instrument.Tag.of("status", status.name())),
+                        this, worker -> worker.outboxRepository.countByStatus(status));
+            }
         }
+    }
+
+    @Transactional public void enqueueUpsert(Long memoryId) { enqueue(memoryId, AgentMemoryIndexOutboxEntity.Operation.UPSERT); }
+    @Transactional public void enqueueDelete(Long memoryId) { enqueue(memoryId, AgentMemoryIndexOutboxEntity.Operation.DELETE); }
+    private void enqueue(Long memoryId, AgentMemoryIndexOutboxEntity.Operation operation) {
+        if (milvus == null || memoryId == null) return;
         AgentMemoryIndexOutboxEntity item = new AgentMemoryIndexOutboxEntity();
-        item.setMemoryId(memoryId);
-        item.setOperation(operation);
-        item.setStatus(AgentMemoryIndexOutboxEntity.Status.PENDING);
-        item.setNextAttemptAt(LocalDateTime.now());
+        item.setMemoryId(memoryId); item.setOperation(operation); item.setNextAttemptAt(LocalDateTime.now());
         outboxRepository.save(item);
     }
 
-    /**
-     * 拉取并投递一批 PENDING 记录。
-     *
-     * <p><b>为什么整批不再套一个 {@code @Transactional}</b>：原实现里事务由
-     * {@code drain()} 统一开启，而 {@code unlock()} 在 {@code finally} 中执行——
-     * 解锁发生在方法返回<b>之前</b>，事务提交发生在方法返回<b>之后</b>。
-     * 于是存在窗口：实例 A 已解锁但尚未提交，实例 B 拿到锁后查 PENDING，
-     * 看到的仍是 A 修改前的旧状态，于是重复投递同一批记录。
-     *
-     * <p>改为每条一个短事务后，状态流转在解锁前就已落库，窗口消失；
-     * 同时避免长事务长时间占用连接。
-     *
-     * <p><b>⚠ 由此推出的一条约束</b>：本方法无事务，所以它调用的查询**不能带悲观锁**。
-     * 曾经 {@code findTop50ByStatusAndNextAttemptAtLessThanEqualOrderByIdAsc} 上挂着
-     * {@code @Lock(PESSIMISTIC_WRITE)}，而 JPA 规定悲观锁必须在活跃事务内调用 ——
-     * 结果是每次调度都在取批那一步抛 {@code InvalidDataAccessApiUsageException:
-     * Query requires transaction be in progress}，队列一条都投不出去。
-     * 要加锁的话必须同时改造这里的事务边界，不能只改 repository。
-     */
     @Scheduled(fixedDelayString = "${agent.memory.index-outbox.interval-ms:5000}")
     public void drain() {
-        if (milvus == null) {
-            return;
-        }
-        if (!taskLock.tryLock(LOCK_NAME, LOCK_TTL)) {
-            log.debug("另有实例正在投递记忆索引 Outbox，跳过本轮");
-            return;
-        }
+        if (milvus == null || !taskLock.tryLock(LOCK_NAME, LOCK_TTL)) return;
         try {
+            taskLock.assertHeld(LOCK_NAME);
+            int reclaimed = outboxRepository.recoverExpired(LocalDateTime.now());
+            if (reclaimed > 0) log.warn("Requeued {} expired memory index claims", reclaimed);
+            purgeCompletedBatch();
+            var batch = outboxRepository.findTop50ByStatusAndNextAttemptAtLessThanEqualOrderByIdAsc(
+                    AgentMemoryIndexOutboxEntity.Status.PENDING, LocalDateTime.now());
+            for (var item : batch) {
+                taskLock.assertHeld(LOCK_NAME);
+                try { process(item.getId()); }
+                catch (Exception failure) { log.warn("Memory index delivery failed id={}", item.getId(), failure); }
+            }
+        } finally { taskLock.unlock(LOCK_NAME); }
+    }
+
+    void process(Long itemId) {
+        String token = UUID.randomUUID().toString();
+        AgentMemoryIndexOutboxEntity item = txTemplate.execute(transaction -> {
+            MemoryTaskLock.guardCurrentTransaction();
             LocalDateTime now = LocalDateTime.now();
-            int reclaimed = outboxRepository.requeueStaleProcessing(
-                    AgentMemoryIndexOutboxEntity.Status.PROCESSING,
-                    AgentMemoryIndexOutboxEntity.Status.PENDING,
-                    now.minus(PROCESSING_LEASE), now);
-            if (reclaimed > 0) {
-                log.warn("Requeued {} expired memory index outbox leases", reclaimed);
-            }
-            purgeCompletedBatch(now);
-            List<AgentMemoryIndexOutboxEntity> batch = outboxRepository
-                    .findTop50ByStatusAndNextAttemptAtLessThanEqualOrderByIdAsc(
-                            AgentMemoryIndexOutboxEntity.Status.PENDING, LocalDateTime.now());
-            for (AgentMemoryIndexOutboxEntity item : batch) {
-                try {
-                    txTemplate.executeWithoutResult(status -> process(item.getId()));
-                } catch (Exception e) {
-                    // 单条失败不拖垮整批；process 内部已处理业务异常，这里兜住事务/连接层异常
-                    log.warn("索引 Outbox 单条处理异常 id={}", item.getId(), e);
-                }
-            }
-        } finally {
-            taskLock.unlock(LOCK_NAME);
-        }
-    }
-
-    private void purgeCompletedBatch(LocalDateTime now) {
-        List<AgentMemoryIndexOutboxEntity> completed = outboxRepository
-                .findTop500ByStatusAndUpdatedAtBeforeOrderByIdAsc(
-                        AgentMemoryIndexOutboxEntity.Status.DONE, now.minus(COMPLETED_RETENTION));
-        if (completed.isEmpty()) {
-            return;
-        }
-        int deleted = outboxRepository.deleteByIds(completed.stream()
-                .map(AgentMemoryIndexOutboxEntity::getId).toList());
-        if (deleted > 0) {
-            log.info("Purged {} completed memory index outbox rows", deleted);
-        }
-    }
-
-    /**
-     * 在独立事务内处理单条记录。
-     *
-     * <p>入参是 id 而非实体：实体是在上一段（无事务的）查询里加载的，早已脱离持久化上下文，
-     * 在事务内重新加载才能拿到当前行状态并让脏检查生效。
-     */
-    private void process(Long itemId) {
-        AgentMemoryIndexOutboxEntity item = outboxRepository.findById(itemId).orElse(null);
-        if (item == null) {
-            return;
-        }
-        item.setStatus(AgentMemoryIndexOutboxEntity.Status.PROCESSING);
+            if (outboxRepository.claim(itemId, token, now, now.plus(PROCESSING_LEASE)) != 1) return null;
+            return outboxRepository.findById(itemId).orElseThrow();
+        });
+        if (item == null) return;
+        String error = null;
         try {
-            if (item.getOperation() == AgentMemoryIndexOutboxEntity.Operation.DELETE) {
-                if (!milvus.delete(item.getMemoryId())) {
-                    throw new IllegalStateException("Milvus delete failed");
-                }
-            } else {
-                AgentMemoryEntryEntity memory = memoryRepository.findById(item.getMemoryId()).orElse(null);
-                if (memory == null || memory.getStatus() != AgentMemoryEntryEntity.Status.ACTIVE) {
-                    if (!milvus.delete(item.getMemoryId())) {
-                        throw new IllegalStateException("Milvus delete failed");
-                    }
-                } else {
-                    if (!milvus.upsert(MemoryEntryMapper.fromEntity(memory)))
-                        throw new IllegalStateException("Milvus upsert failed");
-                }
+            // Never replay a historical DELETE blindly: later writes may have reactivated this memory.
+            // Every event is a request to reconcile with the current authoritative row.
+            MemoryTaskLock.guardCurrentTransaction();
+            AgentMemoryEntryEntity memory = memoryRepository.findById(item.getMemoryId()).orElse(null);
+            boolean delivered = memory == null || memory.getStatus() != AgentMemoryEntryEntity.Status.ACTIVE
+                    ? milvus.delete(item.getMemoryId()) : milvus.upsert(MemoryEntryMapper.fromEntity(memory));
+            if (!delivered) throw new IllegalStateException("Vector index reconciliation failed");
+        } catch (Exception failure) { error = abbreviate(failure.getMessage(), 1000); }
+        final String failureMessage = error;
+        try {
+            txTemplate.executeWithoutResult(transaction -> {
+            MemoryTaskLock.guardCurrentTransaction();
+            LocalDateTime now = LocalDateTime.now();
+            int attempts = item.getAttempts() + (failureMessage == null ? 0 : 1);
+            var result = failureMessage == null ? AgentMemoryIndexOutboxEntity.Status.DONE
+                    : attempts >= MAX_ATTEMPTS ? AgentMemoryIndexOutboxEntity.Status.FAILED : AgentMemoryIndexOutboxEntity.Status.PENDING;
+            int updated = outboxRepository.completeClaim(itemId, token, result, attempts, failureMessage,
+                    now.plusSeconds(Math.min(3600L, 1L << Math.min(12, attempts))), now);
+            if (updated == 0) {
+                // External vector storage cannot fence an already in-flight RPC. Persist a new
+                // reconciliation so any uncertain late delivery converges to current DB state.
+                enqueue(item.getMemoryId(), AgentMemoryIndexOutboxEntity.Operation.UPSERT);
+                log.warn("Expired index claimant rejected; reconciliation queued id={}", itemId);
+            } else if (result == AgentMemoryIndexOutboxEntity.Status.FAILED) {
+                log.error("Memory index dead letter id={} memoryId={}", itemId, item.getMemoryId());
             }
-            item.setStatus(AgentMemoryIndexOutboxEntity.Status.DONE);
-            item.setLastError(null);
-        } catch (Exception e) {
-            int attempts = item.getAttempts() + 1;
-            item.setAttempts(attempts);
-            item.setLastError(abbreviate(e.getMessage(), 1000));
-            if (attempts >= MAX_ATTEMPTS) {
-                item.setStatus(AgentMemoryIndexOutboxEntity.Status.FAILED);
-                log.error("记忆索引 Outbox 永久失败 memoryId={} op={}: {}",
-                        item.getMemoryId(), item.getOperation(), e.getMessage());
-            } else {
-                item.setStatus(AgentMemoryIndexOutboxEntity.Status.PENDING);
-                long delaySeconds = Math.min(3600L, 1L << Math.min(12, attempts));
-                item.setNextAttemptAt(LocalDateTime.now().plusSeconds(delaySeconds));
-            }
+            });
+        } catch (RuntimeException uncertainDelivery) {
+            // Queueing a reconciliation is safe even after losing the scheduler lease: it carries
+            // no historical payload and the next valid claimant must reload canonical memory.
+            txTemplate.executeWithoutResult(transaction -> enqueue(item.getMemoryId(), AgentMemoryIndexOutboxEntity.Operation.UPSERT));
+            throw uncertainDelivery;
         }
-        outboxRepository.save(item);
     }
 
+    private void purgeCompletedBatch() {
+        var completed = outboxRepository.findTop500ByStatusAndUpdatedAtBeforeOrderByIdAsc(
+                AgentMemoryIndexOutboxEntity.Status.DONE, LocalDateTime.now().minus(COMPLETED_RETENTION));
+        if (!completed.isEmpty()) outboxRepository.deleteByIds(completed.stream().map(AgentMemoryIndexOutboxEntity::getId).toList());
+    }
+
+    public Map<String, Long> queueCounts() {
+        Map<String, Long> result = new LinkedHashMap<>();
+        for (var status : AgentMemoryIndexOutboxEntity.Status.values()) result.put(status.name(), outboxRepository.countByStatus(status));
+        return result;
+    }
+    public List<AgentMemoryIndexOutboxEntity> failedItems() {
+        return outboxRepository.findTop50ByStatusOrderByUpdatedAtAsc(AgentMemoryIndexOutboxEntity.Status.FAILED);
+    }
+    @Transactional public int replayFailed() {
+        requireEnabled();
+        List<Long> ids = outboxRepository.findTop500ByStatusOrderByIdAsc(AgentMemoryIndexOutboxEntity.Status.FAILED)
+                .stream().map(AgentMemoryIndexOutboxEntity::getId).toList();
+        return ids.isEmpty() ? 0 : outboxRepository.replayFailed(ids, LocalDateTime.now());
+    }
+    /** Cursor-based, bounded rebuild includes tombstones so obsolete vectors are removed too. */
+    @Transactional public RebuildBatch rebuild(long afterId) {
+        requireEnabled();
+        if (afterId < 0) throw new IllegalArgumentException("afterId must be nonnegative");
+        var batch = memoryRepository.findTop500ByIdGreaterThanOrderByIdAsc(afterId);
+        for (var memory : batch) enqueue(memory.getId(), memory.getStatus() == AgentMemoryEntryEntity.Status.ACTIVE
+                ? AgentMemoryIndexOutboxEntity.Operation.UPSERT : AgentMemoryIndexOutboxEntity.Operation.DELETE);
+        long next = batch.isEmpty() ? afterId : batch.get(batch.size() - 1).getId();
+        return new RebuildBatch(batch.size(), next, batch.size() == 500);
+    }
+    private void requireEnabled() { if (milvus == null) throw new IllegalStateException("Vector indexing is not configured"); }
     private static String abbreviate(String value, int max) {
-        if (value == null) {
-            return "";
-        }
+        if (value == null || value.isBlank()) return "Index delivery failed";
         return value.length() <= max ? value : value.substring(0, max);
     }
+    public record RebuildBatch(int enqueued, long nextAfterId, boolean hasMore) {}
 }

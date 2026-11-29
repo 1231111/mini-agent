@@ -83,6 +83,8 @@ public class BuiltinTools {
     private  CapabilityRegistry capabilityRegistry;
     @Autowired(required = false)
     private FileChangeLedger fileChangeLedger;
+    @Autowired(required = false)
+    private com.miniagent.agent.sandbox.ContainerSandboxExecutor sandboxExecutor;
 
     /**
      * 出网统一走这个客户端：它手动处理重定向，**每一跳**都重新过 {@link NetworkGuard}，
@@ -321,6 +323,7 @@ public class BuiltinTools {
         registerHttpTools();
         registerWebSearchTools();
         registerExecTool();
+        registerSandboxTool();
         registerBrowserTools();
         registerSkillTools();
         registerImageGenerateTool();
@@ -487,7 +490,7 @@ public class BuiltinTools {
     // ==================== HTTP 工具 ====================
 
     private void registerHttpTools() {
-        registry.register("http_get", "发送 HTTP GET 请求并返回响应体",
+        registry.register("http_get", "发送 HTTP GET 请求，返回状态码、请求/最终 URL 和有截断标记的响应正文；非 2xx 为失败",
                 HttpGetParams.class,
                 params -> httpSend("GET", params.getUrl(), null, null));
         registry.register("http_post",
@@ -816,6 +819,22 @@ public class BuiltinTools {
                 .executionProfile(ToolConcurrencyPolicy.profileOf("exec_command"))
                 .adaptiveTimeoutSeconds(ExecCommandParams::outerGateSecondsOf)
                 .handler(json -> execCommand(ToolParams.fromJson(json, ExecCommandParams.class)))
+                .build());
+    }
+
+    private void registerSandboxTool() {
+        registry.register(Tool.builder().name(SandboxExecParams.TOOL_NAME)
+                .description("在无网络、非root、资源受限的Linux容器中验证当前工作区源码副本。"
+                        + "command使用sh语法；镜像由运维固定且禁止在线拉取。"
+                        + "适合离线构建/运行测试；副本修改不会回写原代码。必须先用edit_file/write_file修改原工作区后再验证；"
+                        + "不能用仅在容器副本内修好的结果宣布交付。返回源码快照hash、真实退出码及清理确认。")
+                .parameters(ToolParams.generateSchema(SandboxExecParams.class))
+                .sideEffect(ToolSideEffect.WRITE).idempotent(false).streamPrefetchSafe(false).cancellable(true)
+                .executionProfile(ToolConcurrencyPolicy.profileOf(SandboxExecParams.TOOL_NAME))
+                .adaptiveTimeoutSeconds(SandboxExecParams::outerGateSecondsOf)
+                .resultHandler(json -> sandboxExecutor == null
+                        ? ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, "sandbox worker is unavailable; host execution remains blocked", false)
+                        : sandboxExecutor.execute(ToolParams.fromJson(json, SandboxExecParams.class), effectiveWorkspaceRoot()))
                 .build());
     }
 
@@ -1159,7 +1178,11 @@ public class BuiltinTools {
         Path base = (StringUtils.isNotBlank(data))
                 ? Path.of(data)
                 : Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        return base.resolve("workspace").toAbsolutePath().normalize();
+        Path workspace = base.resolve("workspace").toAbsolutePath().normalize();
+        if (PathGuard.isLocalFilesystemAccess()) return workspace;
+        Long user = OwnerContext.currentUserId();
+        if (user == null || user <= 0) throw new IllegalStateException("服务端工具工作区需要已认证的用户上下文");
+        return workspace.resolve(user.toString());
     }
 
     /** 有效 workspace 根：子 Agent 可覆盖为独立目录 */
@@ -2345,10 +2368,11 @@ public class BuiltinTools {
     // ==================== HTTP 工具实现 ====================
 
     private String httpSend(String method, String url, String body, String contentType) {
+        boolean dispatchAttempted = false;
         try {
             String blocked = networkGuard.validateUrl(url);
             if (Objects.nonNull(blocked)) {
-                return "{\"error\":\"" + blocked.replace("\"", "'") + "\"}";
+                return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, blocked, false).legacyText();
             }
             // 走 GuardedHttpClient：重定向每一跳都重新校验，响应体有硬上限，
             // 跨域自动剥离授权头。原先用静态 HTTP 客户端 + Redirect.NORMAL，
@@ -2359,18 +2383,22 @@ public class BuiltinTools {
                 headers.put("Content-Type", StringUtils.isBlank(contentType)
                         ? "application/json; charset=utf-8" : contentType);
             }
+            dispatchAttempted = true;
             GuardedHttpClient.Response resp = guardedHttpClient.send(
                     method, url, body, headers, Duration.ofSeconds(20), 2 * 1024 * 1024);
-            String respBody = resp.bodyText();
-            if (respBody.length() > 8000) {
-                respBody = respBody.substring(0, 8000) + "\n…（已截断）";
-            }
-            if ("POST".equals(method)) {
-                return "HTTP " + resp.statusCode() + "\n" + respBody;
-            }
-            return respBody;
+            return HttpResponseReceipt.from(method, url, resp);
         } catch (Exception e) {
-            return "{\"error\":\"HTTP " + method + " 失败: " + e.getMessage() + "\"}";
+            if ("POST".equals(method) && dispatchAttempted) {
+                ObjectNode diagnostic = RESULT_JSON.createObjectNode();
+                diagnostic.put("kind", HttpResponseReceipt.POST_KIND);
+                diagnostic.put("requestedUrl", url);
+                diagnostic.put("dispatchAttempted", true);
+                diagnostic.put("errorType", e.getClass().getSimpleName());
+                return ToolResult.unknown("HTTP POST response unavailable after dispatch attempt; side effect outcome is unknown. "
+                        + "Verify the remote result before retrying: " + e.getMessage(), diagnostic.toString()).legacyText();
+            }
+            return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED,
+                    "HTTP " + method + " 失败: " + e.getMessage(), false).legacyText();
         }
     }
 

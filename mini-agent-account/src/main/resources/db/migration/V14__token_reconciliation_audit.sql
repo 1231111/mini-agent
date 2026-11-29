@@ -1,0 +1,10 @@
+CREATE TABLE IF NOT EXISTS account_token_adjustments (
+ id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+ user_id BIGINT NOT NULL,
+ request_id VARCHAR(128) NOT NULL,
+ previous_status VARCHAR(16) NOT NULL,
+ actual_tokens BIGINT NOT NULL,
+ actor VARCHAR(128) NOT NULL,
+ reason VARCHAR(1000) NOT NULL,
+ created_at DATETIME(6) NOT NULL
+);

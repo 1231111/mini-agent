@@ -21,6 +21,7 @@ class PathGuardSensitivePathTest {
     @BeforeEach
     void setWorkspaceRoot() {
         PathGuard.clearExtraRoots();
+        PathGuard.setLocalFilesystemAccess(false);
         WorkspaceContext.setRootOverride(workspace);
     }
 
@@ -28,6 +29,7 @@ class PathGuardSensitivePathTest {
     void clearWorkspaceRoot() {
         WorkspaceContext.clearAll();
         PathGuard.clearExtraRoots();
+        PathGuard.setLocalFilesystemAccess(false);
     }
 
     @Test
@@ -107,6 +109,7 @@ class PathGuardSensitivePathTest {
 
     @Test
     void explicitAdditionalReadRootDoesNotOverrideCredentialDenyRules() throws Exception {
+        PathGuard.setLocalFilesystemAccess(true);
         Path extraRoot = workspace.resolveSibling("operator-approved-root");
         Files.createDirectories(extraRoot);
         Path ordinary = extraRoot.resolve("Main.java");

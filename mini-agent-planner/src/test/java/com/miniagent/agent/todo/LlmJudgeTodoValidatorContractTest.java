@@ -5,17 +5,22 @@ import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.chat.request.ChatRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class LlmJudgeTodoValidatorContractTest {
 
@@ -36,8 +41,10 @@ class LlmJudgeTodoValidatorContractTest {
         ChatModel model = mock(ChatModel.class);
         ChatResponse response = mock(ChatResponse.class);
         when(response.aiMessage()).thenReturn(AiMessage.from("PASS\n证据满足冻结的页面内容标准"));
-        when(model.chat(anyList())).thenAnswer(invocation -> {
-            submitted.set(invocation.getArgument(0));
+        when(model.chat(any(ChatRequest.class))).thenAnswer(invocation -> {
+            ChatRequest request = invocation.getArgument(0);
+            assertThat(request.parameters().maxOutputTokens()).isEqualTo(LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS);
+            submitted.set(request.messages());
             return response;
         });
         LlmJudgeTodoValidator validator = new LlmJudgeTodoValidator();
@@ -66,7 +73,7 @@ class LlmJudgeTodoValidatorContractTest {
         ChatModel model = mock(ChatModel.class);
         ChatResponse response = mock(ChatResponse.class);
         when(response.aiMessage()).thenReturn(AiMessage.from("FAIL\n缺少文件修改时间"));
-        when(model.chat(anyList())).thenReturn(response);
+        when(model.chat(any(ChatRequest.class))).thenReturn(response);
         LlmJudgeTodoValidator validator = new LlmJudgeTodoValidator();
         ReflectionTestUtils.setField(validator, "chatModel", model);
 
@@ -74,5 +81,72 @@ class LlmJudgeTodoValidatorContractTest {
 
         assertThat(error).contains("缺少文件修改时间");
         assertThat(item.doneWhen()).isEqualTo(frozenDoneWhen);
+    }
+
+    @Test void configured32kIndependentJudgeReceivesFullChineseSourceAndFileTogether() throws Exception {
+        ObjectMapper json = new ObjectMapper();
+        String file = "报告结论：原始资料显示本期测量结果为十二，统计范围与日期保持一致。\n".repeat(60);
+        String source = "原始测量记录：本期测量结果为十二，发布日期为2026年11月28日。\n".repeat(55);
+        String evidence = json.writeValueAsString(Map.of("kind", "GROUNDED_FILE_ACCEPTANCE",
+                "artifact", Map.of("kind", "ACCEPTANCE_FILE_SNAPSHOT", "content", file),
+                "sourceEvidence", Map.of("kind", "EXECUTION_EVIDENCE", "observations", List.of(
+                        Map.of("receipt", source, "sourceExcerpt", Map.of("quote", source.substring(0, 700), "completeExcerpt", true))))));
+        var item = item("报告每项事实必须由原始测量记录支持", evidence);
+        var model = mock(ChatModel.class);
+        var response = mock(ChatResponse.class);
+        when(response.aiMessage()).thenReturn(AiMessage.from("PASS\n原始资料与实际文件相符"));
+        AtomicReference<List<ChatMessage>> submitted = new AtomicReference<>();
+        when(model.chat(any(ChatRequest.class))).thenAnswer(invocation -> {
+            ChatRequest request = invocation.getArgument(0);
+            assertThat(request.parameters().maxOutputTokens()).isEqualTo(512);
+            assertThat(request.parameters().maxOutputTokens()).isEqualTo(LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS);
+            submitted.set(request.messages());
+            return response;
+        });
+        var validator = new LlmJudgeTodoValidator();
+        ReflectionTestUtils.setField(validator, "dedicatedJudge", model);
+        ReflectionTestUtils.setField(validator, "requireIndependentJudge", true);
+        ReflectionTestUtils.setField(validator, "judgeContextWindow", 32_768);
+
+        assertThat(validator.validateFeedback(item, evidence).passed()).isTrue();
+        String data = ((dev.langchain4j.data.message.UserMessage) submitted.get().get(1)).singleText();
+        assertThat(data.getBytes(StandardCharsets.UTF_8).length).isGreaterThan(8_192)
+                .isLessThanOrEqualTo(validator.acceptanceDataBudgetBytes());
+        assertThat(json.readTree(data).path("evidence").asText()).isEqualTo(evidence);
+        System.out.println("JUDGE_CONTEXT_CALC minimum=" + LlmJudgeTodoValidator.minimumProductionContextWindow()
+                + " dataBytes=" + data.getBytes(StandardCharsets.UTF_8).length
+                + " dataBudget32k=" + validator.acceptanceDataBudgetBytes());
+    }
+
+    @Test void oversizedActualDataFailsClosedWithMeasuredBudgetAndKeepsEvidence() {
+        String evidence = "中".repeat(15_000);
+        var item = item("保留全部原始事实", evidence);
+        var model = mock(ChatModel.class);
+        var validator = new LlmJudgeTodoValidator();
+        ReflectionTestUtils.setField(validator, "dedicatedJudge", model);
+        ReflectionTestUtils.setField(validator, "judgeContextWindow", 32_768);
+        var feedback = validator.validateFeedback(item, evidence);
+        assertThat(feedback.kind()).isEqualTo(AcceptanceFeedback.FailureKind.JUDGE_UNAVAILABLE);
+        assertThat(feedback.reason()).contains("UTF-8 字节", "可用", "原始证据保留", "拆分文件或冻结判据", "AGENT_JUDGE_CONTEXT_WINDOW");
+        assertThat(item.evidence()).isEqualTo(evidence);
+        assertThat(validator.reviewPayloadFitsContext(Integer.MAX_VALUE)).isFalse();
+        verifyNoInteractions(model);
+    }
+
+    @Test void absoluteEvidenceBoundaryNeverInvokesJudgeOrDiscardsOriginalMaterial() {
+        String evidence = "中".repeat(LlmJudgeTodoValidator.MAX_EVIDENCE_CHARS + 1);
+        var model = mock(ChatModel.class);
+        var validator = new LlmJudgeTodoValidator();
+        ReflectionTestUtils.setField(validator, "dedicatedJudge", model);
+        ReflectionTestUtils.setField(validator, "judgeContextWindow", 131_072);
+        var item = item("验收文件", evidence);
+        assertThat(validator.validateFeedback(item, evidence).reason()).contains("48001", "48000", "原始证据保留");
+        assertThat(item.evidence()).isEqualTo(evidence);
+        verifyNoInteractions(model);
+    }
+
+    private TaskTodoStore.TodoItem item(String criterion, String evidence) {
+        return new TaskTodoStore.TodoItem(1, "核验中文研究报告", TaskTodoStore.Status.in_progress,
+                "", "llm_judge:" + criterion, evidence, "", List.of(), 0, 0);
     }
 }

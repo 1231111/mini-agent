@@ -13,6 +13,14 @@ import java.util.List;
 public interface UserLlmCallUsageRepository extends JpaRepository<UserLlmCallUsage, Long> {
 
     boolean existsByRequestId(String requestId);
+    @Query("select coalesce(sum(u.totalTokens),0) from UserLlmCallUsage u where u.userId=:userId "
+            +"and u.budgeted=false and u.createdAt>=:from and u.createdAt<:to")
+    long unreservedTokensBetween(@Param("userId") Long userId,@Param("from") LocalDateTime from,
+                                @Param("to") LocalDateTime to);
+    @Query("select coalesce(sum(u.totalTokens),0) from UserLlmCallUsage u where u.userId=:userId "
+            +"and u.budgeted=true and u.createdAt>=:from and u.createdAt<:to")
+    long budgetedTokensBetween(@Param("userId") Long userId,@Param("from") LocalDateTime from,
+                              @Param("to") LocalDateTime to);
 
     /** 明细页：按时间倒序，最近的在最上面，和上游控制台一致。 */
     Page<UserLlmCallUsage> findByUserIdAndCreatedAtBetweenOrderByCreatedAtDesc(

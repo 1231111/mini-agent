@@ -9,6 +9,8 @@ User=miniagent
 Group=miniagent
 WorkingDirectory=/opt/miniagent
 EnvironmentFile=/etc/miniagent/app.env
+# app.env: ACCOUNT_BASE_URL, ACCOUNT_INTERNAL_KEY, CLOUD_ACCOUNT_BILLING_KEY,
+# CLOUD_ACCOUNT_ADMIN_KEY. See docs/TOKEN_BUDGET_OPERATIONS.md; server-only secrets.
 ExecStart=/usr/bin/java -XX:MaxRAMPercentage=75 -XX:InitialRAMPercentage=25 -XX:+UseContainerSupport -XX:+ExitOnOutOfMemoryError -jar /opt/miniagent/mini-agent-app/target/mini-agent-app-0.0.1-SNAPSHOT.jar --spring.profiles.active=prod --server.port=8080
 Restart=on-failure
 RestartSec=5s

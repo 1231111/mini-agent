@@ -54,6 +54,9 @@ public class SystemAdminService {
     @Value("${agent.auth.password-min-length:12}")
     private int passwordMinLength;
 
+    @Autowired(required = false)
+    private com.miniagent.config.cloud.CloudMembershipClient cloudMembership;
+
 
 
     @Transactional(readOnly = true)
@@ -220,6 +223,9 @@ public class SystemAdminService {
         User user = users.findByIdForUpdate(userId)
                 .orElseThrow(() -> new IllegalArgumentException("user not found"));
         Long oldLimit = user.getDailyTokenLimitOverride();
+        if (cloudMembership != null && cloudMembership.configured()) {
+            cloudMembership.updateQuotaForLocalUser(userId, dailyTokenLimitOverride);
+        }
         user.setDailyTokenLimitOverride(dailyTokenLimitOverride);
         User saved = users.save(user);
         audit(actorId, "USER_QUOTA_UPDATE", "USER", saved.getId(), saved.getTenantId(),

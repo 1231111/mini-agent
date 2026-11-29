@@ -5,9 +5,19 @@ import java.util.Set;
 /** Trusted application scope for an unattended continuation; model text cannot create it. */
 public final class GoalContinuationContext {
     public record Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
-                               boolean unattended) {
+                               boolean unattended, String workspaceRoot,
+                               com.miniagent.agent.planner.WorkspaceRepairAuthority.Grant repairAuthority,
+                               java.util.function.BooleanSupplier repairStillAuthorized) {
+        public Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
+                            boolean unattended, String workspaceRoot) {
+            this(executionId, taskId, recoveryRoundId, wakeupReason, unattended, workspaceRoot, null, null);
+        }
+        public Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
+                            boolean unattended) {
+            this(executionId, taskId, recoveryRoundId, wakeupReason, unattended, null);
+        }
         public Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason) {
-            this(executionId, taskId, recoveryRoundId, wakeupReason, true);
+            this(executionId, taskId, recoveryRoundId, wakeupReason, true, null);
         }
     }
     private static final ThreadLocal<Continuation> CURRENT = new ThreadLocal<>();
@@ -19,6 +29,11 @@ public final class GoalContinuationContext {
     public static boolean active() { return current() != null; }
     public static boolean unattended() { return current() != null && current().unattended(); }
     public static boolean allows(String name) { return name != null && SAFE.contains(name); }
+    public static boolean repairLive(Continuation value) {
+        if (value == null || value.repairAuthority() == null || value.repairStillAuthorized() == null) return false;
+        try { return value.repairStillAuthorized().getAsBoolean(); }
+        catch (RuntimeException unavailable) { return false; }
+    }
     public static void restore(Continuation value) { if (value == null) CURRENT.remove(); else CURRENT.set(value); }
     public static Scope bind(Continuation value) {
         Continuation previous = current(); restore(value); return () -> restore(previous);

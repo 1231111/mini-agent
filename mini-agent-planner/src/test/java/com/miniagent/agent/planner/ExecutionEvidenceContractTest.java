@@ -12,6 +12,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -128,6 +131,104 @@ class ExecutionEvidenceContractTest {
     }
 
     @Test
+    void encodedBudgetRetainsTheFailedSandboxErrorTailAndOriginalPairedIdentity() throws Exception {
+        String raw = sandboxFailure("\"".repeat(3_000) + "AssertionError: expected 2, got 1");
+        String arguments = "{\"command\":\"python3 -m unittest\"}";
+        ExecutionEvidence.Observation original = ExecutionEvidence.fromMessages("", List.of(
+                call("test", "sandbox_exec", arguments), result("test", "sandbox_exec", raw)))
+                .observations().get(0);
+        String encoded = ExecutionEvidence.build("sandbox command exited with 1", List.of(
+                call("test", "sandbox_exec", arguments), result("test", "sandbox_exec", raw)));
+        ExecutionEvidence evidence = ExecutionEvidence.fromEnvelope(encoded);
+
+        assertThat(raw.length()).isLessThan(12_000);
+        assertThat(encoded.length()).isLessThanOrEqualTo(11_200);
+        assertThat(evidence.observations()).hasSize(1);
+        ExecutionEvidence.Observation observed = evidence.observations().get(0);
+        assertThat(observed.arguments()).isEqualTo(arguments);
+        assertThat(observed.resultSha256()).isEqualTo(hash(raw));
+        assertThat(observed.sequence()).isEqualTo(original.sequence());
+        assertThat(observed.batch()).isEqualTo(original.batch());
+        assertThat(observed.callMessageIndex()).isEqualTo(original.callMessageIndex());
+        assertThat(observed.resultMessageIndex()).isEqualTo(original.resultMessageIndex());
+        assertThat(observed.status()).isEqualTo("FAILED");
+        assertThat(observed.errorCode()).isEqualTo("EXECUTION_FAILED");
+        assertThat(observed.success()).isFalse();
+        assertThat(observed.truncated()).isTrue();
+        JsonNode diagnostic = JSON.readTree(observed.receipt());
+        assertThat(diagnostic.path("kind").asText()).isEqualTo("EXECUTION_DIAGNOSTIC_EXCERPT");
+        assertThat(diagnostic.path("diagnosticOnly").asBoolean()).isTrue();
+        assertThat(diagnostic.path("error").asText()).isEqualTo("sandbox command exited with 1");
+        assertThat(diagnostic.path("exit_code").asInt()).isEqualTo(1);
+        assertThat(diagnostic.path("cleanupConfirmed").asBoolean()).isTrue();
+        assertThat(diagnostic.path("sourceUnchanged").asBoolean()).isTrue();
+        assertThat(diagnostic.path("outputTail").asText()).endsWith("AssertionError: expected 2, got 1");
+        assertThat(diagnostic.path("omittedOutputChars").asInt()).isPositive();
+        assertThat(diagnostic.has("receiptHmacSha256")).isFalse();
+        assertThat(evidence.completeness().complete()).isFalse();
+        assertThat(evidence.completeness().truncated()).isTrue();
+        assertThat(evidence.completeness().omittedObservationCount()).isZero();
+    }
+
+    @Test
+    void claimPressureAndLaterReadsCannotEvictTheLatestFailedSandbox() throws Exception {
+        List<ChatMessage> messages = new ArrayList<>();
+        String raw = sandboxFailure("failed test context\nAssertionError: wrong total");
+        messages.add(call("failure", "sandbox_exec", "{\"command\":\"run tests\"}"));
+        messages.add(result("failure", "sandbox_exec", raw));
+        for (int i = 0; i < 20; i++) {
+            messages.add(call("read-" + i, "read_file", "{\"path\":\"main.py\"}"));
+            messages.add(result("read-" + i, "read_file", "context".repeat(180)));
+        }
+        String encoded = ExecutionEvidence.build("unverified claim".repeat(700), messages);
+        ExecutionEvidence evidence = ExecutionEvidence.fromEnvelope(encoded);
+
+        assertThat(encoded.length()).isLessThanOrEqualTo(11_200);
+        assertThat(evidence.modelClaims()).isEmpty();
+        assertThat(evidence.observations().stream().filter(o -> o.toolName().equals("sandbox_exec")))
+                .singleElement().satisfies(observation -> {
+                    assertThat(observation.receipt()).isEqualTo(raw);
+                    assertThat(observation.resultSha256()).isEqualTo(hash(raw));
+                    assertThat(observation.truncated()).isFalse();
+                });
+        assertThat(evidence.completeness().omittedObservationCount()).isPositive();
+        assertThat(evidence.completeness().complete()).isFalse();
+        assertThat(evidence.completeness().truncated()).isTrue();
+    }
+
+    @Test
+    void captureLimitAndOversizedRawReceiptStillKeepTheFinalFailureTail() throws Exception {
+        List<ChatMessage> messages = new ArrayList<>();
+        for (int i = 0; i < 150; i++) {
+            messages.add(call("read-" + i, "read_file", "{}"));
+            messages.add(result("read-" + i, "read_file", "read " + i));
+        }
+        String raw = sandboxFailure("\"".repeat(10_000) + "AssertionError: final failing assertion");
+        messages.add(call("test", "sandbox_exec", "{\"command\":\"run tests\"}"));
+        messages.add(result("test", "sandbox_exec", raw));
+        ExecutionEvidence captured = ExecutionEvidence.fromMessages("", messages);
+        assertThat(captured.observations()).hasSize(128);
+        assertThat(captured.completeness().pairedCount()).isEqualTo(151);
+        assertThat(captured.completeness().omittedObservationCount()).isEqualTo(23);
+
+        String encoded = ExecutionEvidence.build("", messages);
+        ExecutionEvidence evidence = ExecutionEvidence.fromEnvelope(encoded);
+        assertThat(encoded.length()).isLessThanOrEqualTo(11_200);
+        assertThat(evidence.observations().stream().filter(o -> o.toolName().equals("sandbox_exec")))
+                .singleElement().satisfies(observation -> {
+                    assertThat(observation.receipt()).contains("AssertionError: final failing assertion");
+                    assertThat(observation.resultSha256()).isEqualTo(hash(raw));
+                    assertThat(observation.sequence()).isEqualTo(150);
+                    assertThat(observation.callMessageIndex()).isEqualTo(300);
+                    assertThat(observation.resultMessageIndex()).isEqualTo(301);
+                    assertThat(observation.truncated()).isTrue();
+                });
+        assertThat(evidence.completeness().pairedCount()).isEqualTo(151);
+        assertThat(evidence.completeness().complete()).isFalse();
+        assertThat(evidence.completeness().truncated()).isTrue();
+    }
+
+    @Test
     void persistedEnvelopeRetainsObservationIdentityOrderAndIncompleteMetadata() throws Exception {
         String envelope = ExecutionEvidence.build("entry found", List.of(
                 call("search", "search_code", "{\"path\":\"index.html\"}"),
@@ -209,5 +310,19 @@ class ExecutionEvidenceContractTest {
 
     private static ToolExecutionResultMessage result(String id, String tool, String value) {
         return ToolExecutionResultMessage.from(id, tool, value);
+    }
+
+    private static String sandboxFailure(String output) throws Exception {
+        return JSON.writeValueAsString(Map.of("success", false, "errorCode", "EXECUTION_FAILED",
+                "error", "sandbox command exited with 1", "exit_code", 1, "output", output,
+                "cleanupConfirmed", true, "sourceUnchanged", true, "receiptHmacSha256", "a".repeat(64)));
+    }
+
+    private static String hash(String raw) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 }

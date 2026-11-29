@@ -52,6 +52,9 @@ public class McpProperties {
 
     public static class Server {
         private String id;
+        /** A stateful stdio process is dedicated to exactly one authenticated owner. */
+        private String ownerTenantId;
+        private Long ownerUserId;
         private String command;
         /** Exact absolute executable path approved for this server. Empty disables process launch. */
         private String allowedExecutable;
@@ -69,6 +72,13 @@ public class McpProperties {
 
         public String getId() { return id; }
         public void setId(String id) { this.id = id; }
+        public String getOwnerTenantId() { return ownerTenantId; }
+        public void setOwnerTenantId(String value) { this.ownerTenantId = value == null ? null : value.trim(); }
+        public Long getOwnerUserId() { return ownerUserId; }
+        public void setOwnerUserId(Long value) { this.ownerUserId = value; }
+        public boolean hasOwnerBinding() {
+            return ownerTenantId != null && !ownerTenantId.isBlank() && ownerUserId != null && ownerUserId > 0;
+        }
         public String getCommand() { return command; }
         public void setCommand(String command) { this.command = command; }
         public String getAllowedExecutable() { return allowedExecutable; }

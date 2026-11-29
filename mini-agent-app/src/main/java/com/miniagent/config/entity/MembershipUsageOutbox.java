@@ -37,6 +37,8 @@ public class MembershipUsageOutbox extends BaseEntity {
 
     @Column(name = "output_tokens", nullable = false)
     private long outputTokens;
+    @Column(name="budgeted",nullable=false)
+    private boolean budgeted;
 
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 16)
@@ -66,6 +68,8 @@ public class MembershipUsageOutbox extends BaseEntity {
     public void setInputTokens(long inputTokens) { this.inputTokens = inputTokens; }
     public long getOutputTokens() { return outputTokens; }
     public void setOutputTokens(long outputTokens) { this.outputTokens = outputTokens; }
+    public boolean isBudgeted() { return budgeted; }
+    public void setBudgeted(boolean budgeted) { this.budgeted=budgeted; }
     public Status getStatus() { return status; }
     public void setStatus(Status status) { this.status = status; }
     public int getAttempts() { return attempts; }

@@ -117,6 +117,6 @@ test('the read-only CLI includes the shipped media tests without enabling deskto
     assert.equal(cli.status, 0, cli.stderr);
     const selected = JSON.parse(cli.stdout);
     assert.ok(selected.some(value => value.className === 'com.miniagent.web.ClientMediaPresentationIntegrationTest'));
-    assert.ok(selected.some(value => value.className === 'com.miniagent.agent.browser.BrowserControlIntegrationTest'));
+    assert.ok(selected.some(value => value.className === 'com.miniagent.agent.browser.BrowserServiceHeadlessContractTest'));
     assert.equal(selected.some(value => /LiveComputer|WindowsDesktop/.test(value.className)), false);
 });

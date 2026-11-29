@@ -52,6 +52,11 @@ public class MembershipUsageEventService {
      */
     public boolean recordUsage(Long userId, long inputTokens, long outputTokens,
                                int llmCalls, String eventId) {
+        return recordUsage(userId,inputTokens,outputTokens,llmCalls,eventId,false);
+    }
+
+    public boolean recordUsage(Long userId,long inputTokens,long outputTokens,int llmCalls,
+                               String eventId,boolean budgeted) {
         if (userId == null || !users.existsById(userId)) {
             throw new BusinessException(ErrorCode.MEMBER_USER_NOT_FOUND, "用户不存在");
         }
@@ -78,6 +83,7 @@ public class MembershipUsageEventService {
         MembershipUsageEvent event = new MembershipUsageEvent();
         event.setUserId(userId);
         event.setEventId(normalizedEventId);
+        event.setBudgeted(budgeted);
         event.setPlanCode(planCode);
         event.setInputTokens(input);
         event.setOutputTokens(output);

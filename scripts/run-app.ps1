@@ -45,11 +45,26 @@ foreach ($name in @('DB_URL', 'DB_USERNAME', 'DB_PASSWORD', 'REDIS_PASSWORD', 'M
         $missing += $name
     }
 }
+# Same aliases as application.yml. Keep these credentials off desktop clients.
+if (-not [string]::IsNullOrWhiteSpace($env:ACCOUNT_BASE_URL)) {
+    if ([string]::IsNullOrWhiteSpace($env:CLOUD_ACCOUNT_BILLING_KEY)) {
+        $env:CLOUD_ACCOUNT_BILLING_KEY = $env:ACCOUNT_BILLING_KEY
+    }
+    if ([string]::IsNullOrWhiteSpace($env:CLOUD_ACCOUNT_ADMIN_KEY)) {
+        $env:CLOUD_ACCOUNT_ADMIN_KEY = $env:ACCOUNT_ADMIN_KEY
+    }
+    foreach ($name in @('ACCOUNT_INTERNAL_KEY', 'CLOUD_ACCOUNT_BILLING_KEY', 'CLOUD_ACCOUNT_ADMIN_KEY')) {
+        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))) {
+            $missing += $name
+        }
+    }
+}
 if ($missing.Count -gt 0) {
     Write-Host ("Missing " + ($missing -join ', ')) -ForegroundColor Red
     Write-Host "DB_PASSWORD / REDIS_PASSWORD must match the dedicated MySQL user and Redis." -ForegroundColor Red
     Write-Host "MODEL_CONFIG_ENCRYPTION_KEY: 32-byte Base64 (openssl rand -base64 32)." -ForegroundColor Red
     Write-Host "Chat model key: set LLM_API_KEY or MIMO_API_KEY, or configure it in %USERPROFILE%\\.miniagent\\config.yml." -ForegroundColor Red
+    Write-Host "Configured Account requires matching, distinct internal, billing and admin server keys; see docs/TOKEN_BUDGET_OPERATIONS.md." -ForegroundColor Red
     exit 1
 }
 

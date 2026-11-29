@@ -10,6 +10,23 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ProposalTurnPolicyTest {
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace;
+
+    @Test void absoluteEditsStillRequireTheDeclaredPathWithinTheCurrentRealWorkspace() throws Exception {
+        var root = workspace.toRealPath();
+        java.nio.file.Files.writeString(root.resolve("solution.py"), "source");
+        var policy = new ProposalTurnPolicy(List.of("edit_file"), true, "repair", Set.of(), 0,
+                Set.of("solution.py"), "", new ProposalTurnPolicy.ProgressGuard());
+        com.miniagent.agent.tool.WorkspaceContext.setRootOverride(root);
+        try {
+            assertThat(policy.denyToolInvocation("edit_file", PlannerStateJson.MAPPER.writeValueAsString(
+                    java.util.Map.of("path", root.resolve("solution.py").toString())))).isNull();
+            assertThat(policy.denyToolInvocation("edit_file", PlannerStateJson.MAPPER.writeValueAsString(
+                    java.util.Map.of("path", root.resolve("other.py").toString())))).contains("只能写入");
+            assertThat(policy.denyToolInvocation("edit_file", PlannerStateJson.MAPPER.writeValueAsString(
+                    java.util.Map.of("path", root.resolve("../outside.py").toString())))).contains("只能写入");
+        } finally { com.miniagent.agent.tool.WorkspaceContext.clearRootOverride(); }
+    }
 
     @Test
     void dagNodeCanOnlyWriteItsDeclaredArtifactAndRunItsDeclaredAcceptanceCommand() {

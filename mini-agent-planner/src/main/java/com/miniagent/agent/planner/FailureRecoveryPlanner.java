@@ -53,6 +53,13 @@ public final class FailureRecoveryPlanner {
 
             先根据失败原因、冻结 doneWhen、实际工具面和真实执行回执判断根因。把模型提交的文字主张与工具回执区分：
             主张不能替代工具事实。保留已成功节点，不得重新执行成功节点或扩大原始目标。
+            rootCause 是待核实的根因假设，不能把推断标为已确认事实；说明最小验证步骤和会证伪该假设的观察。
+            recoveryHistory 中的已尝试策略不得只改节点名称/id后重提。真实工具或参数、取证范围或因果步骤必须有实质变化。
+            已成功的源码文件节点代表历史写入回执；独立测试失败时，应先真实读取该声明路径和当前内容/hash，再添加
+            新 code 修复节点修改原路径。修复节点使用新的唯一 outputs 标签（如 solution-revision-2），把原源码路径写在
+            doneWhen.file_exists.path 或 toolArguments.path，不能复用已完成 outputs 或改写成功历史。
+            修复节点必须依赖真实读取节点并位于独立测试节点之前；测试保留原 command_success 命令和验收条件，
+            修复后必须重新实际执行。不能只重跑同一失败测试、降低断言、跳过测试或修改测试来掩盖源码错误。
             completeness 中 complete=false、truncated=true 或 unpaired/omitted 计数非零时，工具事实只是不完整的子集；
             不得据缺失记录推断操作已发生、未发生或产物有缺陷，应选择有针对性的补取和验证。
             action=REPLAN 时 nextSteps 必须是具体、按顺序、可验收的后续动作；必要时 evidenceNeeded 列出需要补取的事实。
@@ -250,6 +257,11 @@ public final class FailureRecoveryPlanner {
                 "successCriteria", snapshot.goal() == null ? List.of() : snapshot.goal().successCriteria(),
                 "intentAcceptanceCriteria", snapshot.intent() == null ? List.of()
                         : snapshot.intent().acceptanceCriteria()));
+        root.put("recoveryHistory", Map.of(
+                "diagnostics", recentHistory(snapshot, RecoveryStrategyHistory.DIAGNOSTICS_KEY, 2),
+                "attempts", recentHistory(snapshot, RecoveryStrategyHistory.ATTEMPTS_KEY, 8),
+                "boundedProjection", true));
+        root.put("stateSample", RecoveryDiagnosticRecord.capture(snapshot, node, failure, feedback, executionEvidence, null));
         List<Map<String, Object>> success = snapshot.graph().nodes().stream()
                 .filter(candidate -> candidate.status() == TaskNodeStatus.SUCCESS)
                 .limit(32)
@@ -270,6 +282,14 @@ public final class FailureRecoveryPlanner {
             result.add(item.asText());
         }
         return result;
+    }
+
+    private static List<?> recentHistory(StateSnapshot snapshot, String key, int limit) {
+        Object raw = snapshot.execution().get(key);
+        if (raw == null) return List.of();
+        if (!(raw instanceof List<?> records) || records.size() > RecoveryStrategyHistory.MAX_ENTRIES)
+            throw new IllegalArgumentException("Invalid recovery history");
+        return records.subList(Math.max(0, records.size() - limit), records.size());
     }
 
     private static List<String> boundedList(List<String> values, int maxItems, int maxChars) {

@@ -12,11 +12,13 @@ public class ChatModelConfig {
 
     @Autowired
     private OpenAiModelProperties props;
+    @Autowired(required = false)
+    private com.miniagent.common.llm.ModelTokenBudget tokenBudget;
 
     @Bean
     @Primary
     public ChatModel chatModel() {
-        return OpenAiChatModel.builder()
+        return com.miniagent.common.llm.BudgetedModels.chat(OpenAiChatModel.builder()
                 .httpClientBuilder(props.buildHttpClient(props.getChatTimeout()))
                 .apiKey(props.getChatApiKey())
                 .baseUrl(props.getChatBaseUrl())
@@ -24,6 +26,7 @@ public class ChatModelConfig {
                 .timeout(props.getChatTimeout())
                 .returnThinking(true)
                 .sendThinking(false)
-                .build();
+                .maxRetries(0)
+                .build(), tokenBudget);
     }
 }

@@ -34,7 +34,9 @@ try {
             const invocation = mavenInvocation(repository, args);
             const result = spawnSync(invocation.command, invocation.args, {
                 cwd: repository, stdio: 'inherit', windowsHide: true, timeout: 1_080_000,
-                env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
+                env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1',
+                    PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH
+                        || path.join(repository, 'mini-agent-desktop', 'browsers') }
             });
             if (result.error || result.signal || result.status !== 0) {
                 console.error('BROWSER_CONTRACT_MAVEN_FAILED');

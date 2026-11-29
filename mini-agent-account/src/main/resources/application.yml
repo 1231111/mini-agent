@@ -92,6 +92,9 @@ agent:
     # 云端 agent 或客户机本地后端先验掉用户的 token，再带这个密钥转发过来。
     # 留空则不启用会员接口（返回 503 并在启动时 WARN），不会静默地变成无鉴权。
     internal-key: ${ACCOUNT_INTERNAL_KEY:}
+    # Trusted server only; never distribute either key to desktop installations.
+    billing-key: ${ACCOUNT_BILLING_KEY:}
+    admin-key: ${ACCOUNT_ADMIN_KEY:}
 
     # 记忆访问令牌的 AES-256 密钥：本服务用它加密 ma1. 令牌，memory-service 用它解密校验。
     # 两边必须完全一致（见 mini-agent-memory-service 的同名配置项）。

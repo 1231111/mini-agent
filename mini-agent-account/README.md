@@ -21,7 +21,7 @@
 
 ### 只部署账号服务
 
-宿主机需要已有 MySQL（3306）。生产需要注入数据库凭据及两把服务密钥：
+宿主机需要已有 MySQL（3306）。生产需要注入数据库凭据、独立的 internal/billing/admin 密钥和记忆令牌密钥；账务部署与核对流程见 [TOKEN_BUDGET_OPERATIONS.md](../docs/TOKEN_BUDGET_OPERATIONS.md)。
 
 ```bash
 mysql -uroot -p -e "CREATE DATABASE IF NOT EXISTS mini_agent CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
@@ -34,6 +34,8 @@ export DB_PASSWORD='<strong database password of at least 32 bytes>'
 # Generate service keys with scripts/gen-memory-service-keys.sh. Keep them identical
 # in Account, memory-service, and any app instance that calls Account.
 export ACCOUNT_INTERNAL_KEY='<generated service-to-service key>'
+export ACCOUNT_BILLING_KEY='<independently generated trusted-execution key>'
+export ACCOUNT_ADMIN_KEY='<independently generated server-administration key>'
 export ACCOUNT_MEMORY_TOKEN_KEY='<Base64 encoding of 32 random bytes>'
 
 ACCOUNT_JAR=mini-agent-account/target/mini-agent-account-0.0.1-SNAPSHOT.jar \

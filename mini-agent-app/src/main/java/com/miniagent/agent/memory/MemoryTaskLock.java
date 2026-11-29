@@ -1,5 +1,6 @@
 package com.miniagent.agent.memory;
 
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -7,96 +8,128 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
-/**
- * 记忆后台任务的跨实例互斥锁。
- *
- * <p><b>为什么需要它</b>：巩固 Worker（{@code EventDrivenConsolidationWorker}）与索引
- * Outbox（{@code MemoryIndexOutboxService}）都基于 {@code @Scheduled}，
- * 多实例部署时每个实例都会跑，导致：
- * <ul>
- *   <li>同一批 {@code processed=false} 事件被两个实例重复巩固 → 重复 Episode</li>
- *   <li>同一批 PENDING outbox 记录被两个实例同时取走 → 重复写向量库</li>
- * </ul>
- *
- * <p><b>锁策略</b>：{@code agent.replica.mode=redis} 时必须使用 Redis {@code SET NX EX} + Lua 释放
- * （只有持有者能释放）；Redis 缺失或故障时拒绝运行后台任务，绝不改用进程内锁。
- * 只有显式单机模式（{@code agent.replica.mode=local}，桌面/开发）才使用进程内锁。
- * 这样不必依赖 {@code RedisTaskConcurrency}（它是 {@code @ConditionalOnProperty}
- * 条件启用的，单机模式下根本不存在）。
- */
+/** Renewable cross-replica memory leases, with ownership checks before durable commits. */
 @Component
 public class MemoryTaskLock {
-
     private static final Logger log = LoggerFactory.getLogger(MemoryTaskLock.class);
-
-    /** 只有持有者 token 匹配才删除，避免锁过期后误释放他人的锁。 */
-    private static final DefaultRedisScript<Long> UNLOCK_IF_OWNER = new DefaultRedisScript<>(
-            """
-            if redis.call('GET', KEYS[1]) == ARGV[1] then
-              return redis.call('DEL', KEYS[1])
-            end
-            return 0
-            """, Long.class);
-
     private static final String KEY_PREFIX = "miniagent:memory:lock:";
+    private static final DefaultRedisScript<Long> UNLOCK_IF_OWNER = new DefaultRedisScript<>(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0", Long.class);
+    private static final DefaultRedisScript<Long> RENEW_IF_OWNER = new DefaultRedisScript<>(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0", Long.class);
 
-    @Autowired(required = false)
-    private StringRedisTemplate redis;
-
-    @Value("${agent.replica.mode:local}")
-    private String replicaMode = "local";
-
-    /** name → 本 JVM 持有的 token。仅用于显式单机模式或记录当前 Redis 锁 token。 */
-    private final ConcurrentHashMap<String, String> heldTokens = new ConcurrentHashMap<>();
+    @Autowired(required = false) private StringRedisTemplate redis;
+    @Value("${agent.replica.mode:local}") private String replicaMode = "local";
+    private final ConcurrentHashMap<String, Lease> held = new ConcurrentHashMap<>();
+    private static final ThreadLocal<Map<String, Lease>> CURRENT = ThreadLocal.withInitial(HashMap::new);
+    private final ScheduledExecutorService renewer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "memory-lease-renewal"); thread.setDaemon(true); return thread;
+    });
 
     public boolean tryLock(String name, Duration ttl) {
-        if (isRedisMode() && redis == null) {
-            throw new IllegalStateException(
-                    "MEMORY_DISTRIBUTED_LOCK_UNAVAILABLE: replica mode requires Redis lock storage");
+        if (ttl == null || ttl.isZero() || ttl.isNegative()) throw new IllegalArgumentException("Positive lease TTL required");
+        if ("redis".equalsIgnoreCase(replicaMode) && redis == null) {
+            throw new IllegalStateException("MEMORY_DISTRIBUTED_LOCK_UNAVAILABLE: Redis is required");
         }
-        String token = UUID.randomUUID().toString().replace("-", "");
-        if (redis != null) {
-            try {
-                Boolean ok = redis.opsForValue().setIfAbsent(KEY_PREFIX + name, token, ttl);
-                if (Boolean.TRUE.equals(ok)) {
-                    heldTokens.put(name, token);
-                    return true;
-                }
-                return false;
-            } catch (Exception e) {
-                // A configured Redis instance is the cross-replica lock authority.
-                // Falling back to JVM-local locking here would let every replica
-                // process the same outbox batch concurrently.
-                log.warn("Redis 加锁失败，本次后台任务拒绝运行: name={}", name, e);
-                throw new IllegalStateException("MEMORY_DISTRIBUTED_LOCK_UNAVAILABLE", e);
+        Lease lease = new Lease(this, name, ttl);
+        if (CURRENT.get().containsKey(name)) return false;
+        if (held.putIfAbsent(name, lease) != null) return false;
+        try {
+            if (redis != null && !Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(KEY_PREFIX + name, lease.token, ttl))) {
+                held.remove(name, lease); return false;
             }
+            CURRENT.get().put(name, lease);
+            if (redis != null) {
+                long interval = Math.max(10, ttl.toMillis() / 3);
+                lease.renewal = renewer.scheduleWithFixedDelay(() -> renew(lease), interval, interval, TimeUnit.MILLISECONDS);
+            }
+            return true;
+        } catch (RuntimeException unavailable) {
+            held.remove(name, lease);
+            throw new IllegalStateException("MEMORY_DISTRIBUTED_LOCK_UNAVAILABLE", unavailable);
         }
-        return heldTokens.putIfAbsent(name, token) == null;
     }
 
-    private boolean isRedisMode() {
-        return "redis".equalsIgnoreCase(replicaMode);
+    private void renew(Lease lease) {
+        if (lease.lost || held.get(lease.name) != lease) return;
+        try {
+            if (!lease.thread.isAlive() || (redis != null && !Long.valueOf(1).equals(redis.execute(
+                    RENEW_IF_OWNER, List.of(KEY_PREFIX + lease.name), lease.token, String.valueOf(lease.ttl.toMillis()))))) {
+                lease.lost = true;
+                if (lease.renewal != null) lease.renewal.cancel(false);
+                if (!lease.thread.isAlive()) held.remove(lease.name, lease);
+            }
+        } catch (RuntimeException failure) {
+            // Uncertain ownership is lost ownership; never resurrect a lease after an outage.
+            lease.lost = true;
+            log.warn("Memory lease lost: name={}", lease.name, failure);
+        }
+    }
+
+    public void assertHeld(String name) {
+        Lease lease = CURRENT.get().get(name);
+        if (lease == null || lease.owner != this) throw new IllegalStateException("MEMORY_LEASE_NOT_HELD: " + name);
+        check(lease);
+    }
+
+    private void check(Lease lease) {
+        if (redis != null) renew(lease);
+        if (lease.lost || held.get(lease.name) != lease || !lease.thread.isAlive()) {
+            throw new IllegalStateException("MEMORY_LEASE_LOST: " + lease.name);
+        }
+    }
+
+    /** Enlist the exact token held now; closing/replacing a lease cannot bypass beforeCommit. */
+    public static void guardCurrentTransaction() {
+        List<Lease> leases = new ArrayList<>(CURRENT.get().values());
+        for (Lease lease : leases) lease.owner.check(lease);
+        if (!leases.isEmpty() && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void beforeCommit(boolean readOnly) {
+                    for (Lease lease : leases) lease.owner.check(lease);
+                }
+            });
+        }
     }
 
     public void unlock(String name) {
-        String token = heldTokens.remove(name);
-        if (token == null) {
-            return;
-        }
+        Lease lease = CURRENT.get().get(name);
+        if (lease == null || lease.owner != this) return;
+        CURRENT.get().remove(name);
+        if (CURRENT.get().isEmpty()) CURRENT.remove();
+        if (lease.renewal != null) lease.renewal.cancel(false);
+        held.remove(name, lease);
         if (redis != null) {
-            try {
-                redis.execute(UNLOCK_IF_OWNER, List.of(KEY_PREFIX + name), token);
-                return;
-            } catch (Exception e) {
-                log.warn("Redis 解锁失败；等待锁 TTL 回收: name={}", name, e);
-                throw new IllegalStateException("MEMORY_DISTRIBUTED_UNLOCK_UNAVAILABLE", e);
-            }
+            try { redis.execute(UNLOCK_IF_OWNER, List.of(KEY_PREFIX + name), lease.token); }
+            catch (RuntimeException failure) { log.warn("Memory unlock failed; lease will expire: name={}", name, failure); }
         }
+    }
+
+    @PreDestroy void close() { renewer.shutdownNow(); }
+
+    private static final class Lease {
+        private final MemoryTaskLock owner;
+        private final String name;
+        private final String token = UUID.randomUUID().toString();
+        private final Duration ttl;
+        private final Thread thread = Thread.currentThread();
+        private volatile boolean lost;
+        private volatile ScheduledFuture<?> renewal;
+        private Lease(MemoryTaskLock owner, String name, Duration ttl) { this.owner = owner; this.name = name; this.ttl = ttl; }
     }
 }

@@ -21,8 +21,12 @@ public class PathGuardProperties {
     @Value("${agent.tools.allowed-read-roots:}")
     private String extraRoots;
 
+    @Value("${agent.tools.local-filesystem-access:false}")
+    private boolean localFilesystemAccess;
+
     @PostConstruct
     void apply() {
+        PathGuard.setLocalFilesystemAccess(localFilesystemAccess);
         PathGuard.allowRoots(extraRoots);
         List<java.nio.file.Path> roots = PathGuard.allowedRoots();
         StringBuilder sb = new StringBuilder();

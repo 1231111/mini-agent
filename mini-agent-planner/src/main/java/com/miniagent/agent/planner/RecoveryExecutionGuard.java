@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.ToolConcurrencyPolicy;
 import com.miniagent.agent.tool.CapabilityRegistry;
+import com.miniagent.agent.tool.impl.SandboxExecParams;
 
 import java.util.Locale;
 import java.util.Map;
@@ -173,6 +174,9 @@ public final class RecoveryExecutionGuard {
             return Check.deny("RECOVERY_GUARD_SCOPE_INVALID", "恢复副作用动作不属于当前节点，拒绝执行");
         }
         if (!requiresVerification(snapshot, node)) return Check.allow();
+        if (SandboxExecParams.TOOL_NAME.equals(action.tool())) {
+            return offlineSandboxCheck(snapshot, node, action);
+        }
         if (ToolConcurrencyPolicy.isReadOnly(action.tool(), argumentsJson(action.arguments()))) {
             return Check.allow();
         }
@@ -204,6 +208,48 @@ public final class RecoveryExecutionGuard {
         return matched ? Check.allow() : Check.deny("RECOVERY_READBACK_MISSING",
                 target.isBlank() ? "恢复副作用前缺少成功的只读回执" :
                         "恢复副作用前缺少目标路径的成功只读回执: " + target);
+    }
+
+    /**
+     * The built-in sandbox runs a fresh, offline workspace copy and discards all
+     * changes. It has no host/remote target to reconcile, so a path readback is
+     * inapplicable. Admit only the exact frozen command on the current shell
+     * verifier. This is dispatch admission, never proof of success: normal live
+     * authority and the executor's cleanup/UNKNOWN journal still run, and the
+     * evaluator must verify the signed receipt and current source snapshot.
+     */
+    private static Check offlineSandboxCheck(StateSnapshot snapshot, TaskNode node, ActionSpec action) {
+        if (!Objects.equals(snapshot.graph().byId(node.id()), node)
+                || !"shell".equals(node.capability()) || !"shell".equals(action.capability())
+                || node.doneWhen() == null || !node.doneWhen().isCommand()
+                || !Objects.equals(node.doneWhen(), action.acceptance())
+                || node.status() == TaskNodeStatus.SUCCESS || node.status() == TaskNodeStatus.CANCELLED) {
+            return Check.deny("RECOVERY_SANDBOX_SCOPE_INVALID", "离线恢复测试必须属于当前独立 shell 验收节点");
+        }
+        if (snapshot.graph().nodes().stream().anyMatch(current -> current.status() == TaskNodeStatus.OUTCOME_UNKNOWN
+                || (current.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN
+                    && !(current.equals(node) && current.status() == TaskNodeStatus.RUNNING)))
+                || unresolvedUnknownEffect(snapshot, node)) {
+            return Check.deny("RECOVERY_SANDBOX_OUTCOME_UNKNOWN", "既有执行结果或沙箱清理尚未知，必须先核验，不能启动恢复测试");
+        }
+        Object command = action.arguments().get("command");
+        if (!(command instanceof String text) || node.doneWhen().criteria().isBlank()
+                || !normalizeCommand(node.doneWhen().criteria()).equals(normalizeCommand(text))
+                || !Set.of("command", "timeout", "description").containsAll(action.arguments().keySet())) {
+            return Check.deny("RECOVERY_SANDBOX_COMMAND_MISMATCH", "离线恢复测试只允许当前节点冻结的完整命令与沙箱参数");
+        }
+        return Check.allow();
+    }
+
+    private static boolean unresolvedUnknownEffect(StateSnapshot snapshot, TaskNode node) {
+        Object value = records(snapshot).get(snapshot.planVersion() + ":" + node.id());
+        if (!(value instanceof Map<?, ?> record) || !(record.get("sourceEffects") instanceof List<?> effects)) return false;
+        return effects.stream().anyMatch(raw -> raw instanceof Map<?, ?> effect
+                && ("UNKNOWN".equals(effect.get("status")) || "OUTCOME_UNKNOWN".equals(effect.get("status"))));
+    }
+
+    private static String normalizeCommand(String command) {
+        return command == null ? "" : command.replace("\r\n", "\n").trim();
     }
 
     /** Only persisted planner metadata activates this gate; text claims do not. */

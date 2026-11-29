@@ -18,8 +18,8 @@ import static org.mockito.Mockito.when;
  * <p>三条语义必须成立：</p>
  * <ol>
  *   <li>超额返回可展示的文案，不返回 null —— null 会被上游当成「允许」</li>
- *   <li>5 分钟内复用缓存，不重复打账号服务（一个任务会多次触发准入检查）</li>
- *   <li>账号服务不可达时<b>放行</b>，且不写缓存 —— 写缓存会让一次抖动在 5 分钟内被当成「已经确认」</li>
+ *   <li>每次新任务都重新确认账号服务，避免缓存窗口超卖</li>
+ *   <li>账号服务不可达时<b>拒绝</b>，付费额度不能在账务不可核对时放行</li>
  * </ol>
  */
 class TokenEntitlementGateTest {
@@ -58,8 +58,9 @@ class TokenEntitlementGateTest {
     @Test
     void allowedReturnsNull() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenReturn(view(true, ""));
+        when(client.entitlementForLocalUser(USER)).thenReturn(view(true, ""));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
         assertNull(gate.rejectionReason(USER));
@@ -68,8 +69,9 @@ class TokenEntitlementGateTest {
     @Test
     void overQuotaReturnsServiceReason() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenReturn(view(false, "今日 token 额度已用完（250000 / 200000）"));
+        when(client.entitlementForLocalUser(USER)).thenReturn(view(false, "今日 token 额度已用完（250000 / 200000）"));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
         assertEquals("今日 token 额度已用完（250000 / 200000）", gate.rejectionReason(USER));
@@ -79,8 +81,9 @@ class TokenEntitlementGateTest {
     @Test
     void blankReasonFallsBackToBuiltInText() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenReturn(view(false, "  "));
+        when(client.entitlementForLocalUser(USER)).thenReturn(view(false, "  "));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
         String reason = gate.rejectionReason(USER);
@@ -89,47 +92,49 @@ class TokenEntitlementGateTest {
     }
 
     @Test
-    void cachePreventsRepeatedRemoteCalls() {
+    void everyAdmissionRechecksRemoteQuota() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenReturn(view(false, "超额"));
+        when(client.entitlementForLocalUser(USER)).thenReturn(view(false, "超额"));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
         gate.rejectionReason(USER);
         gate.rejectionReason(USER);
         gate.rejectionReason(USER);
 
-        // 三次判定只应打一次账号服务。
-        verify(client, times(1)).entitlement(USER);
+        verify(client, times(3)).entitlementForLocalUser(USER);
     }
 
     @Test
-    void unreachableFailsOpenAndDoesNotCache() {
+    void unreachableFailsClosedAndDoesNotCache() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenThrow(new RuntimeException("connect timed out"));
+        when(client.entitlementForLocalUser(USER)).thenThrow(new RuntimeException("connect timed out"));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
-        assertNull(gate.rejectionReason(USER));
+        assertTrue(gate.rejectionReason(USER).contains("无法确认"));
         assertEquals(1, gate.failOpenCount());
 
         // 不缓存：下次还会再试，而不是在 5 分钟里假装「已经放行」。
-        assertNull(gate.rejectionReason(USER));
+        assertTrue(gate.rejectionReason(USER).contains("无法确认"));
         assertEquals(2, gate.failOpenCount());
-        verify(client, times(2)).entitlement(USER);
+        verify(client, times(2)).entitlementForLocalUser(USER);
     }
 
     @Test
     void invalidateForcesRecheck() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
         when(client.available()).thenReturn(true);
-        when(client.entitlement(USER)).thenReturn(view(false, "超额"));
+        when(client.entitlementForLocalUser(USER)).thenReturn(view(false, "超额"));
 
         TokenEntitlementGate gate = new TokenEntitlementGate(provider(client));
         gate.rejectionReason(USER);
         gate.invalidate(USER);
         gate.rejectionReason(USER);
 
-        verify(client, times(2)).entitlement(USER);
+        verify(client, times(2)).entitlementForLocalUser(USER);
     }
 }

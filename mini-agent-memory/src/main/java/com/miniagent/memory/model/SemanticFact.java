@@ -15,12 +15,13 @@ public class SemanticFact {
     private Long validFrom;
     private Long validTo;          // null = 仍然有效
     private String source;
+    private String sourceRef;
     private Long supersededBy;     // 被哪条记录取代
     private long createdAt;
     private long updatedAt;
 
     public SemanticFact() {
-        this.confidence = 0.9;
+        this.confidence = 0.5;
         this.validFrom = System.currentTimeMillis();
         this.createdAt = System.currentTimeMillis();
         this.updatedAt = this.createdAt;
@@ -57,6 +58,8 @@ public class SemanticFact {
 
     public String getSource() { return source; }
     public void setSource(String source) { this.source = source; }
+    public String getSourceRef() { return sourceRef; }
+    public void setSourceRef(String sourceRef) { this.sourceRef = sourceRef; }
 
     public Long getSupersededBy() { return supersededBy; }
     public void setSupersededBy(Long supersededBy) { this.supersededBy = supersededBy; }

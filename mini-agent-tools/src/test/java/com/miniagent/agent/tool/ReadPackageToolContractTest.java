@@ -28,6 +28,7 @@ class ReadPackageToolContractTest {
         System.setProperty(USER_DIR_PROPERTY, project.toString());
         WorkspaceContext.setRootOverride(project.resolve("workspace"));
         PathGuard.clearExtraRoots();
+        PathGuard.setLocalFilesystemAccess(true);
     }
 
     @AfterEach
@@ -36,6 +37,7 @@ class ReadPackageToolContractTest {
         else System.setProperty(USER_DIR_PROPERTY, originalUserDir);
         WorkspaceContext.clearAll();
         PathGuard.clearExtraRoots();
+        PathGuard.setLocalFilesystemAccess(false);
     }
 
     @Test

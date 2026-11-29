@@ -12,7 +12,12 @@ import com.miniagent.agent.tool.BuiltinTools;
 import com.miniagent.agent.planner.DoneWhen;
 import com.miniagent.agent.planner.CodeValidationPolicy;
 import com.miniagent.agent.tool.ToolResult;
-import com.miniagent.agent.tool.ToolStatus;
+import com.miniagent.agent.core.RunScope;
+import com.miniagent.agent.core.TaskExecutionContext;
+import com.miniagent.agent.core.ExecutionControl;
+import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
+import com.miniagent.agent.tool.WorkspaceContext;
+import com.miniagent.common.context.OwnerContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -118,8 +123,12 @@ public class TaskTodoStore {
     }
 
     private final Map<String, List<TodoItem>> todos = new ConcurrentHashMap<>();
-    /** Trusted in-process command receipts for legacy code tasks; never populated from model evidence. */
+    /** Verified sandbox receipts for legacy code tasks; never populated from model evidence. */
     private final Map<String, CodeValidationState> codeValidation = new ConcurrentHashMap<>();
+
+    /** The verifier is deliberately optional for legacy/unit-test deployments. */
+    private ContainerSandboxExecutor sandboxExecutor;
+    private ExecutionControl validationExecutionControl;
 
     private static final class CodeValidationState {
         long revision;
@@ -127,7 +136,12 @@ public class TaskTodoStore {
         String command = "";
         final Set<String> changedModules = new LinkedHashSet<>();
         boolean unknownAffectedModule;
+        SandboxValidationProof sandboxProof;
     }
+
+    private record SandboxValidationProof(String receipt, String command, long revision,
+                                          Long ownerId, String tenantId, String sessionId, long taskId,
+                                          String runToken, com.miniagent.agent.core.ExecutionTurnContext.Scope execution) { }
     /**
      * 已作废但保留的清单（{@code task.clear} 的产物）。
      *
@@ -196,6 +210,16 @@ public class TaskTodoStore {
     @Autowired(required = false)
     public void setScopeRegistry(com.miniagent.agent.scope.TaskScopeRegistry scopeRegistry) {
         this.scopeRegistry = scopeRegistry;
+    }
+
+    @Autowired(required = false)
+    public void setSandboxExecutor(ContainerSandboxExecutor sandboxExecutor) {
+        this.sandboxExecutor = sandboxExecutor;
+    }
+
+    @Autowired(required = false)
+    public void setValidationExecutionControl(ExecutionControl executionControl) {
+        this.validationExecutionControl = executionControl;
     }
 
     private boolean useDb() {
@@ -1357,6 +1381,7 @@ public class TaskTodoStore {
         CodeValidationState state = codeValidation.computeIfAbsent(key, ignored -> new CodeValidationState());
         state.revision++;
         state.command = "";
+        state.sandboxProof = null;
         String module = CodeValidationPolicy.moduleHint(sourcePath);
         if (!module.isBlank()) {
             state.changedModules.add(module);
@@ -1374,6 +1399,7 @@ public class TaskTodoStore {
         CodeValidationState state = codeValidation.computeIfAbsent(key, ignored -> new CodeValidationState());
         state.revision++;
         state.command = "";
+        state.sandboxProof = null;
         invalidateCodeTodos(key);
     }
 
@@ -1416,24 +1442,46 @@ public class TaskTodoStore {
         if (persisted) persist(key, list);
     }
 
-    /** Store a successful test receipt only when it came from the actual exec_command result path. */
-    public synchronized void recordTrustedCodeValidation(String sessionId, String command, ToolResult result) {
-        if (result == null || result.status() != ToolStatus.SUCCESS
-                || !CodeValidationPolicy.isTestCommand(command) || !hasExactSuccessfulExitCode(result.legacyText())) {
+    /**
+     * Host commands cannot certify source tests: their execution is not isolated and
+     * their result is not bound to a trusted before/after source snapshot. Invalidate
+     * any earlier proof so a later host command cannot leave stale validation active.
+     */
+    public synchronized void recordHostCodeValidationAttempt(String sessionId, String command) {
+        if (CodeValidationPolicy.isTestCommand(command)) recordCodeValidationFailure(sessionId);
+    }
+
+    /**
+     * Called only after the pipeline's original handler completes and its terminal journal commits.
+     * A sandbox JSON result, replay, model evidence or text-only post-hook is never itself authority.
+     */
+    public synchronized void recordTrustedSandboxCodeValidation(RunScope run, String command, ToolResult result) {
+        if (run == null || run.sessionId() == null || !CodeValidationPolicy.isTestCommand(command)) return;
+        String key = safeKey(run.sessionId());
+        CodeValidationState state = codeValidation.get(key);
+        if (state == null || state.revision == 0) return;
+        boolean currentIdentity = run.owner().userId() != null && run.owner().userId() > 0
+                && Objects.equals(run.owner().userId(), OwnerContext.currentUserId())
+                && Objects.equals(run.owner().tenantId(), OwnerContext.currentTenantId())
+                && Objects.equals(run.sessionId(), WorkspaceContext.getSessionOverride())
+                && run.taskId() == TaskExecutionContext.currentTaskId()
+                && run.executionRunToken() != null && !run.executionRunToken().isBlank()
+                && Objects.equals(run.executionRunToken(), TaskExecutionContext.currentRunToken());
+        if (!currentIdentity || result == null || !result.isSuccess() || sandboxExecutor == null
+                || !CodeValidationPolicy.isTestCommandForModules(command, state.changedModules, state.unknownAffectedModule)
+                || !sandboxExecutor.verifyCurrentReceipt(result.legacyText(), command)) {
+            recordCodeValidationFailure(run.sessionId());
             return;
         }
-        String key = safeKey(sessionId);
-        CodeValidationState state = codeValidation.get(key);
-        if (state == null || state.revision == 0
-                || !CodeValidationPolicy.isTestCommandForModules(
-                        command, state.changedModules, state.unknownAffectedModule)) return;
         state.validatedRevision = state.revision;
         state.command = command.trim();
+        state.sandboxProof = new SandboxValidationProof(result.legacyText(), command, state.revision,
+                run.owner().userId(), run.owner().tenantId(), run.sessionId(), run.taskId(), run.executionRunToken(), run.execution());
     }
 
     public synchronized boolean hasPendingCodeValidation(String sessionId) {
         CodeValidationState state = codeValidation.get(safeKey(sessionId));
-        return state != null && state.revision > state.validatedRevision;
+        return state != null && state.revision > 0 && !isCodeValidationSatisfied(sessionId);
     }
 
     public synchronized boolean hasIncompleteCodeTask(String sessionId) {
@@ -1446,7 +1494,34 @@ public class TaskTodoStore {
 
     public synchronized boolean isCodeValidationSatisfied(String sessionId) {
         CodeValidationState state = codeValidation.get(safeKey(sessionId));
-        return state != null && state.revision > 0 && state.revision == state.validatedRevision;
+        if (state == null || state.revision == 0 || state.revision != state.validatedRevision) return false;
+        SandboxValidationProof proof = state.sandboxProof;
+        if (proof == null) return false;
+        boolean current = proof.revision() == state.revision
+                && Objects.equals(proof.ownerId(), OwnerContext.currentUserId())
+                && Objects.equals(proof.tenantId(), OwnerContext.currentTenantId())
+                && Objects.equals(proof.sessionId(), sessionOf(sessionId))
+                && Objects.equals(proof.sessionId(), WorkspaceContext.getSessionOverride())
+                && proof.taskId() == TaskExecutionContext.currentTaskId()
+                && Objects.equals(proof.runToken(), TaskExecutionContext.currentRunToken())
+                && validationExecutionCurrent(proof)
+                && sandboxExecutor != null
+                && sandboxExecutor.verifyCurrentReceipt(proof.receipt(), proof.command());
+        if (!current) {
+            // Invalidate permanently: switching the context or files back must not revive an old receipt.
+            recordCodeValidationFailure(sessionId);
+        }
+        return current;
+    }
+
+    private boolean validationExecutionCurrent(SandboxValidationProof proof) {
+        try {
+            return validationExecutionControl != null
+                    && validationExecutionControl.stopReason(proof.sessionId()) == ExecutionControl.StopReason.NONE
+                    && (proof.execution() == null || proof.execution().isValid());
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     public synchronized void clearSatisfiedCodeValidationIfNoIncompleteCodeTask(String sessionId) {
@@ -1470,14 +1545,9 @@ public class TaskTodoStore {
         CodeValidationState state = codeValidation.computeIfAbsent(key, ignored -> new CodeValidationState());
         state.revision++;
         state.command = "";
+        state.sandboxProof = null;
         state.changedModules.clear();
         state.unknownAffectedModule = false;
-    }
-
-    private static boolean hasExactSuccessfulExitCode(String rawResult) {
-        if (rawResult == null || rawResult.isBlank()) return false;
-        String firstLine = rawResult.lines().findFirst().orElse("").trim();
-        return "exit_code=0".equals(firstLine);
     }
 
     public synchronized String currentSubGoal(String sessionId) {

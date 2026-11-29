@@ -171,7 +171,8 @@ public class AccountUsageController {
                 && !boundUserId.equals(body.userId())) {
             return ApiResponse.fail(ErrorCode.AUTH_FORBIDDEN, "请求的用户与令牌不匹配");
         }
-        return calls.record(body) == LlmCallUsageService.RecordOutcome.REJECTED
+        boolean budgeted=Boolean.TRUE.equals(request.getAttribute(InternalKeyFilter.ATTR_TRUSTED_BILLING));
+        return (budgeted?calls.record(body,true):calls.record(body)) == LlmCallUsageService.RecordOutcome.REJECTED
                 ? ApiResponse.fail(ErrorCode.CONFIG_INVALID, "调用明细未被接受，请检查 userId 与 requestId")
                 : ApiResponse.ok(null);
     }

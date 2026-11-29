@@ -187,6 +187,9 @@ agent:
       shared-database: true
       # 服务间密钥。账号服务侧读的是同一个环境变量名，两处必须完全一致。
       internal-key: ${ACCOUNT_INTERNAL_KEY:}
+      # Trusted server credentials. Keep these out of distributed desktop configuration.
+      billing-key: ${CLOUD_ACCOUNT_BILLING_KEY:${ACCOUNT_BILLING_KEY:}}
+      admin-key: ${CLOUD_ACCOUNT_ADMIN_KEY:${ACCOUNT_ADMIN_KEY:}}
       connect-timeout-ms: 4000
       read-timeout-ms: 8000
       # 公网到云端是间歇性劣化的：同一个地址可能上一秒 40 ms、下一秒 SYN 丢包。
@@ -365,9 +368,12 @@ agent:
     index-file: ${agent.data-dir}/workspace/.codebase-index.json
   browser:
     headless: true
+    egress-proxy: ${AGENT_BROWSER_EGRESS_PROXY:}
+    egress-proxy-required: ${AGENT_BROWSER_EGRESS_PROXY_REQUIRED:false}
     evaluate-enabled: false
   permissions:
     # Ask approvals are exact tool+argument grants and expire automatically.
+    always-human-tools: exec_command,http_post,browser_click,browser_type,browser_press,browser_select,browser_set_checked,browser_upload,browser_evaluate,desktop_act,song_generate,delegate_task,skill_manage
     ask-grant-ttl-seconds: 300
   action-journal:
     # Confirmed receipts remain available to prevent stale task replay; unresolved
@@ -375,12 +381,18 @@ agent:
     terminal-retention-days: 3650
     purge-cron: "0 20 3 * * *"
   tools:
+    # Shared servers isolate files by authenticated owner. Desktop explicitly opts into host access.
+    local-filesystem-access: false
     # 默认执行策略，三档：block=禁止 / ask=需会话批准 / allow=免批。
     # 基础 profile 默认 block；dev 与 desktop profile 显式改为 ask。
     # prod profile 校验会要求 block，直到命令隔离 worker 完成并验收。
     # 会话内可用 PUT /api/conversations/{sid}/permission 的 execPolicy 字段覆盖（default 表示跟随这里）。
     # 命令级安全过滤（黑名单 / 危险模式 / 注入检测 / 常驻服务器拦截）不受本档位影响，永远生效。
     exec-policy: block
+    # Native sandbox modes fail closed unless their host isolation probe passes.
+    sandbox:
+      mode: ${AGENT_SANDBOX_MODE:disabled}
+      receipt-signing-key: ${AGENT_SANDBOX_RECEIPT_SIGNING_KEY:}
     allow-absolute-write: false
     # 出站只允许标准端口，且跳转次数受限，避免被用来做端口扫描/绕过 SSRF 拦截。
     allowed-http-ports: 80,443
@@ -436,6 +448,7 @@ agent:
   # 生产级 Planner：GoalCompiler + PlanningLoop + Recovery（Todo/Trace 为投影）
   planner:
     enabled: true
+    source-evidence-required: true
     # 按执行依赖与验收需求由模型选择 DAG，与工具权限模式独立。
     auto-planning: true
     # db=多副本真相源（agent_session_planner）；file=本地 JSON；memory=仅进程内（勿用于扩容）
@@ -488,6 +501,8 @@ agent:
     #     args: ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
     #     # 精确的远端 MCP 工具名白名单；空列表会在启动子进程前禁用该 server。
     #     allowed-tools: ["read_file", "list_directory"]
+    #     owner-tenant-id: "your-tenant-id" # 状态型进程只允许此已认证租户/用户调用
+    #     owner-user-id: 1
     #     # 凭据只通过此 server 的 env 显式传入，不继承 agent 主进程密钥。
     #     env: {}
     #     # MCP 进程是不可信边界：单帧与等待中的请求都有限额。

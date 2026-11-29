@@ -36,6 +36,10 @@ public class UserLlmCallUsage {
 
     @Column(name = "user_id", nullable = false)
     private Long userId;
+    @Column(name="budgeted",nullable=false)
+    private boolean budgeted;
+    public boolean isBudgeted(){return budgeted;}
+    public void setBudgeted(boolean budgeted){this.budgeted=budgeted;}
 
     @Column(name = "session_id", nullable = false, length = 100)
     private String sessionId = "";

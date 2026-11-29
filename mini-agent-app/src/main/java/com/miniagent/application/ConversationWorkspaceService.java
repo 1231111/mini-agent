@@ -5,6 +5,8 @@ import com.miniagent.config.storage.MediaStorage;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
+import com.miniagent.agent.tool.PathGuard;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -42,9 +44,8 @@ import java.util.Optional;
  *       拒绝消息里说明原因和替代做法。</li>
  * </ol>
  *
- * <p>不在这里校验归属：{@code userId} 由调用方从 JWT 取，交给
- * {@link DatabaseConversationStore#setWorkspaceRoot(Long, String, String)} 做
- * "id + userId + 未删除"三条件更新，越权自然落到 0 行受影响。</p>
+ * <p>共享服务只允许用户自己的工作目录及其子目录；桌面显式本机模式允许选择本地项目。
+ * 会话归属还由持久层的 userId 条件核验。后台续跑必须与登记时的真实目录一致。</p>
  */
 @Slf4j
 @Service
@@ -55,16 +56,32 @@ public class ConversationWorkspaceService {
 
     private final DatabaseConversationStore conversationStore;
     private final MediaStorage mediaStorage;
+    private final boolean localFilesystemAccess;
 
     public ConversationWorkspaceService(DatabaseConversationStore conversationStore,
-                                        MediaStorage mediaStorage) {
+                                        MediaStorage mediaStorage,
+                                        @Value("${agent.tools.local-filesystem-access:false}") boolean localFilesystemAccess) {
         this.conversationStore = conversationStore;
         this.mediaStorage = mediaStorage;
+        this.localFilesystemAccess = localFilesystemAccess;
     }
 
     /** 会话未绑定目录时使用的工作区。 */
-    public Path defaultRoot() {
-        return mediaStorage.workspaceDir().toAbsolutePath().normalize();
+    public Path defaultRoot(Long userId) {
+        if (userId == null || userId <= 0) throw new SecurityException("工作目录需要已认证用户");
+        Path base = mediaStorage.workspaceDir().toAbsolutePath().normalize();
+        if (localFilesystemAccess) return base;
+        Path scoped = PathGuard.resolveInside(base, "user workspace", userId.toString());
+        try {
+            Files.createDirectories(scoped);
+            Path canonical = scoped.toRealPath();
+            if (!canonical.equals(base.toRealPath().resolve(userId.toString()))) {
+                throw new SecurityException("用户工作目录不能通过链接指向其他目录");
+            }
+            return canonical;
+        } catch (IOException e) {
+            throw new IllegalStateException("无法创建用户工作目录", e);
+        }
     }
 
     /**
@@ -90,8 +107,10 @@ public class ConversationWorkspaceService {
                 log.warn("会话绑定的工作目录已不存在，退回默认工作区: session={}, path={}", sessionId, stored);
                 return Optional.empty();
             }
-            return Optional.of(root);
-        } catch (InvalidPathException e) {
+            Path canonical = root.toRealPath();
+            authorizeRoot(canonical, userId);
+            return Optional.of(canonical);
+        } catch (InvalidPathException | IOException e) {
             log.warn("会话绑定的工作目录无法解析，退回默认工作区: session={}, path={}", sessionId, stored);
             return Optional.empty();
         }
@@ -99,7 +118,23 @@ public class ConversationWorkspaceService {
 
     /** 当前生效的目录：绑定了就用绑定的，否则是默认工作区。 */
     public Path effectiveRoot(String sessionId, Long userId) {
-        return sessionRoot(sessionId, userId).orElseGet(this::defaultRoot);
+        return sessionRoot(sessionId, userId).orElseGet(() -> defaultRoot(userId));
+    }
+
+    /** A background continuation must never silently move to a different project. */
+    public Path requirePinnedRoot(String sessionId, Long userId, String pinnedRoot) {
+        if (StringUtils.isBlank(pinnedRoot)) throw new IllegalStateException("原任务缺少工作目录，请人工继续");
+        try {
+            Path declared = Path.of(pinnedRoot).toAbsolutePath().normalize();
+            if (!Files.isDirectory(declared) || !declared.equals(declared.toRealPath())) {
+                throw new IllegalStateException("原任务工作目录已失效或指向变化，请人工确认");
+            }
+            Path current = effectiveRoot(sessionId, userId).toRealPath();
+            if (!current.equals(declared)) throw new IllegalStateException("工作目录已变更，请人工确认后继续");
+            return current;
+        } catch (IOException | InvalidPathException invalid) {
+            throw new IllegalStateException("原任务工作目录无法核验，请人工继续", invalid);
+        }
     }
 
     /**
@@ -109,11 +144,19 @@ public class ConversationWorkspaceService {
      */
     public String bind(String sessionId, Long userId, String rawPath) {
         Path canonical = validate(rawPath);
+        authorizeRoot(canonical, userId);
         if (!conversationStore.setWorkspaceRoot(userId, sessionId, canonical.toString())) {
             throw new IllegalArgumentException("会话不存在或不属于当前用户");
         }
         log.info("会话工作目录已绑定: session={}, path={}", sessionId, canonical);
         return canonical.toString();
+    }
+
+    private void authorizeRoot(Path canonical, Long userId) {
+        if (userId == null || userId <= 0) throw new SecurityException("工作目录需要已认证用户");
+        if (!localFilesystemAccess && !canonical.startsWith(defaultRoot(userId))) {
+            throw new SecurityException("共享服务只允许绑定当前用户的工作目录");
+        }
     }
 
     /** 恢复默认工作区。 */

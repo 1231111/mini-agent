@@ -113,7 +113,7 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
             return err("Planner 硬闸门：工具参数无法解析，拒绝执行");
         }
         if ("write_file".equals(tool) || "edit_file".equals(tool)) {
-            String path = normalizeWorkspacePath(args.path("path").asText(""));
+            String path = invocationWorkspacePath(args.path("path").asText(""));
             if (path.isBlank() || !declaredFilePaths.contains(path)) {
                 return err("Planner 硬闸门：本节点只能写入已声明的交付路径 "
                         + declaredFilePaths + "；不得创建其他文件或整理/移动工作区文件");
@@ -122,7 +122,7 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
         if ("undo_last_file_change".equals(tool)) {
             return err("Planner 硬闸门：自动执行的 DAG 节点不能撤销工作区文件；请修正当前声明路径");
         }
-        if ("exec_command".equals(tool)) {
+        if ("exec_command".equals(tool) || "sandbox_exec".equals(tool)) {
             String command = args.path("command").asText("");
             if (requiredCommand.isBlank()) {
                 return err("Planner 硬闸门：当前节点没有 command_success 验收命令，禁止运行 shell；"
@@ -275,7 +275,7 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
                 JsonNode parsed = MAPPER.readTree(argumentsJson == null ? "{}" : argumentsJson);
                 if (parsed instanceof ObjectNode object) {
                     object.remove(List.of("description", "timeout", "outputEncoding"));
-                    if ("exec_command".equals(tool)) {
+                    if ("exec_command".equals(tool) || "sandbox_exec".equals(tool)) {
                         String command = normalizeCommand(object.path("command").asText(""));
                         object.put("command", command);
                     }
@@ -286,6 +286,25 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
             }
             return tool + "|" + (argumentsJson == null ? "" : argumentsJson.trim());
         }
+    }
+
+    private static String invocationWorkspacePath(String raw) {
+        String relative = normalizeWorkspacePath(raw);
+        if (!relative.isBlank()) return relative;
+        try {
+            var root = com.miniagent.agent.tool.WorkspaceContext.getRootOverride();
+            if (root == null || raw == null) return "";
+            root = root.toRealPath();
+            var supplied = java.nio.file.Path.of(raw);
+            if (!supplied.isAbsolute()) return "";
+            var target = supplied.normalize();
+            if (!target.startsWith(root) || target.equals(root)) return "";
+            var existing = target;
+            while (existing != null && !java.nio.file.Files.exists(existing,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) existing = existing.getParent();
+            if (existing == null || !existing.toRealPath().startsWith(root)) return "";
+            return normalizeWorkspacePath(root.relativize(target).toString());
+        } catch (Exception invalid) { return ""; }
     }
 
     static String normalizeWorkspacePath(String raw) {

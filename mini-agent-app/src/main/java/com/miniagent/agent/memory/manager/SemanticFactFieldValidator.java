@@ -17,9 +17,23 @@ public final class SemanticFactFieldValidator {
             throw new BusinessException(ErrorCode.MEMORY_REQUEST_INVALID, "语义事实不能为空");
         }
         validate(fact.getSubject(), fact.getPredicate(), fact.getObjectValue());
+        if (fact.getTenantId() == null || fact.getTenantId().isBlank() || fact.getScope() == null
+                || fact.getScope().scopeType() == null || fact.getScope().scopeId() == null
+                || fact.getScope().scopeId().isBlank()
+                || !fact.getTenantId().equals(fact.getScope().tenantId())
+                || !Double.isFinite(fact.getConfidence()) || fact.getConfidence() < 0
+                || fact.getConfidence() > 1) {
+            throw new BusinessException(ErrorCode.MEMORY_REQUEST_INVALID, "语义事实的归属和置信度无效");
+        }
+        validateLength("source", fact.getSource(), 64);
+        validateLength("sourceRef", fact.getSourceRef(), 512);
     }
 
     public static void validate(String subject, String predicate, String objectValue) {
+        if (subject == null || subject.isBlank() || predicate == null || predicate.isBlank()
+                || objectValue == null || objectValue.isBlank()) {
+            throw new BusinessException(ErrorCode.MEMORY_REQUEST_INVALID, "语义事实的三元组不能为空");
+        }
         validateLength("subject", subject, SUBJECT_MAX_LENGTH);
         validateLength("predicate", predicate, PREDICATE_MAX_LENGTH);
         validateLength("objectValue", objectValue, OBJECT_MAX_LENGTH);

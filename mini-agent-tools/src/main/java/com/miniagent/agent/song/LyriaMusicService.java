@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.tool.impl.LyriaMusicParams;
+import com.miniagent.agent.security.GuardedMediaDownloader;
 import com.miniagent.config.storage.MediaStorage;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -69,11 +70,13 @@ public class LyriaMusicService {
         body.put("model", StringUtils.defaultIfBlank(model, DEFAULT_MODEL).trim());
         body.put("input", buildInput(params));
 
+        MusicRequestOutcome outcome = new MusicRequestOutcome("lyria", "music_generation");
         JsonNode resp;
         try {
-            resp = post(body);
+            resp = post(body, outcome);
         } catch (LyriaException e) {
-            return errorJson(e.code(), "Lyria 生歌失败", e.getMessage());
+            return e.outcome != null ? e.outcome.unknown("unknown", e.getMessage())
+                    : errorJson(e.code(), "Lyria 生歌失败", e.getMessage());
         }
         if (resp.has("error")) {
             int http = resp.path("error").path("code").asInt(400);
@@ -82,13 +85,16 @@ public class LyriaMusicService {
         }
         AudioHit hit = extract(resp);
         if (hit == null || StringUtils.isBlank(hit.base64())) {
-            return errorJson(ToolErrorCode.EMPTY_RESULT, "响应没有音频", snippet(resp));
+            return outcome.unknown("accepted_without_audio", "供应商响应未交付音频，需核对原请求");
         }
         byte[] bytes;
         try {
             bytes = Base64.getDecoder().decode(hit.base64());
         } catch (IllegalArgumentException e) {
-            return errorJson(ToolErrorCode.EMPTY_RESULT, "音频不是合法 base64", snippet(resp));
+            return outcome.unknown("delivery_failed", "音频不是合法 base64；需核对原请求，禁止重新生成");
+        }
+        if (!GuardedMediaDownloader.isRecognizedAudio(bytes)) {
+            return outcome.unknown("delivery_failed", "音频格式校验失败；需核对原请求，禁止重新生成");
         }
         String ext = hit.mime() != null && hit.mime().contains("wav") ? "wav" : "mp3";
         String filename = "lyria_" + System.currentTimeMillis() + "_"
@@ -98,10 +104,9 @@ public class LyriaMusicService {
             log.info("Lyria 生歌已落盘: {}（{} 字节）", url, bytes.length);
             return "![生成的歌曲](" + url + ")";
         } catch (IllegalStateException noOwner) {
-            return errorJson(ToolErrorCode.INTERNAL_ERROR, "无法落盘：缺少登录用户上下文",
-                    noOwner.getMessage());
+            return outcome.unknown("delivery_failed", "音频已生成但无法落盘：缺少登录用户上下文；禁止重新生成");
         } catch (Exception e) {
-            return errorJson(ToolErrorCode.INTERNAL_ERROR, "落盘失败", e.getMessage());
+            return outcome.unknown("delivery_failed", "音频已生成但落盘失败；需恢复交付，禁止重新生成");
         }
     }
 
@@ -166,33 +171,41 @@ public class LyriaMusicService {
         return new AudioHit(data, StringUtils.defaultIfBlank(text(audio, "mime_type"), "audio/mpeg"));
     }
 
-    private JsonNode post(ObjectNode body) {
+    private JsonNode post(ObjectNode body, MusicRequestOutcome outcome) {
         String root = StringUtils.removeEnd(baseUrl.trim(), "/");
         HttpRequest request = HttpRequest.newBuilder(URI.create(root + PATH))
                 .timeout(Duration.ofSeconds(HTTP_TIMEOUT_SECONDS))
                 .header("x-goog-api-key", apiKey)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
+                .header("X-Request-ID", outcome.requestId())
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
         HttpResponse<String> response;
         try {
             response = HTTP.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (IOException e) {
-            throw new LyriaException(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "网络异常：" + e.getMessage());
+            throw new LyriaException(outcome, "Lyria 请求回执丢失，无法确认是否已受理");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new LyriaException(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "请求被中断");
+            throw new LyriaException(outcome, "Lyria 请求被中断，无法确认是否已受理");
+        }
+        outcome.observeRequestId(response.headers().firstValue("x-request-id").orElse(null));
+        if (response.statusCode() >= 500 || response.statusCode() == 408 || response.statusCode() == 202) {
+            try { outcome.observe(MAPPER.readTree(response.body())); } catch (Exception ignored) {}
+            throw new LyriaException(outcome, "Lyria 返回 HTTP " + response.statusCode() + "，无法确认原请求最终状态");
         }
         if (response.statusCode() != 200) {
             throw new LyriaException(SongGenerationService.errorCodeFor(response.statusCode()),
                     "HTTP " + response.statusCode() + "：" + snippet(response.body()));
         }
         try {
-            return MAPPER.readTree(response.body());
+            JsonNode parsed = MAPPER.readTree(response.body());
+            if (parsed == null || !parsed.isObject()) throw new IllegalArgumentException("missing response object");
+            outcome.observe(parsed);
+            return parsed;
         } catch (Exception e) {
-            throw new LyriaException(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "响应不是合法 JSON：" + snippet(response.body()));
+            throw new LyriaException(outcome, "Lyria 响应无法解析，需核对原请求");
         }
     }
 
@@ -233,10 +246,18 @@ public class LyriaMusicService {
 
     private static final class LyriaException extends RuntimeException {
         private final ToolErrorCode code;
+        private final MusicRequestOutcome outcome;
 
         LyriaException(ToolErrorCode code, String message) {
             super(message);
             this.code = code == null ? ToolErrorCode.EXECUTION_FAILED : code;
+            this.outcome = null;
+        }
+
+        LyriaException(MusicRequestOutcome outcome, String message) {
+            super(message);
+            this.code = ToolErrorCode.OUTCOME_UNKNOWN;
+            this.outcome = outcome;
         }
 
         ToolErrorCode code() {

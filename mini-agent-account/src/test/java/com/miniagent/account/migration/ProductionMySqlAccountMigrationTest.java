@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Exercises the account service's separate history table on the shared agent database. */
 class ProductionMySqlAccountMigrationTest {
-    private static final int LATEST_MIGRATION = 7;
+    private static final int LATEST_MIGRATION = 16;
 
     @Test
     void accountMigrationsApplyToTheSharedMySqlSchema() throws Exception {

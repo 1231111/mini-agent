@@ -1,6 +1,9 @@
 package com.miniagent.agent.planner;
 
 import com.miniagent.agent.tool.ToolResult;
+import com.miniagent.agent.tool.ToolErrorCode;
+import com.miniagent.agent.tool.ToolStatus;
+import com.miniagent.agent.core.LoopTurnPolicy;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
@@ -14,6 +17,116 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RecoveryExecutionGuardTest {
     private static final String PATH = "D:/workspace/index.html";
+    private static final String TEST_COMMAND = "python3 -m unittest discover -s tests";
+
+    @Test void failedOfflineTestsCanContinueThroughReadRepairAndIndependentSandboxRetest() throws Exception {
+        TaskNode failedTest = testNode("failed-test", TaskNodeStatus.FAILED)
+                .withOutput(ExecutionEvidence.build("tests failed", List.of(
+                        AiMessage.from(ToolExecutionRequest.builder().id("sandbox-1").name("sandbox_exec")
+                                .arguments(JSON_COMMAND).build()),
+                        ToolExecutionResultMessage.from("sandbox-1", "sandbox_exec", ToolResult.failure(
+                                ToolErrorCode.EXECUTION_FAILED, "sandbox command exited with 1", false,
+                                "{\"success\":false,\"errorCode\":\"EXECUTION_FAILED\",\"exit_code\":1,\"output\":\"AssertionError: expected 2, got 1\"}").legacyText()))))
+                .withToolStatus(ToolStatus.FAILED);
+        StateSnapshot source = snapshot(failedTest);
+        TaskNode repair = node("repair-source", TaskNodeStatus.PENDING);
+        TaskNode retest = testNode("retest", TaskNodeStatus.PENDING)
+                .withIdentityAndDependencies("retest", List.of(repair.id()));
+        TaskGraph graph = new TaskGraph(List.of(repair, retest));
+        StateSnapshot recovery = RecoveryExecutionGuard.register(
+                source.revisePlan(graph, source.goal(), "repair-source-and-retest"), source, graph);
+
+        // Preserve the mutation guard for the real host source repair.
+        assertThat(RecoveryExecutionGuard.requiresVerification(recovery, repair)).isTrue();
+        assertThat(RecoveryExecutionGuard.check(recovery, repair, write(repair, PATH), null).allowed()).isFalse();
+        assertThat(RecoveryExecutionGuard.check(recovery, repair, write(repair, PATH),
+                RecoveryExecutionGuard.Verification.of(recovery, repair.id(),
+                        evidence("read_file", "{\"path\":\"" + PATH + "\"}", true))).allowed()).isTrue();
+
+        StateSnapshot repaired = recovery.withGraph(recovery.graph().replace(repair.withStatus(TaskNodeStatus.SUCCESS)));
+        var policy = new RecoveryReadbackPolicy(repaired, retest, LoopTurnPolicy.NONE);
+        // A sandbox command has no host path; arbitrary path evidence cannot be
+        // required here. Both pre-hook and final post-hook admission must pass.
+        assertThat(policy.denyToolInvocation("sandbox_exec", JSON_COMMAND)).isNull();
+        assertThat(policy.denyRewrittenToolInvocation("sandbox_exec", JSON_COMMAND)).isNull();
+        assertThat(RecoveryExecutionGuard.check(repaired, retest,
+                action(retest, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).allowed()).isTrue();
+        assertThat(com.miniagent.agent.tool.ToolConcurrencyPolicy.isReadOnly("sandbox_exec", JSON_COMMAND)).isFalse();
+        assertThat(RecoveryExecutionGuard.check(repaired, retest,
+                action(retest, "exec_command", Map.of("command", TEST_COMMAND)), null).allowed()).isFalse();
+        assertThat(RecoveryExecutionGuard.check(repaired, retest,
+                action(retest, "sandbox_exec", Map.of("command", "echo fake success")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_COMMAND_MISMATCH");
+        assertThat(RecoveryExecutionGuard.check(repaired, retest,
+                action(retest, "sandbox_exec", Map.of("command", TEST_COMMAND, "workspaceWriteback", true)), null).allowed()).isFalse();
+    }
+
+    @Test void unknownResultsCannotUseTheOfflineSandboxRecoveryException() {
+        TaskNode failedTest = testNode("test", TaskNodeStatus.FAILED);
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), failedTest);
+        TaskNode unknown = failedTest.withStatus(TaskNodeStatus.OUTCOME_UNKNOWN).withToolStatus(ToolStatus.UNKNOWN);
+        StateSnapshot unresolved = recovery.withGraph(recovery.graph().replace(unknown));
+        assertThat(RecoveryExecutionGuard.check(unresolved, unknown,
+                action(unknown, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_OUTCOME_UNKNOWN");
+
+        TaskNode anotherUnknown = node("other", TaskNodeStatus.OUTCOME_UNKNOWN).withToolStatus(ToolStatus.UNKNOWN);
+        unresolved = recovery.withGraph(new TaskGraph(List.of(failedTest, anotherUnknown)));
+        assertThat(RecoveryExecutionGuard.check(unresolved, failedTest,
+                action(failedTest, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).allowed()).isFalse();
+        TaskNode altered = failedTest.withDoneWhen(DoneWhen.command("echo fake success"));
+        assertThat(RecoveryExecutionGuard.check(recovery, altered,
+                action(altered, "sandbox_exec", Map.of("command", "echo fake success")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_SCOPE_INVALID");
+    }
+
+    private static final String JSON_COMMAND = "{\"command\":\"" + TEST_COMMAND + "\"}";
+
+    @Test void currentRunningMarkerAdmitsOnlyItsOwnFrozenSandboxVerification() {
+        TaskNode pending = testNode("retest", TaskNodeStatus.PENDING);
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), pending);
+        // PlanningLoop persists this marker before dispatching the current node.
+        TaskNode running = pending.withStatus(TaskNodeStatus.RUNNING).withToolStatus(ToolStatus.UNKNOWN);
+        StateSnapshot inFlight = recovery.withGraph(recovery.graph().replace(running));
+
+        assertThat(RecoveryExecutionGuard.check(inFlight, running,
+                action(running, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).allowed()).isTrue();
+        assertThat(RecoveryExecutionGuard.check(inFlight, running,
+                action(running, "sandbox_exec", Map.of("command", "echo forged")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_COMMAND_MISMATCH");
+
+        TaskNode otherRunning = node("other", TaskNodeStatus.RUNNING).withToolStatus(ToolStatus.UNKNOWN);
+        StateSnapshot anotherInFlight = inFlight.withGraph(new TaskGraph(List.of(running, otherRunning)));
+        assertThat(RecoveryExecutionGuard.check(anotherInFlight, running,
+                action(running, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_OUTCOME_UNKNOWN");
+
+        TaskNode stoppedUnknown = running.withStatus(TaskNodeStatus.PENDING);
+        StateSnapshot interrupted = inFlight.withGraph(inFlight.graph().replace(stoppedUnknown));
+        assertThat(RecoveryExecutionGuard.check(interrupted, stoppedUnknown,
+                action(stoppedUnknown, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_OUTCOME_UNKNOWN");
+    }
+
+    @Test void currentRunningMarkerCannotHideInheritedUnknownEffects() {
+        TaskNode original = node("original", TaskNodeStatus.OUTCOME_UNKNOWN)
+                .withToolStatus(ToolStatus.UNKNOWN).withOutput("write outcome is unconfirmed");
+        StateSnapshot source = snapshot(original);
+        TaskNode running = testNode("retest", TaskNodeStatus.RUNNING).withToolStatus(ToolStatus.UNKNOWN);
+        TaskGraph graph = new TaskGraph(List.of(running));
+        StateSnapshot recovery = RecoveryExecutionGuard.register(
+                source.revisePlan(graph, source.goal(), "unknown-source"), source, graph);
+
+        assertThat(RecoveryExecutionGuard.check(recovery, running,
+                action(running, "sandbox_exec", Map.of("command", TEST_COMMAND)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_OUTCOME_UNKNOWN");
+    }
+
+    private static TaskNode testNode(String id, TaskNodeStatus status) {
+        return new TaskNode(id, "independent regression tests", "shell", List.of(), List.of(), List.of("test-results"),
+                status, 90, DoneWhen.command(TEST_COMMAND), "sandbox_exec", Map.of("command", TEST_COMMAND),
+                "", List.of(), "", 0, "");
+    }
 
     @Test
     void ordinaryNodeIsUnaffectedAndTextCannotActivateOrBypassRecoveryGate() {

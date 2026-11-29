@@ -12,11 +12,13 @@ public class StreamingChatModelConfig {
 
     @Autowired
     private OpenAiModelProperties props;
+    @Autowired(required = false)
+    private com.miniagent.common.llm.ModelTokenBudget tokenBudget;
 
     @Bean
     @Primary
     public StreamingChatModel streamingChatModel() {
-        return OpenAiStreamingChatModel.builder()
+        return com.miniagent.common.llm.BudgetedModels.streaming(OpenAiStreamingChatModel.builder()
                 .httpClientBuilder(props.buildHttpClient(props.getStreamingTimeout()))
                 .apiKey(props.getStreamingApiKey())
                 .baseUrl(props.getStreamingBaseUrl())
@@ -24,6 +26,6 @@ public class StreamingChatModelConfig {
                 .timeout(props.getStreamingTimeout())
                 .returnThinking(true)
                 .sendThinking(false)
-                .build();
+                .build(), tokenBudget);
     }
 }

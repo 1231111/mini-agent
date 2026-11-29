@@ -198,6 +198,8 @@ agent:
       base-url: ${CLOUD_AUTH_BASE_URL:}
       # 与账号服务 ACCOUNT_INTERNAL_KEY 同值。空着时用量上报不发出，门户数字停在 0。
       internal-key: ${ACCOUNT_INTERNAL_KEY:}
+      billing-key: ""
+      admin-key: ""
       # 超时必须显式给。默认是无限等待，而登录在启动路径上 ——
       # 云端不拒绝连接只丢包时，界面会无限转圈。
       # 这里比云端内部调用宽松：客户端到云端是公网，实测存在 5–12 秒的劣化窗口，
@@ -289,6 +291,7 @@ agent:
     embedding-local-threads: 4
 
   tools:
+    local-filesystem-access: true
     # 出厂默认 ask：每个会话首次执行 exec_command 前需要用户批准。这一个值只是初始档，
     # 与 ExecPolicyService 的缺省兜底一致；配置漏配时也不能静默升级为 allow。
     # 用户在会话里可以随时用权限面板切成 block/ask —— 走

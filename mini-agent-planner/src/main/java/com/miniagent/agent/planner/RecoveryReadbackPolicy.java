@@ -33,12 +33,15 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
     private static final AtomicLong IDS = new AtomicLong();
     private static final Set<String> TODO_TOOLS = Set.of("todo");
     private static final int MAX_LIVE_MESSAGES = 256;
+    static final long MAX_READBACK_AGE_NANOS = java.time.Duration.ofSeconds(30).toNanos();
 
     private final StateSnapshot snapshot;
     private final TaskNode node;
     private final LoopTurnPolicy delegate;
     private final RecoveryExecutionGuard.Verification predecessor;
     private final List<ChatMessage> liveMessages = new ArrayList<>();
+    private final java.util.function.LongSupplier monotonicClock;
+    private long lastReadNanos;
     private boolean readbackConsumed;
 
     public RecoveryReadbackPolicy(StateSnapshot snapshot, TaskNode node,
@@ -53,10 +56,18 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
     public RecoveryReadbackPolicy(StateSnapshot snapshot, TaskNode node,
                                   LoopTurnPolicy delegate,
                                   RecoveryExecutionGuard.Verification predecessor) {
+        this(snapshot, node, delegate, predecessor, System::nanoTime);
+    }
+
+    RecoveryReadbackPolicy(StateSnapshot snapshot, TaskNode node, LoopTurnPolicy delegate,
+                           RecoveryExecutionGuard.Verification predecessor,
+                           java.util.function.LongSupplier monotonicClock) {
         this.snapshot = snapshot;
         this.node = node;
         this.delegate = delegate == null ? LoopTurnPolicy.NONE : delegate;
         this.predecessor = predecessor;
+        this.monotonicClock = java.util.Objects.requireNonNull(monotonicClock);
+        this.lastReadNanos = monotonicClock.getAsLong();
         this.readbackConsumed = false;
     }
 
@@ -96,7 +107,10 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
         if (!TODO_TOOLS.contains(normalizeTool(toolName)) && result != null) {
             boolean readOnly = ToolConcurrencyPolicy.isReadOnly(normalizeTool(toolName), argumentsJson);
             if (readOnly && (readbackConsumed || !result.isSuccess())) liveMessages.clear();
-            if (readOnly) readbackConsumed = false;
+            if (readOnly) {
+                readbackConsumed = false;
+                lastReadNanos = monotonicClock.getAsLong();
+            }
             String id = "recovery-readback-" + IDS.incrementAndGet();
             String args = argumentsJson == null || argumentsJson.isBlank() ? "{}" : argumentsJson;
             if (args.length() > 8_000 || result.legacyText().length() > 24_000) {
@@ -128,6 +142,11 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
 
     /** Current paired evidence, useful for audit and for the parent dispatch layer. */
     public synchronized RecoveryExecutionGuard.Verification liveVerification() {
+        long age = monotonicClock.getAsLong() - lastReadNanos;
+        if (age < 0 || age > MAX_READBACK_AGE_NANOS) {
+            readbackConsumed = true;
+            liveMessages.clear();
+        }
         ExecutionEvidence live = liveMessages.isEmpty()
                 ? ExecutionEvidence.claims("")
                 : ExecutionEvidence.fromEnvelope(ExecutionEvidence.build("", List.copyOf(liveMessages)));
@@ -189,9 +208,21 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
     }
 
     private boolean sameScope(RecoveryExecutionGuard.Verification value) {
-        return value != null && snapshot != null
+        if (!(value != null && snapshot != null
                 && snapshot.executionId().equals(value.executionId())
-                && snapshot.planVersion() == value.planVersion();
+                && snapshot.planVersion() == value.planVersion())) return false;
+        TaskNode predecessorNode = snapshot.graph().byId(value.nodeId());
+        if (predecessorNode == null || predecessorNode.status() != TaskNodeStatus.SUCCESS
+                || !ExecutionEvidence.fromEnvelope(predecessorNode.output()).equals(value.evidence())) return false;
+        java.util.Set<String> ancestors = new java.util.HashSet<>();
+        java.util.ArrayDeque<String> pending = new java.util.ArrayDeque<>(node.dependsOn());
+        while (!pending.isEmpty()) {
+            String id = pending.remove();
+            if (!ancestors.add(id)) continue;
+            TaskNode dependency = snapshot.graph().byId(id);
+            if (dependency != null) pending.addAll(dependency.dependsOn());
+        }
+        return ancestors.contains(value.nodeId());
     }
 
     private static String normalizeTool(String toolName) {

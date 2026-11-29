@@ -188,6 +188,7 @@ public class DefaultConsolidationService implements ConsolidationService {
         transaction.executeWithoutResult(status -> {
             assertEpisodeWritable(episode);
             AgentEpisodeEntity saved = episodeRepository.saveAndFlush(episode);
+            promoteFacts(episode.getPendingFacts(), saved);
             failureLearning.enqueue(saved);
             eventRepository.markProcessed(unprocessed.stream().map(AgentEventEntity::getId).toList());
         });
@@ -208,6 +209,7 @@ public class DefaultConsolidationService implements ConsolidationService {
         target.setImportance(source.getImportance());
         target.setAccessCount(source.getAccessCount());
         target.setLastAccessedAt(source.getLastAccessedAt());
+        target.setPendingFacts(source.getPendingFacts());
     }
 
     private void doConsolidate(String tenantId, String sessionId) {
@@ -233,6 +235,7 @@ public class DefaultConsolidationService implements ConsolidationService {
                         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                             assertEpisodeWritable(carried);
                             AgentEpisodeEntity saved = episodeRepository.saveAndFlush(carried);
+                            promoteFacts(carried.getPendingFacts(), saved);
                             failureLearning.enqueue(saved);
                         });
                         workingMemoryManager.touch(sessionId);
@@ -255,6 +258,7 @@ public class DefaultConsolidationService implements ConsolidationService {
                 transaction.executeWithoutResult(status -> {
                     assertEpisodeWritable(episode);
                     AgentEpisodeEntity saved = episodeRepository.saveAndFlush(episode);
+                    promoteFacts(episode.getPendingFacts(), saved);
                     failureLearning.enqueue(saved);
                     eventRepository.markProcessed(ids);
                 });
@@ -264,7 +268,10 @@ public class DefaultConsolidationService implements ConsolidationService {
             } else {
                 List<Long> ids = unprocessed.stream().map(AgentEventEntity::getId).collect(Collectors.toList());
                 new TransactionTemplate(transactionManager)
-                        .executeWithoutResult(status -> eventRepository.markProcessed(ids));
+                        .executeWithoutResult(status -> {
+                            com.miniagent.agent.memory.MemoryTaskLock.guardCurrentTransaction();
+                            eventRepository.markProcessed(ids);
+                        });
             }
         } catch (Exception e) {
             log.error("巩固失败: session={}", sessionId, e);
@@ -273,6 +280,7 @@ public class DefaultConsolidationService implements ConsolidationService {
 
     /** Serialize durable episode writes with subject erasure using the same owner gate. */
     private void assertEpisodeWritable(AgentEpisodeEntity episode) {
+        com.miniagent.agent.memory.MemoryTaskLock.guardCurrentTransaction();
         if (subjectErasureService == null || episode == null) {
             return;
         }
@@ -507,7 +515,7 @@ public class DefaultConsolidationService implements ConsolidationService {
         }
         episode.setImportance(importance);
 
-        promoteFacts(promotedFacts, episode);
+        episode.setPendingFacts(promotedFacts);
         return episode;
     }
 
@@ -635,7 +643,7 @@ public class DefaultConsolidationService implements ConsolidationService {
     }
 
     private void promoteFacts(List<String> facts, AgentEpisodeEntity episode) {
-        if (memoryManager == null || facts == null || facts.isEmpty() || episode == null) {
+        if (memoryManager == null || facts == null || facts.isEmpty() || episode == null || episode.getId() == null) {
             return;
         }
         String tenant = episode.getTenantId() != null && !episode.getTenantId().isBlank()
@@ -659,9 +667,12 @@ public class DefaultConsolidationService implements ConsolidationService {
                 fact.setPredicate(MemoryKeys.PREDICATE_LEARNED);
                 fact.setObjectValue(truncate(factText, FACT_OBJECT_MAX));
                 fact.setSource(MemoryKeys.SOURCE_CONSOLIDATION);
+                fact.setConfidence(0.5);
+                fact.setSourceRef("episode:" + episode.getId());
                 memoryManager.writeFact(fact);
             } catch (Exception e) {
-                log.debug("巩固晋升事实失败: {}", e.getMessage());
+                // Episode, derived facts and processed markers must either all commit or all retry.
+                throw new IllegalStateException("巩固事实晋升失败，保留事件等待重试", e);
             }
         }
     }

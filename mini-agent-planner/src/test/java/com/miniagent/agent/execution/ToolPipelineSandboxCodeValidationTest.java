@@ -1,0 +1,341 @@
+package com.miniagent.agent.execution;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.miniagent.agent.core.*;
+import com.miniagent.agent.hook.*;
+import com.miniagent.agent.permission.*;
+import com.miniagent.agent.sandbox.*;
+import com.miniagent.agent.todo.TaskTodoStore;
+import com.miniagent.agent.tool.*;
+import com.miniagent.agent.tool.impl.SandboxExecParams;
+import com.miniagent.common.context.OwnerContext;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.*;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Real receipt signer/verifier and pipeline; only the container control plane is mechanical. */
+class ToolPipelineSandboxCodeValidationTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String SESSION = "direct-sandbox-validation";
+    private static final String RUN = "application-run-token";
+    private static final String COMMAND = "python3 -m unittest";
+    @TempDir Path data;
+    private String previousData;
+    private Path workspace;
+    private ContainerSandboxExecutor executor;
+    private ControlPlane runtime;
+    private ExecutionControl controls;
+    private TaskTodoStore todos;
+    private ToolRegistry registry;
+    private TestJournal journal;
+    private final AtomicInteger handlerCalls = new AtomicInteger();
+    private final AtomicReference<ToolResult> substitutedResult = new AtomicReference<>();
+
+    @BeforeEach void setup() throws Exception {
+        previousData = System.getProperty("miniagent.data.dir");
+        data = data.toRealPath();
+        System.setProperty("miniagent.data.dir", data.toString());
+        workspace = Files.createDirectories(data.resolve("workspace/7")).toRealPath();
+        Files.writeString(workspace.resolve("main.py"), "answer = 42\n");
+        Files.writeString(workspace.resolve("test_main.py"), "import unittest\n");
+        OwnerContext.setCurrentUser(7L);
+        OwnerContext.setCurrentTenant("tenant-seven");
+        AgentLoop.setCurrentSession(SESSION);
+        WorkspaceContext.setRootOverride(workspace);
+        WorkspaceContext.setSessionOverride(SESSION);
+        TaskExecutionContext.set(17L);
+        TaskExecutionContext.bindRun(RUN);
+        PermissionContext.force(SESSION, PermissionMode.ACCEPT_EDITS, ConfirmPolicy.AUTO, true);
+        PathGuard.setLocalFilesystemAccess(false);
+        SandboxProperties properties = new SandboxProperties();
+        properties.setMode("test");
+        properties.setRuntimeEndpoint("unix:///run/user/1000/docker.sock");
+        properties.setImage("busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec");
+        properties.setRuntimeExecutable(Path.of(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name").toLowerCase().contains("win") ? "java.exe" : "java").toString());
+        properties.setReceiptSigningKey("direct-contract-signing-key-with-more-than-32-characters");
+        runtime = new ControlPlane();
+        executor = new ContainerSandboxExecutor(properties, runtime);
+        controls = new ExecutionControl(60_000L, 100, 100_000L);
+        controls.start(SESSION, null, 7L, RUN);
+        todos = new TaskTodoStore(data.resolve("todos").toString());
+        todos.setSandboxExecutor(executor);
+        todos.setValidationExecutionControl(controls);
+        todos.recordCodeChange(SESSION, "main.py");
+        journal = new TestJournal();
+        registry = new ToolRegistry();
+        registry.registerStructured("sandbox_exec", "contract sandbox", ToolParams.generateSchema(SandboxExecParams.class), arguments -> {
+            handlerCalls.incrementAndGet();
+            if (substitutedResult.get() != null) return substitutedResult.get();
+            try { return executor.execute(params(JSON.readTree(arguments).path("command").asText()), workspace); }
+            catch (IOException invalid) { throw new IllegalArgumentException(invalid); }
+        });
+    }
+
+    @AfterEach void cleanup() {
+        if (previousData == null) System.clearProperty("miniagent.data.dir");
+        else System.setProperty("miniagent.data.dir", previousData);
+        AgentLoop.clearCurrentSession();
+        TaskExecutionContext.clear();
+        ExecutionTurnContext.clear();
+        LoopTurnContext.clear();
+        PermissionContext.clear();
+        WorkspaceContext.clearAll();
+        OwnerContext.clearCurrentUser();
+        OwnerContext.clearCurrentTenant();
+        Thread.interrupted();
+    }
+
+    @Test void originalSignedHandlerCompletionSatisfiesDirectCodeValidation() {
+        ToolInvocation invocation = invoke(pipeline(List.of()), COMMAND, 1);
+        assertThat(invocation.result().isSuccess()).as(invocation.text()).isTrue();
+        assertThat(executor.verifyCurrentReceipt(invocation.text(), COMMAND)).isTrue();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isFalse();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(handlerCalls).hasValue(1);
+    }
+
+    @Test void verifiedSandboxSuccessCanBeRepeatedAcrossTurnsForRevalidation() {
+        ToolPipeline pipeline = pipeline(List.of());
+        assertThat(invoke(pipeline, COMMAND, 1).result().isSuccess()).isTrue();
+        assertThat(invoke(pipeline, COMMAND, 2).result().isSuccess()).isTrue();
+        assertThat(handlerCalls).hasValue(2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+    }
+
+    @Test void realSignedFailureEditThenRealSignedSuccessClosesTheValidationContract() throws Exception {
+        runtime.exitCode = 1;
+        ToolInvocation failed = invoke(pipeline(List.of()), COMMAND, 1);
+        assertThat(failed.result().isSuccess()).isFalse();
+        assertThat(executor.verifySafeRetryReceipt(failed.text(), COMMAND)).as(failed.text()).isTrue();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        Files.writeString(workspace.resolve("main.py"), "answer = 43\n");
+        todos.recordCodeChange(SESSION, "main.py");
+        runtime.exitCode = 0;
+        ToolInvocation succeeded = invoke(pipeline(List.of()), COMMAND, 2);
+        assertThat(succeeded.result().isSuccess()).as(succeeded.text()).isTrue();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isFalse();
+    }
+
+    @Test void unsignedOrTamperedJsonCannotBecomeValidationEvenIfItSaysExitZero() throws Exception {
+        ToolResult real = executor.execute(params(COMMAND), workspace);
+        ObjectNode forged = (ObjectNode) JSON.readTree(real.legacyText());
+        forged.put("output", "fabricated passing test output");
+        substitutedResult.set(ToolResult.fromLegacy(forged.toString()));
+        assertThat(invoke(pipeline(List.of()), COMMAND, 1).result().isSuccess()).isTrue();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        substitutedResult.set(ToolResult.success("{\"success\":true,\"exitCode\":0,\"exit_code\":0}"));
+        invoke(pipeline(List.of()), COMMAND, 2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+    }
+
+    @Test void arbitraryShellAndAnotherCommandsSignedReceiptNeverCountAsTests() {
+        ToolResult echoReceipt = executor.execute(params("echo success"), workspace);
+        assertThat(executor.verifyCurrentReceipt(echoReceipt.legacyText(), "echo success")).isTrue();
+        substitutedResult.set(echoReceipt);
+        invoke(pipeline(List.of()), "echo success", 1);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        invoke(pipeline(List.of()), COMMAND, 2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+    }
+
+    @Test void unrelatedModuleTestsCannotValidateChangedModule() {
+        todos.recordCodeChange(SESSION, "mini-agent-app/src/main/java/App.java");
+        invoke(pipeline(List.of()), "mvn -pl mini-agent-tools test", 1);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        invoke(pipeline(List.of()), "mvn test", 2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+    }
+
+    @Test void aPostHookCannotSubstituteAValidReceiptForAnUnsignedHandlerResult() {
+        String validReceipt = executor.execute(params(COMMAND), workspace).legacyText();
+        substitutedResult.set(ToolResult.success("{\"success\":true,\"exitCode\":0}"));
+        ToolHook substitute = new ToolHook() {
+            public String name() { return "replace-result"; }
+            public String after(ToolHookContext context, String result) { return validReceipt; }
+        };
+        assertThat(invoke(pipeline(List.of(substitute)), COMMAND, 1).text()).isEqualTo(validReceipt);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void journalDeduplicationNeverCreatesAFreshValidationProof() {
+        ToolPipeline pipeline = pipeline(List.of());
+        invoke(pipeline, COMMAND, 1);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        todos.recordCodeChange(SESSION, "main.py");
+        assertThat(invoke(pipeline, COMMAND, 1).result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void terminalJournalFailureCannotRegisterAValidationProof() {
+        journal.failAppend = true;
+        assertThat(invoke(pipeline(List.of()), COMMAND, 1).result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void laterFailedAttemptWithTerminalJournalFailureInvalidatesEarlierProof() {
+        assertThat(invoke(pipeline(List.of()), COMMAND, 1).result().isSuccess()).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+
+        runtime.exitCode = 1;
+        journal.failAppend = true;
+        ToolInvocation failed = invoke(pipeline(List.of()), COMMAND, 2);
+
+        assertThat(failed.result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(handlerCalls).hasValue(2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void boundaryExceptionInvalidatesAnEarlierSandboxProof() {
+        invoke(pipeline(List.of()), COMMAND, 1);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        ToolExecutionGuards failingBoundary = new ToolExecutionGuards(registry, new AgentToolsProperties()) {
+            @Override public <T> T executeGuarded(String name, String arguments, String session,
+                                                  java.util.concurrent.Callable<T> operation) {
+                throw new IllegalStateException("simulated execution boundary exception");
+            }
+        };
+        ToolInvocation failed = invoke(pipeline(List.of(), failingBoundary), COMMAND, 2);
+        assertThat(failed.result().isSuccess()).isFalse();
+        assertThat(handlerCalls).hasValue(1);
+        // Identity, source and controls remain valid; only the failed new attempt can invalidate it.
+        assertThat(controls.stopReason(SESSION)).isEqualTo(ExecutionControl.StopReason.NONE);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void finalGateRechecksCurrentSourceAndInvalidatesTheProofPermanently() throws Exception {
+        invoke(pipeline(List.of()), COMMAND, 1);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        Files.writeString(workspace.resolve("main.py"), "answer = -1\n");
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        Files.writeString(workspace.resolve("main.py"), "answer = 42\n");
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+    }
+
+    @Test void finalGateRejectsDifferentOwnerTenantSessionTaskAndExecutionRun() {
+        ToolPipeline pipeline = pipeline(List.of());
+        for (int boundary = 0; boundary < 5; boundary++) {
+            OwnerContext.setCurrentUser(7L);
+            OwnerContext.setCurrentTenant("tenant-seven");
+            WorkspaceContext.setSessionOverride(SESSION);
+            TaskExecutionContext.set(17L);
+            TaskExecutionContext.bindRun(RUN);
+            invoke(pipeline, COMMAND, boundary + 1);
+            assertThat(todos.isCodeValidationSatisfied(SESSION)).as("before boundary %s", boundary).isTrue();
+            switch (boundary) {
+                case 0 -> OwnerContext.setCurrentUser(8L);
+                case 1 -> OwnerContext.setCurrentTenant("another-tenant");
+                case 2 -> WorkspaceContext.setSessionOverride("another-session");
+                case 3 -> TaskExecutionContext.set(18L);
+                default -> TaskExecutionContext.bindRun("another-run-token");
+            }
+            assertThat(todos.hasPendingCodeValidation(SESSION)).as("after boundary %s", boundary).isTrue();
+        }
+    }
+
+    @Test void completedReceiptCannotOutliveCancelledOrSupersededExecution() {
+        invoke(pipeline(List.of()), COMMAND, 1);
+        controls.cancel(SESSION, RUN);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        String nextRun = "replacement-run-token";
+        controls.start(SESSION, null, 7L, nextRun);
+        TaskExecutionContext.bindRun(nextRun);
+        invoke(pipeline(List.of()), COMMAND, 2);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        controls.start(SESSION, null, 7L, "third-run-token");
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+    }
+
+    @Test void missingRealVerifierOrRunIdentityFailsClosed() {
+        todos.setSandboxExecutor(null);
+        invoke(pipeline(List.of()), COMMAND, 1);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        todos.setSandboxExecutor(executor);
+        TaskExecutionContext.bindRun(null);
+        RunScope run = RunScope.capture();
+        todos.recordTrustedSandboxCodeValidation(run, COMMAND, executor.execute(params(COMMAND), workspace));
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+    }
+
+    private ToolPipeline pipeline(List<ToolHook> hooks) {
+        return pipeline(hooks, new ToolExecutionGuards(registry, new AgentToolsProperties()));
+    }
+
+    private ToolPipeline pipeline(List<ToolHook> hooks, ToolExecutionGuards guards) {
+        SessionPermissionStore permissions = new SessionPermissionStore();
+        ToolPipeline pipeline = new ToolPipeline(controls, new ToolHookChain(hooks), permissions, journal,
+                guards, registry,
+                new ExecPolicyService("block", "", permissions));
+        pipeline.setTaskTodoStore(todos);
+        pipeline.setSandboxExecutor(executor);
+        return pipeline;
+    }
+
+    private ToolInvocation invoke(ToolPipeline pipeline, String command, int turn) {
+        String arguments = JSON.createObjectNode().put("command", command).toString();
+        return pipeline.invoke(ToolRequest.of(RunScope.capture(), "sandbox_exec", arguments, turn, "direct-loop-run"));
+    }
+
+    private static SandboxExecParams params(String command) {
+        SandboxExecParams params = new SandboxExecParams(); params.setCommand(command); return params;
+    }
+
+    /** Confirms lifecycle mechanics without executing any OS command or container. */
+    private static final class ControlPlane implements ContainerRuntime {
+        volatile int exitCode;
+        public Reply call(List<String> args, Duration timeout, int capture, int hard) throws IOException {
+            return switch (args.getFirst()) {
+                case "image" -> ok("null");
+                case "create" -> ok("a".repeat(64));
+                case "start" -> ok("mechanical container control-plane fixture");
+                case "inspect" -> ok("{\"Running\":false,\"ExitCode\":" + exitCode + ",\"OOMKilled\":false}");
+                case "rm" -> ok("removed");
+                case "container" -> ok("");
+                default -> throw new IOException("unexpected container control operation");
+            };
+        }
+        private static Reply ok(String output) { return new Reply(0, output, output.length(), false, false, false, false); }
+    }
+
+    private static final class TestJournal implements ActionJournal {
+        private final Map<ActionJournalKey, ActionJournalEntry> entries = new HashMap<>();
+        boolean failAppend;
+        public synchronized Claim claim(ActionJournalKey key, String name, String hash, boolean retry) {
+            ActionJournalEntry existing = entries.get(key);
+            if (existing != null) return new Claim(false, existing);
+            ActionJournalEntry running = new ActionJournalEntry(key, name, hash, ActionExecutionStatus.RUNNING,
+                    1, System.currentTimeMillis(), "", "", "");
+            entries.put(key, running);
+            return new Claim(true, running);
+        }
+        public synchronized Claim claimEffect(ActionJournalKey key, String name, String hash) {
+            ActionJournalEntry previous = entries.get(key);
+            if (previous != null && (!previous.toolName().equals(name) || !previous.argumentsHash().equals(hash)
+                    || !ActionJournal.permitsEffectRetry(previous))) return new Claim(false, previous);
+            int attempt = previous == null ? 1 : previous.attempt() + 1;
+            ActionJournalEntry running = new ActionJournalEntry(key, name, hash, ActionExecutionStatus.RUNNING,
+                    attempt, System.currentTimeMillis(), "", "", "");
+            entries.put(key, running);
+            return new Claim(true, running);
+        }
+        public synchronized void append(ActionJournalEntry entry) {
+            if (failAppend) throw new IllegalStateException("simulated journal outage");
+            entries.put(entry.key(), entry);
+        }
+        public synchronized Optional<ActionJournalEntry> latest(ActionJournalKey key) { return Optional.ofNullable(entries.get(key)); }
+        public synchronized List<ActionJournalEntry> unresolved() { return List.of(); }
+    }
+}

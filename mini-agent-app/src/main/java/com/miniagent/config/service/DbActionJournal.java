@@ -150,7 +150,7 @@ public final class DbActionJournal implements ActionJournal {
                 }
                 ActionJournalEntry previous = existing.get();
                 boolean retryable = confirmedEffect
-                        ? previous.status().terminal() && previous.status() != ActionExecutionStatus.UNKNOWN
+                        ? ActionJournal.permitsEffectRetry(previous)
                         : allowRetry && (previous.status() == ActionExecutionStatus.FAILED
                         || previous.status() == ActionExecutionStatus.TIMEOUT);
                 if (!sameAction(previous, toolName, argumentsHash) || !retryable) return new Claim(false, previous);

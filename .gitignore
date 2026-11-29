@@ -113,6 +113,11 @@ output/**/*.jar
 .verify/deskhome-onnx/
 .verify/preflight-home/
 .verify/test-out/
+.verify/*-reports/
+.verify/memory-reports/
+.verify/browser-hardening-*/
+# Packaged startup smoke creates isolated H2, auth and workspace runtime state.
+.verify/isolated-startup-*/
 .verify/java-probe/cp.txt
 .verify/java-probe/cp-common.txt
 mini-agent-common/cp-common.txt
@@ -126,6 +131,9 @@ mini-agent-common/cp-common.txt
 #   _edbg / _vb2 ...     打包后实例的调试用户目录（换掉单实例锁作用域用）
 # 共同点是"随时可删、删了重跑会再生成"。按前缀忽略，免得每加一个测试目录就回来改一次。
 .verify/_*/
+# Isolated autonomous acceptance runtime state and container evidence.
+.verify/autonomous-*/
+.verify/sandbox-tools-*/
 
 # 可发布的模型物料归档（scripts/pack-models.mjs 的产出，int8 约 196MB）。
 # 它的去处是 release asset，供四个平台 CI 下载，不进版本库。

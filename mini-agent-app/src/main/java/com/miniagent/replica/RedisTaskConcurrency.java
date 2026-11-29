@@ -5,6 +5,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.List;
@@ -20,6 +22,9 @@ import java.util.concurrent.atomic.AtomicLong;
 @Component
 @ConditionalOnProperty(name = "agent.replica.mode", havingValue = "redis")
 public class RedisTaskConcurrency {
+
+    private static final Logger log = LoggerFactory.getLogger(RedisTaskConcurrency.class);
+    public enum SessionLeaseState { PRESENT, ABSENT, UNKNOWN }
 
     @Autowired
     private StringRedisTemplate redis;
@@ -215,6 +220,22 @@ public class RedisTaskConcurrency {
                 && !sessionId.isBlank()
                 && Boolean.TRUE.equals(redis.hasKey(
                         ReplicaLockKeys.sessionRunKey(sessionId)));
+    }
+
+    /** Absence is authority to recover a run; a failed or null Redis reply never proves absence. */
+    public SessionLeaseState inspectSessionLease(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return SessionLeaseState.UNKNOWN;
+        try {
+            Boolean present = redis.hasKey(ReplicaLockKeys.sessionRunKey(sessionId));
+            if (present == null) {
+                log.warn("Cannot determine task-run lease state session={}: Redis returned no result", sessionId);
+                return SessionLeaseState.UNKNOWN;
+            }
+            return present ? SessionLeaseState.PRESENT : SessionLeaseState.ABSENT;
+        } catch (RuntimeException unavailable) {
+            log.warn("Cannot determine task-run lease state session={}", sessionId, unavailable);
+            return SessionLeaseState.UNKNOWN;
+        }
     }
 
     /**

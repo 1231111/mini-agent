@@ -8,6 +8,31 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class RecoveryPlanContractTest {
+    @Test
+    void rejectsAlteredCompletedReceiptAndReopenedSuccessfulNode() {
+        TaskNode completed = node("done", "already verified", List.of(), List.of("facts"),
+                TaskNodeStatus.SUCCESS, DoneWhen.validation("original criterion")).withOutput("real receipt");
+        TaskNode failed = node("work", "finish report", List.of("done"), List.of("report"),
+                TaskNodeStatus.FAILED, DoneWhen.validation("report supported"));
+        StateSnapshot before = snapshot(new TaskGraph(List.of(completed, failed)));
+        assertThat(RecoveryPlanContract.validate(before, new TaskGraph(List.of(
+                completed.withOutput("model invented success"), failed))).summary()).contains("已完成节点");
+        assertThat(RecoveryPlanContract.validate(before, new TaskGraph(List.of(
+                completed.withStatus(TaskNodeStatus.PENDING), failed))).valid()).isFalse();
+        TaskNode duplicate = node("new_done", "regenerate", List.of(), List.of("facts"),
+                TaskNodeStatus.PENDING, DoneWhen.note());
+        assertThat(RecoveryPlanContract.validate(before, new TaskGraph(List.of(completed, duplicate, failed)))
+                .summary()).contains("重复生成");
+    }
+
+    @Test
+    void candidateCannotDeclareAnUnfinishedObligationAlreadySuccessful() {
+        TaskNode failed = node("work", "unfinished", List.of(), List.of("report"),
+                TaskNodeStatus.FAILED, DoneWhen.validation("must be validated"));
+        assertThat(RecoveryPlanContract.validate(snapshot(new TaskGraph(List.of(failed))),
+                new TaskGraph(List.of(failed.withStatus(TaskNodeStatus.SUCCESS)))).summary())
+                .contains("直接声明为成功");
+    }
 
     @Test
     void keepsOriginalCausalChainThroughNewIntermediateNodeAndMergedSuccess() {
