@@ -304,7 +304,8 @@ public class AgentChatApplicationService {
                             && (node.status() != com.miniagent.agent.planner.TaskNodeStatus.RUNNING
                                 || !currentDispatch || !dispatch.bindsNode(node.id())))) return false;
             var root = conversationWorkspaceService.requirePinnedRoot(goal.sessionId(), goal.userId(), goal.workspaceRoot());
-            var live = workspaceRepairPermissions.get(goal.sessionId());
+            var live = workspaceRepairPermissions.get(goal.sessionId(),
+                    new OwnerContext(owner.getId(), String.valueOf(owner.getTenantId())));
             return com.miniagent.agent.planner.WorkspaceRepairAuthority.validRuntime(grant, goal.userId(), goal.tenantId(),
                     goal.sessionId(), active.sessionId(), goal.executionId(), goal.taskId(), goal.roundId(), root,
                     live.mode(), live.confirmPolicy(), live.planApproved(), System.currentTimeMillis());

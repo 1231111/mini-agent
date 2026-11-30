@@ -135,13 +135,13 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
 
     @Override public Optional<ActionJournalEntry> latest(ActionJournalKey key) { return Optional.ofNullable(latest.get(key)); }
     @Override public List<ActionJournalEntry> unresolved() {
-        return latest.values().stream().filter(e -> e.status() == ActionExecutionStatus.UNKNOWN)
+        return latest.values().stream().filter(FileActionJournal::isUnresolved)
                 .sorted(Comparator.comparingLong(ActionJournalEntry::timestampEpochMillis)).toList();
     }
 
     @Override public List<ActionJournalEntry> unresolved(int limit) {
         int bounded = Math.max(1, Math.min(500, limit));
-        return latest.values().stream().filter(e -> e.status() == ActionExecutionStatus.UNKNOWN)
+        return latest.values().stream().filter(FileActionJournal::isUnresolved)
                 .sorted(Comparator.comparingLong(ActionJournalEntry::timestampEpochMillis))
                 .limit(bounded).toList();
     }
@@ -149,9 +149,13 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
     @Override public List<ActionJournalEntry> unresolved(int limit, int offset) {
         int boundedLimit = Math.max(1, Math.min(500, limit));
         int boundedOffset = Math.max(0, Math.min(1_000_000, offset));
-        return latest.values().stream().filter(e -> e.status() == ActionExecutionStatus.UNKNOWN)
+        return latest.values().stream().filter(FileActionJournal::isUnresolved)
                 .sorted(Comparator.comparingLong(ActionJournalEntry::timestampEpochMillis))
                 .skip(boundedOffset).limit(boundedLimit).toList();
+    }
+
+    private static boolean isUnresolved(ActionJournalEntry entry) {
+        return entry.status() == ActionExecutionStatus.RUNNING || entry.status() == ActionExecutionStatus.UNKNOWN;
     }
 
     private void requireOpen() {

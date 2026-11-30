@@ -2,6 +2,8 @@ package com.miniagent.agent.permission;
 
 import java.util.Objects;
 import java.util.Optional;
+import com.miniagent.agent.delegate.SubagentContext;
+import com.miniagent.agent.tool.WorkspaceContext;
 
 /**
  * 权限上下文：主会话实时读 {@link SessionPermissionStore}；子 Agent 可用 {@link #force} 覆盖。
@@ -64,7 +66,7 @@ public final class PermissionContext {
         if (forced != null) {
             return forced;
         }
-        String sid = SESSION.get();
+        String sid = authoritySession();
         if (sid == null || STORE == null) {
             return PermissionMode.DEFAULT;
         }
@@ -76,7 +78,7 @@ public final class PermissionContext {
         if (forced != null) {
             return forced;
         }
-        String sid = SESSION.get();
+        String sid = authoritySession();
         if (sid == null || STORE == null) {
             return true;
         }
@@ -88,7 +90,7 @@ public final class PermissionContext {
         if (forced != null) {
             return forced;
         }
-        String sid = SESSION.get();
+        String sid = authoritySession();
         if (sid == null || STORE == null) {
             return ConfirmPolicy.DANGEROUS;
         }
@@ -97,6 +99,13 @@ public final class PermissionContext {
 
     public static boolean isForced() {
         return Objects.nonNull(FORCE_MODE.get());
+    }
+
+    private static String authoritySession() {
+        if (!SubagentContext.isActive()) return SESSION.get();
+        String root = WorkspaceContext.getOperationRootSession();
+        if (root == null || root.isBlank()) throw new IllegalStateException("SUBAGENT_ROOT_AUTHORITY_REQUIRED");
+        return root;
     }
 
     public static void clear() {

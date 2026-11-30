@@ -202,7 +202,8 @@ class ToolPipelineSandboxCodeValidationTest {
         invoke(pipeline(List.of()), COMMAND, 1);
         assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
         ToolExecutionGuards failingBoundary = new ToolExecutionGuards(registry, new AgentToolsProperties()) {
-            @Override public <T> T executeGuarded(String name, String arguments, String session,
+            @Override public <T> T executeGuarded(com.miniagent.agent.tool.ToolDescriptor descriptor,
+                                                  String arguments, String session, ToolInvocationBudget budget,
                                                   java.util.concurrent.Callable<T> operation) {
                 throw new IllegalStateException("simulated execution boundary exception");
             }

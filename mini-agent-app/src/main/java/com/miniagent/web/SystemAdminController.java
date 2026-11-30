@@ -3,6 +3,7 @@ package com.miniagent.web;
 import com.miniagent.common.ApiResponse;
 import com.miniagent.agent.execution.ActionJournal;
 import com.miniagent.agent.execution.ActionJournalEntry;
+import com.miniagent.agent.execution.ActionJournalEvent;
 import com.miniagent.agent.execution.ActionExecutionStatus;
 import com.miniagent.web.dto.resp.RevokedSessionsDTO;
 import com.miniagent.config.security.CurrentUser;
@@ -107,7 +108,22 @@ public class SystemAdminController {
                 .map(UnresolvedActionView::of).toList());
     }
 
-    /** Explicitly reconcile a durable UNKNOWN/RUNNING receipt; never executes it. */
+    /** Read-only, bounded history for an opaque action receipt; /api/admin is SYSTEM_ADMIN-only. */
+    @GetMapping("/action-journal/receipts/{receiptId}/history")
+    public ApiResponse<?> actionHistory(@PathVariable String receiptId,
+                                        @RequestParam(defaultValue = "100") int limit,
+                                        @RequestParam(defaultValue = "0") int offset) {
+        if (receiptId == null || !receiptId.matches("(?i)[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("invalid action receipt id");
+        }
+        String normalizedReceiptId = receiptId.toLowerCase(java.util.Locale.ROOT);
+        int boundedLimit = Math.max(1, Math.min(ActionJournal.MAX_HISTORY_PAGE_SIZE, limit));
+        int boundedOffset = Math.max(0, Math.min(ActionJournal.MAX_HISTORY_OFFSET, offset));
+        return ApiResponse.ok(actionJournal.history(normalizedReceiptId, boundedLimit, boundedOffset).stream()
+                .map(ActionJournalEventView::of).toList());
+    }
+
+    /** Reconciliation requires independently verified worker termination; currently fails closed. */
     @PostMapping(value = "/action-journal/unresolved/{receiptId}:reconcile",
             consumes = MediaType.APPLICATION_JSON_VALUE)
     public ApiResponse<?> reconcileAction(@PathVariable String receiptId,
@@ -178,6 +194,17 @@ public class SystemAdminController {
             } catch (java.security.NoSuchAlgorithmException impossible) {
                 throw new IllegalStateException("SHA-256 unavailable", impossible);
             }
+        }
+    }
+
+    public record ActionJournalEventView(long eventId, String receiptId, int attempt,
+                                         String fromStatus, String toStatus, String source,
+                                         String errorCode, String resultDigest,
+                                         long timestampEpochMillis) {
+        static ActionJournalEventView of(ActionJournalEvent event) {
+            return new ActionJournalEventView(event.eventId(), event.receiptId(), event.attempt(),
+                    event.fromStatus() == null ? null : event.fromStatus().name(), event.toStatus().name(),
+                    event.source().name(), event.errorCode(), event.resultDigest(), event.timestampEpochMillis());
         }
     }
 }

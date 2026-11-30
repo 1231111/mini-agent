@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.miniagent.agent.browser.BrowserService;
 import com.miniagent.agent.browser.BrowserSessionIdentity;
 import com.miniagent.agent.browser.BrowserUploadFiles;
+import com.miniagent.agent.effect.EffectContract;
+import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.common.context.OwnerContext;
 import com.miniagent.common.io.AtomicFiles;
 import com.miniagent.agent.skill.SkillStore;
@@ -438,7 +441,7 @@ public class BuiltinTools {
                         "当前 workspace 内的 PNG/JPEG 相对路径，不要传 workspace 外文件")),
                 this::inspectWorkspaceImage);
 
-        registry.register("write_file",
+        registry.registerPreparedEffect("write_file",
                 "写入文件内容。新建文件用本工具；修改已存在的文件请改用 edit_file，不要用本工具重写整个文件。\n"
                         + "路径写文件名即可，落在 workspace 根下，如 design.md。"
                         + "子任务隔离目录仅在子 Agent 覆盖 workspace 时使用。\n"
@@ -451,14 +454,7 @@ public class BuiltinTools {
                         + "【大文件必读】单轮输出有长度上限，超长文件（如完整的 3D 仿真 HTML、长代码）一次写不完会被截断。"
                         + "正确做法：第一次用 mode=\"overwrite\"（默认）写开头部分，之后多次用 mode=\"append\" 把剩余内容续写到同一文件，直到写完。不要试图一次塞进全部内容。"
                         + "【安全撤销】当前进程内 write_file/edit_file 的最近一次成功改动有会话级回滚记录；用户明确要求撤销时可用 undo_last_file_change。若文件之后被人工或其他程序改动，撤销会拒绝覆盖。",
-                WriteFileParams.class,
-                params -> {
-                    if (Objects.isNull(params.getContent())) {
-                        return "{\"error\":\"缺少 content 参数（或参数被截断）。大文件请分块写入：首次 mode=overwrite，后续 mode=append。\"}";
-                    }
-                    return writeFile(params.getPath(), params.getContent(),
-                            params.isAppendMode(), params.isForce());
-                });
+                WriteFileParams.class, this::prepareWriteFile);
 
         registry.registerStructured("list_files",
                 "有界列出工作区目录。目标必须是目录；传入文件路径时请用 read_file 读取文件内容。"
@@ -549,15 +545,11 @@ public class BuiltinTools {
                 });
 
         // edit_file：锚点替换，改已有文件只传 diff，不重发整文件。
-        registry.register("edit_file",
+        registry.registerPreparedEffect("edit_file",
                 "精确编辑已有文件：把 oldString 替换为 newString。修改已存在的文件用这个，不要用 write_file 重写整个文件。" +
                 "oldString 必须与文件中的原文逐字符一致（含缩进），且默认必须唯一匹配——不唯一时请在 oldString 里多带几行上下文。删除内容时 newString 传空字符串。"
                         + "当前进程内最近一次成功改动可在用户明确要求时通过 undo_last_file_change 安全撤销；后续外部修改会触发冲突保护。",
-                EditFileParams.class,
-                params -> editFile(params.getPath(), 
-                                 params.getOldString(), 
-                                 params.getNewString() != null ? params.getNewString() : "", 
-                                 params.isReplaceAllOrDefault()));
+                EditFileParams.class, this::prepareEditFile);
     }
 
     private static final int MAX_SEARCH_PATTERN_CHARS = 512;
@@ -672,6 +664,210 @@ public class BuiltinTools {
         int n = 0, idx = 0;
         while ((idx = haystack.indexOf(needle, idx)) != -1) { n++; idx += needle.length(); }
         return n;
+    }
+
+    private PreparedEffectAction prepareWriteFile(WriteFileParams params, EffectExecutionContext context) {
+        if (context.required()) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                "严格文件安全模式缺少受支持的句柄相对写入后端，已在写入前拒绝", false));
+        if (params == null || params.getContent() == null)
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT,
+                    "缺少 content 参数；大文件请分块写入", false));
+        Path target;
+        try { target = resolveWorkspacePath(params.getPath()).toAbsolutePath().normalize(); }
+        catch (RuntimeException invalid) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "写入路径不在授权工作区内", false));
+        }
+        if (!target.startsWith(context.workspace().root()))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "写入目标不在本次授权工作区内", false));
+
+        boolean append = params.isAppendMode();
+        boolean existed = Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (Files.isSymbolicLink(target) || (existed && !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "只允许观测普通文件，不跟随链接", false));
+        byte[] beforeBytes;
+        byte[] incoming = params.getContent().getBytes(StandardCharsets.UTF_8);
+        byte[] finalBytes;
+        try {
+            beforeBytes = existed ? readBoundedFile(target, MAX_EDIT_FILE_BYTES, "write_file prepare") : new byte[0];
+            if (!append && existed) {
+                String refusal = checkOverwriteAllowed(target, params.getPath(), params.isForce());
+                if (refusal != null) return PreparedEffectAction.reject(context.observer(), ToolResult.fromLegacy(refusal));
+                long existing = beforeBytes.length;
+                if (existing >= KEEP_LARGE_FILE_MIN_BYTES && incoming.length * 2L < existing)
+                    return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                            ToolErrorCode.CONFLICT, "拒绝用短文本覆盖已有大文件，请改写其他文件名或使用 append", false));
+            }
+            long resulting = append ? Math.addExact((long) beforeBytes.length, incoming.length) : incoming.length;
+            if (resulting > 8L * 1024 * 1024)
+                return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                        ToolErrorCode.CONFLICT, "文件结果超过安全回滚快照上限 8 MiB", false));
+            finalBytes = append ? concatenate(beforeBytes, incoming) : incoming.clone();
+        } catch (Exception failure) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "无法准备稳定的文件写入目标", false));
+        }
+        FileChangeLedger.Snapshot undo = fileChangeLedger == null ? null : fileChangeLedger.capture(target);
+        if (undo != null && !undo.accepted())
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(ToolErrorCode.CONFLICT, undo.error(), false));
+        if (fileChangeLedger != null && undo != null) {
+            String conflict = fileChangeLedger.verifyUnchanged(undo, beforeBytes);
+            if (conflict != null) {
+                fileChangeLedger.cancel(undo);
+                return PreparedEffectAction.reject(context.observer(), ToolResult.failure(ToolErrorCode.CONFLICT, conflict, false));
+            }
+        }
+        EffectContract contract;
+        try {
+            String relative = context.workspace().root().relativize(target).toString().replace('\\', '/');
+            contract = new EffectContract(context.workspace(), relative, true, sha256FileBytes(finalBytes),
+                    EffectContract.newObservationNonce());
+        } catch (Exception invalid) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "无法为文件目标建立受控观测契约", false));
+        }
+        EffectObserver.Snapshot before = context.observer().capture(contract);
+        if (context.required() && (context.observer().authority() != EffectObserver.Authority.AUTHORITATIVE
+                || !before.observed())) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "当前平台无法权威核验文件写入，强制文件观测模式已拒绝派发", false));
+        }
+        if (before.observed() && (before.exists() != existed
+                || (existed && !before.contentSha256().equals(sha256FileBytes(beforeBytes))))) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "文件在准备写入期间发生变化，请重新读取后重试", false));
+        }
+        final FileChangeLedger.Snapshot undoSnapshot = undo;
+        final byte[] stableBefore = beforeBytes.clone();
+        final byte[] stableAfter = finalBytes.clone();
+        return new PreparedEffectAction(contract, context.observer(), before, () -> {
+            try {
+                if (Files.isSymbolicLink(target)) throw new java.io.IOException("目标已替换为链接");
+                boolean currentExists = Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                byte[] current = currentExists ? readBoundedFile(target, MAX_EDIT_FILE_BYTES, "write_file dispatch") : new byte[0];
+                if (currentExists != existed || !java.security.MessageDigest.isEqual(current, stableBefore))
+                    return ToolResult.failure(ToolErrorCode.CONFLICT, "文件在授权后发生变化，已拒绝写入", false);
+                if (!Files.isDirectory(target.getParent())) {
+                    if (context.required()) return ToolResult.failure(ToolErrorCode.CONFLICT,
+                            "强制观测模式要求目标父目录预先存在", false);
+                    Files.createDirectories(target.getParent());
+                }
+                AtomicFiles.write(target, out -> out.write(stableAfter));
+                if (fileChangeLedger != null && undoSnapshot != null) fileChangeLedger.record(undoSnapshot, stableAfter);
+                invalidateReadCache(params.getPath());
+                rememberWrite(target);
+                String mediaUrl = workspaceMediaUrl(target);
+                String raw = "{\"success\":true,\"mode\":\"" + (append ? "append" : "overwrite")
+                        + "\",\"path\":\"" + target.toString().replace("\\", "/")
+                        + "\",\"bytes_written\":" + incoming.length + ",\"total_bytes\":" + stableAfter.length
+                        + (mediaUrl == null ? "" : ",\"url\":\"" + mediaUrl + "\"") + "}";
+                return ToolResult.success(raw);
+            } catch (Exception failure) {
+                return ToolResult.unknown("文件写入结果无法确认，请核验实际文件状态", null);
+            }
+        }, null, () -> { if (fileChangeLedger != null) fileChangeLedger.cancel(undoSnapshot); });
+    }
+
+    private PreparedEffectAction prepareEditFile(EditFileParams params, EffectExecutionContext context) {
+        if (context.required()) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                "严格文件安全模式缺少受支持的句柄相对写入后端，已在编辑前拒绝", false));
+        if (params == null || StringUtils.isBlank(params.getPath()) || StringUtils.isBlank(params.getOldString()))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.INVALID_ARGUMENT, "path 与 old_string 为必填项", false));
+        Path target;
+        try { target = resolveSearchPath(params.getPath()).toAbsolutePath().normalize(); }
+        catch (RuntimeException invalid) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "编辑目标路径无效或未授权", false));
+        }
+        if (!target.startsWith(context.workspace().root()))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "编辑目标不在本次授权工作区内", false));
+        if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.NOT_FOUND, "编辑目标必须是工作区内的普通文件", false));
+        byte[] beforeBytes;
+        byte[] finalBytes;
+        int occurrences;
+        try {
+            beforeBytes = readBoundedFile(target, MAX_EDIT_FILE_BYTES, "edit_file prepare");
+            String content = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(beforeBytes)).toString();
+            occurrences = countOccurrences(content, params.getOldString());
+            if (occurrences == 0) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.NOT_FOUND, "未找到 old_string，请重新读取文件", false));
+            boolean replaceAll = params.isReplaceAllOrDefault();
+            if (occurrences > 1 && !replaceAll) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "old_string 匹配不唯一，请提供更具体的上下文", false));
+            String updated = replaceAll ? content.replace(params.getOldString(), Objects.requireNonNullElse(params.getNewString(), ""))
+                    : content.substring(0, content.indexOf(params.getOldString()))
+                        + Objects.requireNonNullElse(params.getNewString(), "")
+                        + content.substring(content.indexOf(params.getOldString()) + params.getOldString().length());
+            finalBytes = updated.getBytes(StandardCharsets.UTF_8);
+            if (finalBytes.length > 8L * 1024 * 1024) return PreparedEffectAction.reject(context.observer(),
+                    ToolResult.failure(ToolErrorCode.CONFLICT, "编辑结果超过安全回滚快照上限 8 MiB", false));
+        } catch (Exception invalid) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.INVALID_ARGUMENT, "无法准备有效 UTF-8 文件编辑", false));
+        }
+        FileChangeLedger.Snapshot undo = fileChangeLedger == null ? null : fileChangeLedger.capture(target);
+        if (undo != null && (!undo.accepted() || fileChangeLedger.verifyUnchanged(undo, beforeBytes) != null)) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(ToolErrorCode.CONFLICT,
+                    undo.accepted() ? "文件在编辑准备期间发生变化" : undo.error(), false));
+        }
+        String relative = context.workspace().root().relativize(target).toString().replace('\\', '/');
+        EffectContract contract = new EffectContract(context.workspace(), relative, true,
+                sha256FileBytes(finalBytes), EffectContract.newObservationNonce());
+        EffectObserver.Snapshot before = context.observer().capture(contract);
+        if (context.required() && (context.observer().authority() != EffectObserver.Authority.AUTHORITATIVE
+                || !before.observed())) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.DEPENDENCY_UNAVAILABLE, "当前平台无法权威核验文件编辑，强制观测模式已拒绝派发", false));
+        }
+        if (before.observed() && (!before.exists() || !before.contentSha256().equals(sha256FileBytes(beforeBytes)))) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "文件在编辑准备期间发生变化", false));
+        }
+        final byte[] stableBefore = beforeBytes.clone(), stableAfter = finalBytes.clone();
+        final FileChangeLedger.Snapshot undoSnapshot = undo;
+        final int replaced = params.isReplaceAllOrDefault() ? occurrences : 1;
+        return new PreparedEffectAction(contract, context.observer(), before, () -> {
+            try {
+                if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || !java.security.MessageDigest.isEqual(readBoundedFile(target, MAX_EDIT_FILE_BYTES, "edit_file dispatch"), stableBefore))
+                    return ToolResult.failure(ToolErrorCode.CONFLICT, "文件在授权后发生变化，已拒绝编辑", false);
+                AtomicFiles.write(target, out -> out.write(stableAfter));
+                if (fileChangeLedger != null && undoSnapshot != null) fileChangeLedger.record(undoSnapshot, stableAfter);
+                invalidateReadCache(params.getPath());
+                rememberWrite(target);
+                return ToolResult.success("{\"success\":true,\"path\":\"" + target.toString().replace("\\", "/")
+                        + "\",\"replaced\":" + replaced + "}");
+            } catch (Exception failure) {
+                return ToolResult.unknown("文件编辑结果无法确认，请核验实际文件状态", null);
+            }
+        }, null, () -> { if (fileChangeLedger != null) fileChangeLedger.cancel(undoSnapshot); });
+    }
+
+    private static byte[] concatenate(byte[] prefix, byte[] suffix) {
+        byte[] result = Arrays.copyOf(prefix, Math.addExact(prefix.length, suffix.length));
+        System.arraycopy(suffix, 0, result, prefix.length, suffix.length);
+        return result;
+    }
+
+    private static String sha256FileBytes(byte[] bytes) {
+        try { return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 
     private static final long MAX_EDIT_FILE_BYTES = 8L * 1024 * 1024;
@@ -2372,7 +2568,9 @@ public class BuiltinTools {
         try {
             String blocked = networkGuard.validateUrl(url);
             if (Objects.nonNull(blocked)) {
-                return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, blocked, false).legacyText();
+                return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                        "POST".equals(method) ? "HTTP POST destination rejected by network policy" : blocked,
+                        false).legacyText();
             }
             // 走 GuardedHttpClient：重定向每一跳都重新校验，响应体有硬上限，
             // 跨域自动剥离授权头。原先用静态 HTTP 客户端 + Redirect.NORMAL，
@@ -2384,21 +2582,21 @@ public class BuiltinTools {
                         ? "application/json; charset=utf-8" : contentType);
             }
             dispatchAttempted = true;
-            GuardedHttpClient.Response resp = guardedHttpClient.send(
-                    method, url, body, headers, Duration.ofSeconds(20), 2 * 1024 * 1024);
+            GuardedHttpClient.Response resp = "POST".equals(method)
+                    ? guardedHttpClient.sendWithoutRedirects(method, url, body, headers, Duration.ofSeconds(20), 2 * 1024 * 1024)
+                    : guardedHttpClient.send(method, url, body, headers, Duration.ofSeconds(20), 2 * 1024 * 1024);
             return HttpResponseReceipt.from(method, url, resp);
         } catch (Exception e) {
             if ("POST".equals(method) && dispatchAttempted) {
                 ObjectNode diagnostic = RESULT_JSON.createObjectNode();
                 diagnostic.put("kind", HttpResponseReceipt.POST_KIND);
-                diagnostic.put("requestedUrl", url);
                 diagnostic.put("dispatchAttempted", true);
-                diagnostic.put("errorType", e.getClass().getSimpleName());
                 return ToolResult.unknown("HTTP POST response unavailable after dispatch attempt; side effect outcome is unknown. "
-                        + "Verify the remote result before retrying: " + e.getMessage(), diagnostic.toString()).legacyText();
+                        + "Verify the remote result before retrying.", diagnostic.toString()).legacyText();
             }
             return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED,
-                    "HTTP " + method + " 失败: " + e.getMessage(), false).legacyText();
+                    "POST".equals(method) ? "HTTP POST request could not be prepared"
+                            : "HTTP " + method + " 失败: " + e.getMessage(), false).legacyText();
         }
     }
 

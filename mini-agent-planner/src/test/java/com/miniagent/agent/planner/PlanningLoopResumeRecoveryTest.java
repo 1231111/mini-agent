@@ -327,12 +327,13 @@ class PlanningLoopResumeRecoveryTest {
         when(lock.renewSessionLock(sessionId, "fence")).thenReturn(true);
         PlannerProperties properties = new PlannerProperties();
         properties.setMaxRecoveries(3);
+        RecoveryEngineTestSupport.configureDiagnoses(recovery, stateStore, properties);
         PlanningLoop loop = new PlanningLoop(properties, compiler, validator, stateStore,
                 new GraphScheduler(properties), mock(ToolRouter.class), mock(StepEvaluator.class),
                 recovery, mock(TodoStateProjector.class), mock(NodeExecutor.class),
                 new PlannerMetrics(), lock, mock(ToolSuccessStats.class));
 
-        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(mock(ChatModel.class), "", "继续", null,
+        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(FailureRecoveryTestChatModel.replanning(), "", "继续", null,
                 List.of(), TaskPlan.of(originalGoal.objective()), sessionId, "fence", executionId,
                 null, PlanningRoute.resume("state", "RESUME_CURRENT_GRAPH"));
 

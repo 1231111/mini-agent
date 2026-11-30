@@ -20,6 +20,10 @@ class ToolPipelineRiskPolicyTest {
             ExecutionControl controls = mock(ExecutionControl.class);
             when(controls.beforeTool(anyString())).thenReturn(ExecutionControl.StopReason.NONE);
             ToolRegistry registry = mock(ToolRegistry.class);
+            ToolRegistry.Registration registration = mock(ToolRegistry.Registration.class);
+            when(registration.identity()).thenReturn(new com.miniagent.agent.tool.RegistrationIdentity(
+                    java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString()));
+            when(registry.capture(tool)).thenReturn(registration);
             ToolPipeline pipeline = new ToolPipeline(controls, new ToolHookChain(List.of()), store,
                     mock(ActionJournal.class), mock(ToolExecutionGuards.class), registry,
                     new ExecPolicyService("allow", "", store));
@@ -27,7 +31,8 @@ class ToolPipelineRiskPolicyTest {
             var invocation = pipeline.invoke(ToolRequest.of(RunScope.capture().withSession("session"),
                     tool, "{\"operation\":\"send\"}", 1, "run"));
             assertThat(invocation.outcome()).as(tool).isEqualTo(ToolInvocation.Outcome.PERMISSION_ASK);
-            verifyNoInteractions(registry);
+            verify(registry).capture(tool);
+            verifyNoMoreInteractions(registry);
         }
     }
 
@@ -43,6 +48,7 @@ class ToolPipelineRiskPolicyTest {
         var invocation = pipeline.invoke(ToolRequest.of(RunScope.capture().withSession("session"),
                 "exec_command", "{\"command\":\"echo test\"}", 1, "run"));
         assertThat(invocation.outcome()).isEqualTo(ToolInvocation.Outcome.POLICY_DENIED);
-        verifyNoInteractions(registry);
+        verify(registry).capture("exec_command");
+        verifyNoMoreInteractions(registry);
     }
 }

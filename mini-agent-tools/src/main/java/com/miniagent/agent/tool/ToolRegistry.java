@@ -1,8 +1,12 @@
 package com.miniagent.agent.tool;
 
+import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.PreparedToolExecution;
+
 import lombok.extern.slf4j.Slf4j;
-import com.miniagent.common.SecurityUtils;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 
 import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
@@ -21,26 +25,77 @@ import org.apache.commons.lang3.StringUtils;
 @Component
 public class ToolRegistry {
 
-    private final Map<String, Tool> tools = new ConcurrentHashMap<>();
-    /** ToolSpecification 缓存：避免每次 getSpecifications 重建 schema */
-    private final Map<String, ToolSpecification> specCache = new ConcurrentHashMap<>();
+    private final boolean strictResourceBoundary;
+    private final String instanceId = UUID.randomUUID().toString();
+
+    public ToolRegistry() { this(false); }
+
+    @Autowired
+    public ToolRegistry(@Value("${agent.effects.file-verification-required:false}") boolean strictResourceBoundary) {
+        this.strictResourceBoundary = strictResourceBoundary;
+    }
+
+    public boolean allowsExternalProcessStart() { return !strictResourceBoundary; }
+
+    private boolean allowed(Tool tool) {
+        // A capability supplied by a public registration caller is not an audit credential.
+        // Strict mode remains fail-closed until trusted registration has an enforceable boundary.
+        return !strictResourceBoundary;
+    }
+
+    public static final class Registration {
+        private final ToolRegistry registry;
+        private final Tool tool;
+        private final ToolDescriptor descriptor;
+        private final ToolSpecification specification;
+        private final RegistrationIdentity identity;
+        private Registration(ToolRegistry registry, Tool tool, ToolDescriptor descriptor, ToolSpecification specification) {
+            this.registry = registry; this.tool = tool; this.descriptor = descriptor; this.specification = specification;
+            this.identity = new RegistrationIdentity(registry.instanceId, UUID.randomUUID().toString());
+        }
+        public ToolDescriptor descriptor() { return descriptor; }
+        public RegistrationIdentity identity() { return identity; }
+    }
+
+    public Registration capture(String name) {
+        return tools.get(name);
+    }
+
+    private Tool registeredTool(Registration registration) {
+        if (registration == null || registration.registry != this)
+            throw new IllegalArgumentException("invalid tool registration");
+        return registration.tool;
+    }
+
+    private final Map<String, Registration> tools = new ConcurrentHashMap<>();
+
+    /** Admission and revocation linearize on the generation; admitted calls may finish. */
+    private void admit(Registration registration) {
+        registeredTool(registration);
+        synchronized (registration) {
+            if (tools.get(registration.tool.getName()) != registration)
+                throw new IllegalStateException("TOOL_REGISTRATION_REVOKED");
+        }
+    }
 
     /**
      * 注册一个工具
      */
-    public void register(Tool tool) {
+    public Registration register(Tool tool) {
         Objects.requireNonNull(tool, "tool");
+        tool = tool.frozenCopy();
         if (StringUtils.isBlank(tool.getName())) {
             throw new IllegalArgumentException("工具名称不能为空");
         }
-        tool.descriptor();
+        ToolDescriptor descriptor = tool.descriptor();
         ToolSpecification specification = toSpecification(tool);
-        Tool previous = tools.putIfAbsent(tool.getName(), tool);
+        Registration registration = new Registration(this, tool, descriptor, specification);
+        Registration previous = tools.putIfAbsent(tool.getName(), registration);
         if (previous != null) {
             throw new IllegalStateException("工具重复注册: " + tool.getName());
         }
-        specCache.put(tool.getName(), specification);
         log.debug("注册工具: {} - {}", tool.getName(), tool.getDescription());
+        return registration;
     }
 
     /** 注销工具（MCP 热插拔 / 关闭时清理） */
@@ -48,17 +103,24 @@ public class ToolRegistry {
         if (StringUtils.isBlank(name)) {
             return;
         }
-        tools.remove(name);
-        specCache.remove(name);
+        Registration registration = tools.get(name);
+        if (registration != null) unregister(registration);
         log.debug("注销工具: {}", name);
+    }
+
+    /** Revoke exactly this generation; never remove a later registration with the same name. */
+    public boolean unregister(Registration registration) {
+        Tool tool = registeredTool(registration);
+        synchronized (registration) { return tools.remove(tool.getName(), registration); }
     }
 
     public void unregisterByPrefix(String prefix) {
         if (StringUtils.isBlank(prefix)) {
             return;
         }
-        List<String> names = tools.keySet().stream().filter(n -> n.startsWith(prefix)).toList();
-        names.forEach(this::unregister);
+        List<Registration> captured = tools.values().stream()
+                .filter(registration -> registration.tool.getName().startsWith(prefix)).toList();
+        captured.forEach(this::unregister);
     }
 
     /**
@@ -126,6 +188,140 @@ public class ToolRegistry {
                 .build());
     }
 
+    /** Register an exact prepared effect adapter; direct, unjournaled execution is denied. */
+    <T extends ToolParams> void registerPreparedEffect(
+            String name, String description, Class<T> paramsClass,
+            java.util.function.BiFunction<T, EffectExecutionContext, PreparedEffectAction> factory) {
+        Objects.requireNonNull(factory, "factory");
+        Map<String, Object> schema = ToolParams.generateSchema(paramsClass);
+        register(Tool.builder()
+                .name(name)
+                .description(description)
+                .parameters(schema)
+                .sideEffect(ToolConcurrencyPolicy.sideEffectOf(name))
+                .idempotent(ToolConcurrencyPolicy.isIdempotent(name))
+                .streamPrefetchSafe(false)
+                .executionProfile(ToolConcurrencyPolicy.profileOf(name))
+                .preparedEffectActionFactory((raw, context) -> {
+                    ToolArgumentValidator.ValidationResult validation = ToolArgumentValidator.validate(schema, raw);
+                    if (!validation.valid()) throw new IllegalArgumentException(validation.error().message());
+                    return factory.apply(ToolParams.fromJson(raw, paramsClass), context);
+                })
+                .resultHandler(raw -> ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                        "该副作用工具必须通过带持久回执的受控执行管道派发", false))
+                .build());
+    }
+
+    public PreparedHandle prepareEffect(String toolName, String argumentsJson,
+                                        EffectExecutionContext context) throws Exception {
+        Registration registration = capture(toolName);
+        if (registration == null) throw new IllegalArgumentException("unknown prepared effect tool");
+        return prepareEffect(registration, argumentsJson, context);
+    }
+
+    public PreparedHandle prepareEffect(Registration registration, String argumentsJson,
+                                        EffectExecutionContext context) throws Exception {
+        Tool tool = registeredTool(registration);
+        if (!allowed(tool)) throw new SecurityException("tool resource capability is not authorized");
+        admit(registration);
+        PreparedEffectActionFactory factory = tool.getPreparedEffectActionFactory();
+        if (factory == null) return null;
+        PreparedEffectAction action = Objects.requireNonNull(factory.prepare(argumentsJson,
+                Objects.requireNonNull(context, "context")), "prepared action");
+        return new PreparedHandle(this, registration, action, context);
+    }
+
+    public boolean hasPreparedEffect(String toolName) {
+        Registration registration = tools.get(toolName);
+        return registration != null && registration.tool.getPreparedEffectActionFactory() != null;
+    }
+
+    public boolean hasPreparedEffect(Registration registration) {
+        return registeredTool(registration).getPreparedEffectActionFactory() != null;
+    }
+
+    public void commitPrepared(PreparedHandle handle) throws Exception {
+        Objects.requireNonNull(handle, "handle");
+        synchronized (handle) {
+            if (handle.registry != this || handle.state != PreparedState.PREPARED || handle.action.rejected()
+                    || !allowed(handle.registration.tool)) throw new IllegalStateException("PREPARED_EFFECT_HANDLE_INVALID");
+            handle.state = PreparedState.COMMITTING;
+        }
+        try {
+            admit(handle.registration);
+            handle.context.preObservationCommitter().commit(handle.action.contract(), handle.action.before());
+            synchronized (handle) { handle.state = PreparedState.COMMITTED; }
+        } catch (Exception | Error failure) {
+            synchronized (handle) { handle.state = PreparedState.FAILED; }
+            throw failure;
+        }
+    }
+
+    public PreparedToolExecution executePrepared(PreparedHandle handle) throws Exception {
+        try {
+            admit(handle.registration);
+        } catch (RuntimeException revoked) {
+            discardPrepared(handle);
+            throw revoked;
+        }
+        PreparedEffectAction action = consume(handle, true);
+        if (action.rejected()) throw new IllegalArgumentException("rejected action cannot be dispatched");
+        ToolResult result;
+        try {
+            result = Objects.requireNonNullElseGet(action.dispatch(),
+                    () -> ToolResult.unknown("准备动作未返回结果", null));
+        } catch (Exception uncertain) {
+            result = ToolResult.unknown("文件副作用已派发但执行回执未知", null);
+        } finally { action.discard(); }
+        var after = action.observer().capture(action.contract());
+        var observation = action.observer().classify(action.contract(), action.before(), after);
+        if (!result.isSuccess() && observation.outcome() == com.miniagent.agent.effect.EffectObserver.Outcome.APPLIED) {
+            observation = new com.miniagent.agent.effect.EffectObserver.EffectObservation(
+                    com.miniagent.agent.effect.EffectObserver.Outcome.INDETERMINATE,
+                    observation.authority(), action.before(), after, "RESULT_UNCONFIRMED");
+        }
+        return new PreparedToolExecution(result, action.contract(), action.observer(),
+                action.before(), after, observation);
+    }
+
+    /** A registry-bound one-shot handle exposes observation metadata, never executable callbacks. */
+    private enum PreparedState { PREPARED, COMMITTING, COMMITTED, FAILED, CONSUMED }
+
+    public static final class PreparedHandle {
+        private final ToolRegistry registry;
+        private final Registration registration;
+        private final PreparedEffectAction action;
+        private final EffectExecutionContext context;
+        private PreparedState state = PreparedState.PREPARED;
+        private PreparedHandle(ToolRegistry registry, Registration registration, PreparedEffectAction action, EffectExecutionContext context) {
+            this.registry = registry;
+            this.registration = registration;
+            this.action = action;
+            this.context = context;
+        }
+        public boolean rejected() { return action.rejected(); }
+        public ToolResult rejectedBeforeDispatch() { return action.rejection(); }
+        public com.miniagent.agent.effect.EffectContract contract() { return action.contract(); }
+        public com.miniagent.agent.effect.EffectObserver.Snapshot before() { return action.before(); }
+    }
+
+    public void discardPrepared(PreparedHandle handle) {
+        PreparedEffectAction action = consume(handle, false);
+        action.discard();
+    }
+
+    private PreparedEffectAction consume(PreparedHandle handle, boolean dispatch) {
+        Objects.requireNonNull(handle, "handle");
+        synchronized (handle) {
+            if (handle.registry != this || handle.state == PreparedState.CONSUMED
+                    || handle.state == PreparedState.COMMITTING
+                    || (dispatch && (handle.state != PreparedState.COMMITTED || !allowed(handle.registration.tool))))
+                throw new IllegalStateException("PREPARED_EFFECT_HANDLE_INVALID_OR_CONSUMED");
+            handle.state = PreparedState.CONSUMED;
+            return handle.action;
+        }
+    }
+
     /**
      * 执行工具调用
      * @param toolName 工具名称
@@ -137,26 +333,33 @@ public class ToolRegistry {
     }
 
     public ToolResult executeResult(String toolName, String argumentsJson) {
-        Tool tool = tools.get(toolName);
-        if (Objects.isNull(tool)) {
+        Registration registration = capture(toolName);
+        if (registration == null) {
             return ToolResult.failure(ToolErrorCode.UNKNOWN_TOOL,
                     "未知工具: " + toolName + "。可用工具: " + availableToolNames(), false);
         }
-        // 延迟脱敏：只在 INFO 日志启用时执行正则替换
+        return executeResult(registration, argumentsJson);
+    }
+
+    public ToolResult executeResult(Registration registration, String argumentsJson) {
+        Tool tool = registeredTool(registration);
+        String toolName = tool.getName();
+        if (!allowed(tool)) return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                "工具资源能力未经严格模式审计，已拒绝执行", false);
+        try { admit(registration); }
+        catch (IllegalStateException revoked) {
+            return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "工具注册代次已撤销，请重新发起调用", false);
+        }
+        // Tool arguments can contain arbitrary private content, including
+        // nested or encoded credentials. Never log their raw contents.
         if (log.isInfoEnabled()) {
-            String safeArgs = redactSensitive(argumentsJson);
-            log.info("执行工具: {} 参数: {}", toolName,
-                    Objects.nonNull(safeArgs) && safeArgs.length() > 200
-                            ? safeArgs.substring(0, 200) + "..." : safeArgs);
+            log.info("执行工具: {} 参数字符数: {}", toolName,
+                    argumentsJson == null ? 0 : argumentsJson.length());
         }
         ToolResult result = tool.executeResult(argumentsJson);
         log.debug("工具执行完成: {} status={} errorCode={}",
                 toolName, result.status(), result.errorCode());
         return result;
-    }
-
-    private static String redactSensitive(String s) {
-        return SecurityUtils.redactSensitive(s);
     }
 
     /**
@@ -172,10 +375,11 @@ public class ToolRegistry {
      * 「终态未知」。</p>
      */
     public long timeoutSeconds(String toolName, String argumentsJson) {
-        Tool tool = tools.get(toolName);
-        if (Objects.isNull(tool)) {
+        Registration registration = tools.get(toolName);
+        if (registration == null) {
             return 60L;
         }
+        Tool tool = registration.tool;
         Function<String, Long> adaptive = tool.getAdaptiveTimeoutSeconds();
         if (Objects.nonNull(adaptive)) {
             try {
@@ -198,7 +402,7 @@ public class ToolRegistry {
      * 所以这里不能直接暴露哈希表的迭代序。
      */
     public List<ToolSpecification> getSpecifications() {
-        return stableOrder(specCache.values());
+        return stableOrder(tools.values().stream().map(registration -> registration.specification).toList());
     }
 
     public List<ToolSpecification> getSpecifications(Set<String> allowedToolNames) {
@@ -212,9 +416,9 @@ public class ToolRegistry {
         // 全工具面（含写文件+网页）时附带已注册 MCP，避免静态白名单漏掉 mcp__*
         List<ToolSpecification> result = new ArrayList<>();
         for (String name : names) {
-            ToolSpecification spec = specCache.get(name);
-            if (Objects.nonNull(spec)) {
-                result.add(spec);
+            Registration registration = tools.get(name);
+            if (registration != null) {
+                result.add(registration.specification);
             }
         }
         return stableOrder(result);
@@ -240,8 +444,8 @@ public class ToolRegistry {
     /**
      * 获取所有工具
      */
-    public Collection<Tool> getAllTools() {
-        return Collections.unmodifiableCollection(tools.values());
+    public Collection<ToolDescriptor> getAllTools() {
+        return tools.values().stream().map(Registration::descriptor).toList();
     }
 
     /**
@@ -252,8 +456,8 @@ public class ToolRegistry {
     }
 
     public Optional<ToolDescriptor> getDescriptor(String name) {
-        Tool tool = tools.get(name);
-        return tool == null ? Optional.empty() : Optional.of(tool.descriptor());
+        Registration registration = tools.get(name);
+        return registration == null ? Optional.empty() : Optional.of(registration.descriptor());
     }
 
     /**

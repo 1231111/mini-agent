@@ -42,12 +42,14 @@ public class McpToolBridge {
     // Frozen independently of mutable config and reconnect/refresh lifecycle.
     private final ConcurrentHashMap<String, OwnerContext> boundOwners = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<String>> namesByServer = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, ToolRegistry.Registration>> registrationsByServer = new LinkedHashMap<>();
     private final List<String> registeredNames = new ArrayList<>();
     private final McpReconnectBudget reconnectBudget = new McpReconnectBudget();
     private final java.util.Set<String> reconnectExhaustionLogged = ConcurrentHashMap.newKeySet();
 
     @EventListener(ApplicationReadyEvent.class)
-    public void connectAll() {
+    public synchronized void connectAll() {
+        if (!toolRegistry.allowsExternalProcessStart()) return;
         if (!properties.isEnabled()) {
             log.info("MCP 未启用（agent.mcp.enabled=false）");
             return;
@@ -72,6 +74,7 @@ public class McpToolBridge {
      */
     @Scheduled(fixedDelayString = "${agent.mcp.health-check-interval-ms:30000}")
     public synchronized void recoverUnhealthyServers() {
+        if (!toolRegistry.allowsExternalProcessStart()) return;
         if (!properties.isEnabled() || !properties.isAutoReconnectEnabled()) return;
         long now = System.currentTimeMillis();
         long windowMillis = Math.max(60, Math.min(86_400,
@@ -147,6 +150,8 @@ public class McpToolBridge {
 
     /** 刷新单个服务器：优先复用进程 listTools；失败则重启连接 */
     public synchronized Map<String, Object> refreshServer(String serverId) throws Exception {
+        if (!toolRegistry.allowsExternalProcessStart())
+            throw new SecurityException("strict resource boundary forbids MCP connections");
         if (StringUtils.isBlank(serverId)) {
             throw new IllegalArgumentException("serverId required");
         }
@@ -188,6 +193,8 @@ public class McpToolBridge {
     }
 
     private void connectServer(McpProperties.Server server, boolean force) throws Exception {
+        if (!toolRegistry.allowsExternalProcessStart())
+            throw new SecurityException("strict resource boundary forbids MCP connections");
         if (StringUtils.isBlank(server.getId())) {
             throw new IllegalArgumentException("server.id 必填");
         }
@@ -239,12 +246,14 @@ public class McpToolBridge {
         }
         requireExactToolAllowlist(cfg, tools);
         List<String> names = new ArrayList<>();
+        Map<String, ToolRegistry.Registration> registrations = registrationsByServer.computeIfAbsent(
+                serverId, ignored -> new LinkedHashMap<>());
         for (McpStdioClient.McpToolDef t : tools) {
             String regName = "mcp__" + sanitize(serverId) + "__" + sanitize(t.name());
             String desc = "[MCP:" + serverId + "] " + (Objects.isNull(t.description()) ? t.name() : t.description());
             Map<String, Object> params = Objects.isNull(t.parameters()) ? Map.of() : t.parameters();
             final String toolName = t.name();
-            toolRegistry.register(Tool.builder()
+            ToolRegistry.Registration registration = toolRegistry.register(Tool.builder()
                     .name(regName)
                     .description(desc)
                     .parameters(params)
@@ -253,8 +262,9 @@ public class McpToolBridge {
                     .cancellable(false)
                     .executionProfile(ToolConcurrencyPolicy.mcpExternalWriteProfile(
                             serverId, cfg.getRequestTimeoutSeconds()))
-                    .resultHandler(args -> invoke(serverId, toolName, args))
+                    .resultHandler(args -> invoke(serverId, toolName, args, client))
                     .build());
+            registrations.put(regName, registration);
             names.add(regName);
             registeredNames.add(regName);
             log.info("注册 MCP 工具: {}", regName);
@@ -291,20 +301,21 @@ public class McpToolBridge {
     }
 
     private void unregisterServerTools(String serverId) {
-        List<String> names = namesByServer.remove(serverId);
-        if (Objects.nonNull(names)) {
-            for (String n : names) {
-                toolRegistry.unregister(n);
-                registeredNames.remove(n);
-            }
-        } else {
-            String prefix = "mcp__" + sanitize(serverId) + "__";
-            toolRegistry.unregisterByPrefix(prefix);
-            registeredNames.removeIf(n -> n.startsWith(prefix));
+        namesByServer.remove(serverId);
+        Map<String, ToolRegistry.Registration> registrations = registrationsByServer.remove(serverId);
+        if (registrations != null) {
+            registrations.forEach((name, registration) -> {
+                toolRegistry.unregister(registration);
+                registeredNames.remove(name);
+            });
         }
     }
 
     private ToolResult invoke(String serverId, String toolName, String argsJson) {
+        return invoke(serverId, toolName, argsJson, clients.get(serverId));
+    }
+
+    private ToolResult invoke(String serverId, String toolName, String argsJson, McpStdioClient client) {
         McpProperties.Server configured = properties.getServers().stream()
                 .filter(server -> serverId.equals(server.getId())).findFirst().orElse(null);
         if (configured == null || !configured.hasOwnerBinding()
@@ -315,8 +326,10 @@ public class McpToolBridge {
             return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
                     "MCP 连接未绑定当前已认证用户；请配置匹配的 owner-tenant-id 和 owner-user-id，禁止共享其他用户的进程状态", false);
         }
-        McpStdioClient client = clients.get(serverId);
-        if (Objects.isNull(client)) {
+        if (!configured.getAllowedTools().contains(toolName)) {
+            return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, "MCP 工具不在当前白名单中", false);
+        }
+        if (client == null || clients.get(serverId) != client) {
             return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
                     String.format(MessageConstants.MCP_SERVER_NOT_CONNECTED, serverId), true);
         }
@@ -340,10 +353,8 @@ public class McpToolBridge {
     }
 
     @PreDestroy
-    public void shutdown() {
-        for (String name : List.copyOf(registeredNames)) {
-            toolRegistry.unregister(name);
-        }
+    public synchronized void shutdown() {
+        for (String serverId : List.copyOf(registrationsByServer.keySet())) unregisterServerTools(serverId);
         registeredNames.clear();
         namesByServer.clear();
         clients.values().forEach(McpStdioClient::close);

@@ -67,6 +67,38 @@ jobs:
       - name: Run client regressions and business acceptance contract fixtures
         run: node scripts/agent-eval/run-offline-checks.mjs
 
+  native-runtime-contracts:
+    name: JVM runtime contracts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Run JVM module tests on the native host
+        shell: pwsh
+        if: runner.os == 'Windows'
+        run: ./mvnw.cmd -B -ntp -pl mini-agent-app -am test
+      - name: Run JVM module tests on the native host
+        if: runner.os != 'Windows'
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp -pl mini-agent-app -am test
+      - name: Save native runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-runtime-contracts-${{ matrix.os }}
+          path: '**/target/surefire-reports/'
+          retention-days: 7
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -88,6 +120,15 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
     env:
       MINIAGENT_SCHEMA_TEST: 'true'
       SCHEMA_DB_URL: jdbc:mysql://127.0.0.1:3306/mini_agent_schema_test?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
@@ -97,6 +138,9 @@ jobs:
       SCHEMA_DB_ADMIN_URL: jdbc:mysql://127.0.0.1:3306/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       SCHEMA_DB_ADMIN_USERNAME: root
       SCHEMA_DB_ADMIN_PASSWORD: schema-test-root
+      MINIAGENT_REDIS_TEST: 'true'
+      SCHEMA_REDIS_TEST_HOST: 127.0.0.1
+      SCHEMA_REDIS_TEST_PORT: 6379
     steps:
       - uses: actions/checkout@v4
 
@@ -107,13 +151,40 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Set up Node.js for integration evidence checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Bind data integration evidence to this build
+        id: data-evidence
+        shell: bash
+        run: |
+          manifest="$RUNNER_TEMP/miniagent-data-manifest.json"
+          run_id="$(node scripts/verify-data-integration-reports.mjs --prepare --manifest "$manifest")"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+
       - name: Compile and test
         run: |
           chmod +x mvnw
-          ./mvnw -B -ntp verify
+          ./mvnw -B -ntp verify -Dminiagent.data-integration.run-id=${{ steps.data-evidence.outputs.run_id }}
 
       - name: Validate Flyway migration sequence
         run: bash scripts/verify-migrations.sh
+
+      - name: Require real MySQL and Redis integration execution
+        run: node scripts/verify-data-integration-reports.mjs --manifest "${{ steps.data-evidence.outputs.manifest }}"
+
+      - name: Save JVM and data integration diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-data-integration-results
+          path: |
+            **/target/surefire-reports/
+            ${{ steps.data-evidence.outputs.manifest }}
+          retention-days: 7
 
       - name: Scan tracked files for high-signal secrets
         shell: bash

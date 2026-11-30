@@ -86,25 +86,23 @@ class HttpResponseReceiptContractTest {
         return request("GET", status, finalUrl, body);
     }
 
-    @Test void postExplicitRejectionsCannotTriggerAutomaticReplayAndServerFailuresRemainUnknown() throws Exception {
-        for (int status : new int[]{302, 403, 404, 408, 429, 500, 503}) {
-            var result = ToolResult.fromLegacy(request("POST", status, REQUEST, "diagnostic body"));
-            assertThat(result.isSuccess()).as("HTTP POST %s", status).isFalse();
-            assertThat(result.status()).isEqualTo(status < 400 || status == 408 || status >= 500 ? ToolStatus.UNKNOWN : ToolStatus.FAILED);
+    @Test void everyPostTransportResponseRemainsUnknownWithoutExposingTheResponseBody() throws Exception {
+        for (int status : new int[]{200, 201, 202, 302, 403, 404, 408, 429, 500, 503}) {
+            String raw = request("POST", status, REQUEST, "private diagnostic body");
+            var result = ToolResult.fromLegacy(raw);
+            assertThat(result.status()).as("HTTP POST %s", status).isEqualTo(ToolStatus.UNKNOWN);
             assertThat(result.retriable()).isFalse();
             assertThat(result.data().path("statusCode").asInt()).isEqualTo(status);
-            assertThat(result.data().path("content").asText()).isEqualTo("diagnostic body");
+            assertThat(result.data().path("contentOmitted").asBoolean()).isTrue();
+            assertThat(raw).doesNotContain("private diagnostic body", REQUEST);
         }
-        var success = ToolResult.fromLegacy(request("POST", 201, "https://example.org/created", "{\"success\":false}"));
-        assertThat(success.isSuccess()).isTrue();
-        assertThat(success.data().path("content").asText()).isEqualTo("{\"success\":false}");
     }
 
     @Test void postTimeoutAfterDispatchAttemptIsUnknownAndMustBeReconciledBeforeRetry() throws Exception {
         BuiltinTools tools = new BuiltinTools();
         NetworkGuard guard = mock(NetworkGuard.class);
         GuardedHttpClient client = mock(GuardedHttpClient.class);
-        when(client.send(eq("POST"), eq(REQUEST), isNull(), anyMap(), any(Duration.class), anyInt()))
+        when(client.sendWithoutRedirects(eq("POST"), eq(REQUEST), isNull(), anyMap(), any(Duration.class), anyInt()))
                 .thenThrow(new java.net.http.HttpTimeoutException("response timed out"));
         ReflectionTestUtils.setField(tools, "networkGuard", guard);
         ReflectionTestUtils.setField(tools, "guardedHttpClient", client);
@@ -120,10 +118,16 @@ class HttpResponseReceiptContractTest {
         BuiltinTools tools = new BuiltinTools();
         NetworkGuard guard = mock(NetworkGuard.class);
         GuardedHttpClient client = mock(GuardedHttpClient.class);
-        when(client.send(eq(method), eq(REQUEST), isNull(), anyMap(), any(Duration.class), anyInt()))
-                .thenReturn(new GuardedHttpClient.Response(status, URI.create(finalUrl),
-                        HttpHeaders.of(Map.of("Content-Type", java.util.List.of("text/plain; charset=utf-8")), (a, b) -> true),
-                        body.getBytes(StandardCharsets.UTF_8)));
+        var response = new GuardedHttpClient.Response(status, URI.create(finalUrl),
+                HttpHeaders.of(Map.of("Content-Type", java.util.List.of("text/plain; charset=utf-8")), (a, b) -> true),
+                body.getBytes(StandardCharsets.UTF_8));
+        if ("POST".equals(method)) {
+            when(client.sendWithoutRedirects(eq(method), eq(REQUEST), isNull(), anyMap(), any(Duration.class), anyInt()))
+                    .thenReturn(response);
+        } else {
+            when(client.send(eq(method), eq(REQUEST), isNull(), anyMap(), any(Duration.class), anyInt()))
+                    .thenReturn(response);
+        }
         ReflectionTestUtils.setField(tools, "networkGuard", guard);
         ReflectionTestUtils.setField(tools, "guardedHttpClient", client);
         return ReflectionTestUtils.invokeMethod(tools, "httpSend", method, REQUEST, null, null);

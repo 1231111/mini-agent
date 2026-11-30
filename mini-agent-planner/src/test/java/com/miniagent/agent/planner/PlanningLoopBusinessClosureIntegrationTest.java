@@ -80,18 +80,19 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 .when(executor).continueNode(any(ChatModel.class), anyList(), anyString(), anyInt(),
                         any(TaskPlan.class), any());
 
-        PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"));
-        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(mock(ChatModel.class), "", "继续", null,
+        PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
+                mock(GoalCompiler.class), mock(RecoveryEngine.class), mock(PlanValidator.class), false);
+        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(FailureRecoveryTestChatModel.waitingForUser(), "", "继续", null,
                 List.of(), TaskPlan.of("核验业务事实"), sessionId, "fence", executionId, null,
                 PlanningRoute.resume("test", "RESUME_CURRENT_GRAPH"));
 
         StateSnapshot persisted = stateStore.get(sessionId).orElseThrow();
         TaskNode failed = persisted.graph().byId("research");
-        assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
-        assertThat(outcome.reason()).isEqualTo(AgentLoop.NO_PROGRESS);
+        assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.BLOCKED_ON_HUMAN);
+        assertThat(outcome.reason()).isEqualTo("RECOVERY_ANALYSIS_BLOCKED");
         assertThat(dispatches).hasValue(3); // two chunks' work, then a denied third dispatch
         assertThat(executedTools).hasValue(2);
-        assertThat(failed.status()).isEqualTo(TaskNodeStatus.FAILED);
+        assertThat(failed.status()).isEqualTo(TaskNodeStatus.AWAITING_CONFIRM);
         assertThat(failed.lastError()).contains("工具调用上限 2");
         assertThat(stateStore.events(sessionId)).filteredOn(event ->
                 event.type() == DomainEventType.NODE_TOOL_CALL_RESERVED)
@@ -126,7 +127,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
                         any(TaskPlan.class), any());
         GoalCompiler compiler = mock(GoalCompiler.class);
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"), compiler);
-        ChatModel chat = mock(ChatModel.class);
+        ChatModel chat = FailureRecoveryTestChatModel.replanning();
         TaskPlan taskPlan = TaskPlan.of("核验页面文件");
 
         PlanningLoop.RunOutcome first = loop.runWithOutcome(chat, "", "继续", null,
@@ -137,20 +138,15 @@ class PlanningLoopBusinessClosureIntegrationTest {
         assertThat(afterFirst.graph().byId("artifact").status()).isEqualTo(TaskNodeStatus.READY);
         assertThat(executedTools).hasValue(1);
 
-        TaskNode replacementNode = new TaskNode("artifact_focused", "核验目标页面文件是否满足要求",
+        TaskNode replacementNode = new TaskNode("artifact_focused", "搜索目标页面中的验收状态更新逻辑",
                 "research", List.of(), List.of(), List.of("deliverable.html"), TaskNodeStatus.PENDING,
-                90, DoneWhen.file("deliverable.html"), "", "", 0, "");
+                90, DoneWhen.file("deliverable.html"), "search_code", Map.of("pattern", "task-status"),
+                "", List.of(), "", 0, "");
         Goal goal = goal("核验页面文件");
         GoalCompiler.CompileResult replacement = new GoalCompiler.CompileResult(goal,
                 new TaskGraph(List.of(replacementNode)), false,
                 GoalCompiler.CompilationSource.MODEL, "", TaskIntent.fromGoal(goal));
         when(compiler.resolvePlannerChat(chat)).thenReturn(chat);
-        ChatResponse routeResponse = mock(ChatResponse.class);
-        when(routeResponse.aiMessage()).thenReturn(AiMessage.from("""
-                {"route":"dag","reason":"继续同一未完成任务","taskBoundary":"SAME",
-                 "dagAction":"RESUME_EXISTING","artifactDelivery":{"requested":false,"evidence":""}}
-                """));
-        when(chat.chat(any(ChatRequest.class))).thenReturn(routeResponse);
         when(compiler.compileWithCorrection(any(ChatModel.class), anyString(), any(TaskPlan.class),
                 anyString(), anyList(), any(TaskGraph.class))).thenReturn(replacement);
         properties.setMaxOuterRounds(0); // exercise recovery admission without executing the replacement node
@@ -162,7 +158,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 continuedRoute);
         StateSnapshot afterContinue = stateStore.get(sessionId).orElseThrow();
 
-        assertThat(continued.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
+        assertThat(continued.outcome()).as(continued.reason()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
         assertThat(afterContinue.planVersion()).isGreaterThan(afterFirst.planVersion());
         assertThat(afterContinue.graph().byId("artifact")).isNull();
         TaskNode revised = afterContinue.graph().nodes().stream()
@@ -208,9 +204,10 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 .withStatus(TaskNodeStatus.FAILED).withError("节点工具预算已耗尽"));
         spent = stateStore.commit(sessionId, spent.version(), spent.withGraph(failedGraph));
 
-        TaskNode replacementNode = new TaskNode("inspect_focused", "使用已确认路径提取关键逻辑", "research",
+        TaskNode replacementNode = new TaskNode("inspect_focused", "搜索已确认路径中的状态更新入口", "research",
                 List.of(), List.of(), List.of("game-logic"), TaskNodeStatus.PENDING,
-                90, DoneWhen.note(), "", "", 0, "");
+                90, DoneWhen.note(), "search_code", Map.of("pattern", "gameState"),
+                "", List.of(), "", 0, "");
         TaskNode replacementImplement = new TaskNode("implement_focused", "实现页面改造", "code",
                 List.of("inspect_focused"), List.of("game-logic"), List.of("page.html"),
                 TaskNodeStatus.PENDING, 70, DoneWhen.file("page.html"), "", "", 0, "");
@@ -231,12 +228,12 @@ class PlanningLoopBusinessClosureIntegrationTest {
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
                 compiler, recovery);
 
-        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(mock(ChatModel.class), "",
+        PlanningLoop.RunOutcome outcome = loop.runWithOutcome(FailureRecoveryTestChatModel.replanning(), "",
                 "继续完成页面改造", null, List.of(), TaskPlan.of(objective), sessionId,
                 "fence", executionId, null, PlanningRoute.resume("model", "RESUME_EXISTING"));
 
         StateSnapshot revised = stateStore.get(sessionId).orElseThrow();
-        assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
+        assertThat(outcome.outcome()).as(outcome.reason()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
         assertThat(revised.planVersion()).isGreaterThan(spent.planVersion());
         assertThat(revised.graph().byId("accepted")).isEqualTo(accepted);
         assertThat(revised.graph().byId("inspect")).isNull();
@@ -298,9 +295,10 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 .withStatus(TaskNodeStatus.FAILED).withError(denied.reason()));
         snapshot = stateStore.commit(sessionId, snapshot.version(), snapshot.withGraph(failed));
 
-        TaskNode replacementNode = new TaskNode("focused_acceptance", "基于既有游戏事实整理联机验收清单",
+        TaskNode replacementNode = new TaskNode("focused_acceptance", "搜索现有连接状态和同步处理的代码入口",
                 "research", List.of("game_facts"), List.of("game-state-facts"), List.of("acceptance-requirements"),
-                TaskNodeStatus.PENDING, 95, DoneWhen.note(), "", "", 0, "");
+                TaskNodeStatus.PENDING, 95, DoneWhen.note(), "search_code",
+                Map.of("pattern", "connectionState"), "", List.of(), "", 0, "");
         GoalCompiler.CompileResult replacement = new GoalCompiler.CompileResult(goal,
                 new TaskGraph(List.of(replacementNode)), false,
                 GoalCompiler.CompilationSource.MODEL, "", intent);
@@ -318,13 +316,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
         NodeExecutor executor = mock(NodeExecutor.class);
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
                 compiler, recovery);
-        ChatModel chat = mock(ChatModel.class);
-        ChatResponse routeResponse = mock(ChatResponse.class);
-        when(routeResponse.aiMessage()).thenReturn(AiMessage.from("""
-                {"route":"dag","reason":"继续同一未完成的联机改造","taskBoundary":"SAME",
-                 "dagAction":"RESUME_EXISTING","artifactDelivery":{"requested":false,"evidence":""}}
-                """));
-        when(chat.chat(any(ChatRequest.class))).thenReturn(routeResponse);
+        ChatModel chat = FailureRecoveryTestChatModel.replanning();
         TaskPlan taskPlan = TaskPlan.of(objective);
 
         PlanningRoute route = loop.selectRoute(chat, taskPlan, sessionId, "继续完成联机改造",
@@ -334,7 +326,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
 
         StateSnapshot revised = stateStore.get(sessionId).orElseThrow();
         assertThat(route.dagAction()).isEqualTo(PlanningRoute.DagAction.RESUME_EXISTING);
-        assertThat(outcome.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
+        assertThat(outcome.outcome()).as(outcome.reason()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
         assertThat(outcome.reason()).isNotEqualTo("TOOL_BUDGET_RECOVERY_EXHAUSTED");
         assertThat(revised.planVersion()).isGreaterThan(snapshot.planVersion());
         assertThat(revised.graph().byId("game_facts")).isEqualTo(accepted);
@@ -379,13 +371,15 @@ class PlanningLoopBusinessClosureIntegrationTest {
                         .withStatus(TaskNodeStatus.FAILED).withError("工具调用上限 1"))));
 
         TaskNode replacementOne = new TaskNode("acceptance_focused",
-                "基于已有事实整理验收清单", "research", List.of(), List.of(),
+                "搜索联机连接状态相关实现", "research", List.of(), List.of(),
                 List.of("acceptance-requirements"), TaskNodeStatus.PENDING, 90,
-                DoneWhen.note(), "", "", 0, "");
+                DoneWhen.note(), "search_code", Map.of("pattern", "connectionState"),
+                "", List.of(), "", 0, "");
         TaskNode replacementTwo = new TaskNode("acceptance_focused_v2",
-                "基于已有事实补齐验收清单", "research", List.of(), List.of(),
+                "按确认路径读取消息处理和同步边界", "research", List.of(), List.of(),
                 List.of("acceptance-requirements"), TaskNodeStatus.PENDING, 90,
-                DoneWhen.note(), "", "", 0, "");
+                DoneWhen.note(), "read_package", Map.of("path", "src"),
+                "", List.of(), "", 0, "");
         GoalCompiler compiler = mock(GoalCompiler.class);
         when(compiler.compileWithCorrection(any(ChatModel.class), anyString(), any(TaskPlan.class),
                 anyString(), anyList(), any(TaskGraph.class)))
@@ -408,12 +402,13 @@ class PlanningLoopBusinessClosureIntegrationTest {
         TaskPlan plan = TaskPlan.of(objective);
         PlanningRoute route = PlanningRoute.resume("model", "RESUME_EXISTING");
 
-        PlanningLoop.RunOutcome first = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        ChatModel recoveryChat = FailureRecoveryTestChatModel.replanning();
+        PlanningLoop.RunOutcome first = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), plan, sessionId, "fence", executionId, null, route);
         StateSnapshot afterFirst = stateStore.get(sessionId).orElseThrow();
         TaskNode firstReplacement = afterFirst.graph().nodes().stream()
                 .filter(node -> node.name().equals(replacementOne.name())).findFirst().orElseThrow();
-        assertThat(first.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
+        assertThat(first.outcome()).as(first.reason()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
         assertThat(firstReplacement.outputs()).isEqualTo(exhausted.outputs());
         assertThat(firstReplacement.doneWhen()).isEqualTo(exhausted.doneWhen());
         assertThat(afterFirst.execution()).containsEntry(
@@ -429,7 +424,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 replacementSpent.graph().replace(replacementSpent.graph().byId(firstReplacement.id())
                         .withStatus(TaskNodeStatus.FAILED).withError("工具调用上限 1"))));
 
-        PlanningLoop.RunOutcome second = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        PlanningLoop.RunOutcome second = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), plan, sessionId, "fence", executionId, null, route);
         StateSnapshot afterSecond = stateStore.get(sessionId).orElseThrow();
         assertThat(second.reason()).isNotEqualTo("NO_PROGRESS");
@@ -468,9 +463,10 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 spent.graph().byId("inspect").withStatus(TaskNodeStatus.FAILED)
                         .withError("节点工具预算已耗尽"))));
 
-        TaskNode replacementNode = new TaskNode("inspect_focused", "只读核验已有输入并提取关键事实",
+        TaskNode replacementNode = new TaskNode("inspect_focused", "通过符号检索定位输入中的状态逻辑",
                 "research", List.of(), List.of(), List.of("input-facts"), TaskNodeStatus.PENDING,
-                90, DoneWhen.note(), "", "", 0, "");
+                90, DoneWhen.note(), "search_code", Map.of("pattern", "state"),
+                "", List.of(), "", 0, "");
         GoalCompiler.CompileResult replacement = new GoalCompiler.CompileResult(goal,
                 new TaskGraph(List.of(replacementNode)), false,
                 GoalCompiler.CompilationSource.MODEL, "", intent);
@@ -491,11 +487,12 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 compiler, recovery);
         TaskPlan plan = TaskPlan.of(objective);
 
-        PlanningLoop.RunOutcome first = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        ChatModel recoveryChat = FailureRecoveryTestChatModel.replanning();
+        PlanningLoop.RunOutcome first = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), plan, sessionId, "fence", executionId, null,
                 PlanningRoute.resume("model", "RESUME_EXISTING"));
         StateSnapshot afterTransientFailure = stateStore.get(sessionId).orElseThrow();
-        PlanningLoop.RunOutcome second = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        PlanningLoop.RunOutcome second = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), plan, sessionId, "fence", executionId, null,
                 PlanningRoute.resume("model", "RESUME_EXISTING"));
 
@@ -503,7 +500,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
         assertThat(afterTransientFailure.planVersion()).isEqualTo(spent.planVersion());
         assertThat(afterTransientFailure.execution())
                 .containsEntry(PlannerStateStore.EXECUTION_TOOL_BUDGET_RECOVERY_ATTEMPTS_TOTAL, 1);
-        assertThat(second.outcome()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
+        assertThat(second.outcome()).as(second.reason()).isEqualTo(PlanningLoop.Outcome.UNFINISHED);
         assertThat(stateStore.get(sessionId).orElseThrow().planVersion()).isGreaterThan(spent.planVersion());
         assertThat(stateStore.get(sessionId).orElseThrow().graph().nodes()).singleElement().satisfies(node -> {
             assertThat(node.outputs()).isEqualTo(exhausted.outputs());
@@ -594,18 +591,19 @@ class PlanningLoopBusinessClosureIntegrationTest {
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
                 compiler, recovery, validator);
 
-        PlanningLoop.RunOutcome first = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        ChatModel recoveryChat = FailureRecoveryTestChatModel.replanning();
+        PlanningLoop.RunOutcome first = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), TaskPlan.of(objective), sessionId, "fence", executionId,
                 null, PlanningRoute.resume("model", "RESUME_EXISTING"));
         StateSnapshot afterRejectedReplan = stateStore.get(sessionId).orElseThrow();
         int compileCallsAfterFirstResume = org.mockito.Mockito.mockingDetails(compiler)
                 .getInvocations().size();
-        PlanningLoop.RunOutcome second = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        PlanningLoop.RunOutcome second = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), TaskPlan.of(objective), sessionId, "fence", executionId,
                 null, PlanningRoute.resume("model", "RESUME_EXISTING"));
         int compileCallsAfterSecondResume = org.mockito.Mockito.mockingDetails(compiler)
                 .getInvocations().size();
-        PlanningLoop.RunOutcome third = loop.runWithOutcome(mock(ChatModel.class), "", "继续",
+        PlanningLoop.RunOutcome third = loop.runWithOutcome(recoveryChat, "", "继续",
                 null, List.of(), TaskPlan.of(objective), sessionId, "fence", executionId,
                 null, PlanningRoute.resume("model", "RESUME_EXISTING"));
 
@@ -758,7 +756,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
                                              List<String> allowedTools,
                                              GoalCompiler compiler) {
         return planningLoop(properties, stateStore, executor, allowedTools, compiler,
-                mock(RecoveryEngine.class), mock(PlanValidator.class));
+                defaultRecoveryEngine(stateStore, properties), passingValidator());
     }
 
     private static PlanningLoop planningLoop(PlannerProperties properties,
@@ -768,7 +766,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
                                              GoalCompiler compiler,
                                              RecoveryEngine recovery) {
         return planningLoop(properties, stateStore, executor, allowedTools, compiler,
-                recovery, mock(PlanValidator.class));
+                recovery, passingValidator());
     }
 
     private static PlanningLoop planningLoop(PlannerProperties properties,
@@ -778,6 +776,18 @@ class PlanningLoopBusinessClosureIntegrationTest {
                                              GoalCompiler compiler,
                                              RecoveryEngine recovery,
                                              PlanValidator validator) {
+        return planningLoop(properties, stateStore, executor, allowedTools, compiler, recovery, validator, true);
+    }
+
+    private static PlanningLoop planningLoop(PlannerProperties properties,
+                                             PlannerStateStore stateStore,
+                                             NodeExecutor executor,
+                                             List<String> allowedTools,
+                                             GoalCompiler compiler,
+                                             RecoveryEngine recovery,
+                                             PlanValidator validator,
+                                             boolean configureDiagnosisResponses) {
+        if (configureDiagnosisResponses) RecoveryEngineTestSupport.configureDiagnoses(recovery, stateStore, properties);
         ToolRouter router = mock(ToolRouter.class);
         when(router.allowedFor(any(ActionProposal.class), any(TaskGraph.class), anyBoolean()))
                 .thenReturn(allowedTools);
@@ -788,6 +798,25 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 recovery, mock(TodoStateProjector.class), executor, new PlannerMetrics(), lock,
                 mock(ToolSuccessStats.class));
     }
+
+    private static RecoveryEngine defaultRecoveryEngine(PlannerStateStore stateStore,
+                                                        PlannerProperties properties) {
+        RecoveryEngine recovery = mock(RecoveryEngine.class);
+        when(recovery.classCount(any(StateSnapshot.class), any(FailureClass.class))).thenReturn(0);
+        when(recovery.classLimit(any(FailureClass.class))).thenReturn(2);
+        when(recovery.recover(anyString(), any(StateSnapshot.class), any(FailureDiagnosis.class)))
+                .thenReturn(java.util.Optional.empty());
+        RecoveryEngineTestSupport.configureDiagnoses(recovery, stateStore, properties);
+        return recovery;
+    }
+
+    private static PlanValidator passingValidator() {
+        PlanValidator validator = mock(PlanValidator.class);
+        when(validator.validate(any(TaskGraph.class), any(TaskPlan.class), any(Goal.class), any(TaskIntent.class)))
+                .thenReturn(new PlanValidationReport(List.of(), List.of()));
+        return validator;
+    }
+
 
     private static StateSnapshot initState(PlannerStateStore store, String sessionId, String executionId,
                                            String objective, TaskGraph graph, TaskIntent intent) {

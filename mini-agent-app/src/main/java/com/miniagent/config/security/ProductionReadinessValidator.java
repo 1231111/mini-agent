@@ -156,6 +156,10 @@ public class ProductionReadinessValidator {
         if (!environment.getProperty("agent.planner.source-evidence-required", Boolean.class, true)) {
             errors.add("research source evidence must be required in production");
         }
+        if (!environment.getProperty("agent.effects.file-verification-required", Boolean.class, false)) {
+            errors.add("durable file-effect observation must be required in production");
+        }
+        validateFileExecutionBoundary(errors);
         if (environment.getProperty("agent.tools.local-filesystem-access", Boolean.class, false)) {
             errors.add("host filesystem access must be disabled in production");
         }
@@ -207,6 +211,14 @@ public class ProductionReadinessValidator {
             throw new IllegalStateException("Production readiness validation failed: "
                     + String.join("; ", errors));
         }
+    }
+
+    static void validateFileExecutionBoundary(List<String> errors) {
+        // File-producing tools and public prepared callbacks do not yet share a
+        // non-bypassable capability boundary or a fenced writer. A strict flag
+        // alone therefore cannot establish the production security invariant.
+        errors.add("production file execution boundary unavailable: a non-bypassable capability dispatcher "
+                + "and fenced writer are required before production startup");
     }
 
     static void validateSandbox(Environment environment, List<String> errors) {

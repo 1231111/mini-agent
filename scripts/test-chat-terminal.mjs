@@ -234,6 +234,23 @@ const finalAnswer = '已生成虚拟仿真交互页面。\n\n[查看 HTML 文件
 
 {
     const h = createHarness();
+    const submitted = [];
+    h.context.fetch = async (url, options) => {
+        submitted.push({ url, body: JSON.parse(options.body) });
+        return { ok: true, status: 200, json: async () => ({ success: true }) };
+    };
+    await consume(h, [ask(), async () => { await h.context.alwaysAllowAskTool(); }, event('end', finalAnswer)]);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].body.action, 'grant_ask_and_always');
+    assert.equal(submitted[0].body.grantToken, 'test-token');
+    assert.equal(submitted[0].body.tool, 'exec_command');
+    assert.equal(h.bot.querySelector('.permission-request-status')?.textContent,
+        '已记录批准，执行前仍会核验工具和权限状态。');
+    console.log('PASS: standing approval and the waiting invocation use one token-bound request');
+}
+
+{
+    const h = createHarness();
     const answer = await consume(h, [
         ask(),
         async () => {
@@ -251,7 +268,7 @@ const finalAnswer = '已生成虚拟仿真交互页面。\n\n[查看 HTML 文件
     assert.equal(answer?.innerHTML, finalAnswer);
     assert.ok(answer.classList.contains('has-content'));
     assert.equal(h.bot.querySelector('.task-status-card'), null);
-    assert.equal(h.bot.querySelector('.permission-request-status')?.textContent, '已批准，Agent 正在继续执行。');
+    assert.equal(h.bot.querySelector('.permission-request-status')?.textContent, '已记录批准，执行前仍会核验工具和权限状态。');
     console.log('PASS: approval clears the pending tool, resumes tokens, and preserves the final SSE answer');
 }
 
@@ -276,7 +293,7 @@ const finalAnswer = '已生成虚拟仿真交互页面。\n\n[查看 HTML 文件
     assert.ok(h.bot.children.indexOf(card) < h.bot.children.indexOf(answer),
         'terminal answer must remain below the authorization card');
     assert.equal(card.querySelector('.permission-request-status')?.textContent,
-        '已批准，Agent 正在继续执行。');
+        '已记录批准，执行前仍会核验工具和权限状态。');
     console.log('PASS: authorization card stays before the final answer when it arrives after streamed text');
 }
 

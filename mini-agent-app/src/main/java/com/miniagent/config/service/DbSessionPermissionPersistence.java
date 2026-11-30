@@ -7,6 +7,7 @@ import com.miniagent.agent.permission.ConfirmPolicy;
 import com.miniagent.agent.permission.AskGrant;
 import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.permission.SessionPermissionPersistence;
+import com.miniagent.common.context.OwnerContext;
 import com.miniagent.config.entity.AgentSessionPermission;
 import com.miniagent.config.repository.AgentSessionPermissionRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -47,9 +48,20 @@ public class DbSessionPermissionPersistence implements SessionPermissionPersiste
     private AgentSessionPermissionRepository repository;
     @Autowired
     private ObjectMapper objectMapper;
+    @Autowired
+    private DbSharedAskPersistence sessionGate;
 
     @Override
     public State loadOrCreate(String sessionId) {
+        throw new IllegalStateException("OWNER_BOUND_PERMISSION_REQUIRED");
+    }
+
+    @Override
+    public State loadOrCreate(String sessionId, OwnerContext owner) {
+        return sessionGate.withWritableSession(sessionId, owner, () -> loadOrCreateBound(sessionId));
+    }
+
+    private State loadOrCreateBound(String sessionId) {
         for (int attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt++) {
             AgentSessionPermission existing =
                     repository.findById(sessionId).orElse(null);
@@ -83,6 +95,16 @@ public class DbSessionPermissionPersistence implements SessionPermissionPersiste
     @Override
     public boolean compareAndSet(
             String sessionId, State expected, State next) {
+        return false;
+    }
+
+    @Override
+    public boolean compareAndSet(String sessionId, State expected, State next, OwnerContext owner) {
+        return Boolean.TRUE.equals(sessionGate.withWritableSession(sessionId, owner,
+                () -> compareAndSetBound(sessionId, expected, next)));
+    }
+
+    private boolean compareAndSetBound(String sessionId, State expected, State next) {
         if (next.version() != expected.version() + 1L) {
             throw new IllegalArgumentException(
                     "Permission CAS must increment version by one");
@@ -102,7 +124,15 @@ public class DbSessionPermissionPersistence implements SessionPermissionPersiste
     @Override
     @Transactional
     public void delete(String sessionId) {
-        repository.deleteById(sessionId);
+        throw new IllegalStateException("OWNER_BOUND_PERMISSION_REQUIRED");
+    }
+
+    @Override
+    public void delete(String sessionId, OwnerContext owner) {
+        sessionGate.withWritableSession(sessionId, owner, () -> {
+            repository.deleteById(sessionId);
+            return null;
+        });
     }
 
     private State state(AgentSessionPermission entity) {

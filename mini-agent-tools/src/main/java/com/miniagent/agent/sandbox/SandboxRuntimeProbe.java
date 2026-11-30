@@ -2,6 +2,7 @@ package com.miniagent.agent.sandbox;
 
 import com.miniagent.common.io.AgentDataPaths;
 import org.springframework.stereotype.Component;
+import org.springframework.beans.factory.annotation.Autowired;
 import jakarta.annotation.PostConstruct;
 
 import java.io.IOException;
@@ -22,6 +23,7 @@ public final class SandboxRuntimeProbe {
     /** Safe probe summary; the failure code never contains command output, paths, or secrets. */
     public record ProbeStatus(boolean checked, boolean available, Instant checkedAt, String reason) { }
 
+    @Autowired
     public SandboxRuntimeProbe(SandboxProperties properties, AgentDataPaths ignoredDataPaths) {
         this(properties, ignoredDataPaths, new LinuxBubblewrapBackend(), Clock.systemUTC());
     }

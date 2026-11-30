@@ -34,10 +34,10 @@ public class V18__ProjectAuthorizationOutbox extends BaseJavaMigration {
                         + "authorization_version BIGINT NOT NULL,"
                         + "status VARCHAR(16) NOT NULL,"
                         + "attempts INT NOT NULL DEFAULT 0,"
-                        + "next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+                        + "next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
                         + "last_error VARCHAR(1000),"
-                        + "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,"
-                        + "updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+                        + "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+                        + "updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
                         + "PRIMARY KEY (id),"
                         + "CONSTRAINT ux_apao_version UNIQUE (tenant_id,project_id,authorization_version)"
                         + ")");

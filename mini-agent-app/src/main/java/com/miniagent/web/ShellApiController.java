@@ -120,8 +120,8 @@ public class ShellApiController {
         if (StringUtils.isBlank(tool)) {
             return ApiResponse.fail(ErrorCode.CONFIG_INVALID, "tool required");
         }
-        permissionStore.alwaysAllow(sessionId, tool);
-        return ApiResponse.ok(sortedAlways(sessionId));
+        return ApiResponse.fail(ErrorCode.CONFIG_INVALID,
+                "请通过待审批操作选择始终允许；旧的按名称授权已失效，需要重新确认");
     }
 
     @DeleteMapping(value = "/api/shell/permission/always",
@@ -140,7 +140,9 @@ public class ShellApiController {
         if (StringUtils.isBlank(tool)) {
             return ApiResponse.fail(ErrorCode.CONFIG_INVALID, "tool required");
         }
-        permissionStore.revokeAlwaysAllow(sessionId, tool);
+        if (!permissionStore.revokeAlwaysAllow(sessionId, tool, OwnerContext.capture())) {
+            return ApiResponse.fail(ErrorCode.AUTH_FORBIDDEN, "无法确认会话归属或撤销授权");
+        }
         return ApiResponse.ok(sortedAlways(sessionId));
     }
 
@@ -420,8 +422,14 @@ public class ShellApiController {
     }
 
     private List<String> sortedAlways(String sessionId) {
-        return permissionStore.alwaysAllowedTools(sessionId)
-                .stream().sorted().toList();
+        if (toolRegistry == null) return List.of();
+        return permissionStore.standingGrants(sessionId, OwnerContext.capture()).stream()
+                .filter(grant -> {
+                    var registration = toolRegistry.capture(grant.toolName());
+                    return registration != null && grant.identity().equals(registration.identity());
+                })
+                .map(com.miniagent.agent.permission.SharedAskPersistence.StandingGrant::toolName)
+                .sorted().toList();
     }
 
     /**

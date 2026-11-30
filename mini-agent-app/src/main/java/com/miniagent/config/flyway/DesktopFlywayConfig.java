@@ -32,11 +32,10 @@ import java.sql.Statement;
  * 从 V1 起跑全量建表（prod 是 {@code ddl-auto: validate}，Hibernate 不建表）。
  * baseline=8 对那个场景是错的，所以本类钉死 {@code @Profile("desktop")}。
  *
- * <p><b>失败行自愈</b>：历史表里 {@code success=0} 的记录会让 Flyway 此后每次启动都
- * 拒绝执行（"Detected failed migration"），整个客户端瘫掉且没有修复入口 —— V5 事故
- * 在 MySQL 上就是这个机制。H2 的 DDL 在事务里（失败整体回滚、不留半截结构），
- * 所以删掉失败行重跑是安全的；MySQL 的 DDL 不在事务里（失败可能留下半截结构），
- * prod 不做这种自动修复，那里的失败行必须人工核对后 repair。
+ * <p><b>失败历史保留</b>：H2 的部分 DDL 会隐式提交。Java/SQL 迁移在建表之后失败，
+ * 可能同时留下部分结构和 {@code success=false} 历史；不能假设迁移事务整体回滚。
+ * 启动遇到失败历史时保留所有行并中止，要求运维先备份、检查实际结构与数据，再决定
+ * 受控恢复方案。自动删除失败行或 repair 会掩盖半完成迁移，因此本配置均不执行。
  */
 @Configuration
 @Profile("desktop")
@@ -63,7 +62,8 @@ public class DesktopFlywayConfig {
         return () -> {
             String historyTable = flyway.getConfiguration().getTable();
             try (Connection connection = dataSource.getConnection()) {
-                clearFailedRows(connection, historyTable);
+                int failed = failedHistoryCount(connection, historyTable);
+                if (failed > 0) throw failedHistoryException(failed, null);
                 if (findTableName(connection, historyTable) == null) {
                     // Fresh desktop and legacy stores without a history table share V8 as
                     // the entity-schema baseline; entity tables now exist because this runner
@@ -71,11 +71,12 @@ public class DesktopFlywayConfig {
                     flyway.baseline();
                 }
             } catch (SQLException e) {
-                // FlywayMigrationStrategy.migrate() 不允许受检异常穿透，统一转成运行时异常。
-                // 失败发生在 baseline 之前：库结构没动过，重试无副作用。
-                throw new IllegalStateException("检查/修复 Flyway 历史表失败", e);
+                // Inspection is read-only. An inaccessible or nonstandard history
+                // cannot authorize a baseline, rerun or implicit repair.
+                throw new IllegalStateException("DESKTOP_FLYWAY_HISTORY_INSPECTION_FAILED：无法确认迁移历史；"
+                        + "启动中止，历史记录保持不变。请备份并核对数据库状态。", e);
             }
-            migrateWithActionableErrors(flyway);
+            migrateWithActionableErrors(flyway, dataSource);
         };
     }
 
@@ -88,10 +89,21 @@ public class DesktopFlywayConfig {
      * {@code Found more than one migration with version 9}，启动直接 code=1。
      * 这条信息藏在几十帧堆栈中间，用户看到的是"客户端启动报错"，很难联想到构建残留。
      */
-    private void migrateWithActionableErrors(org.flywaydb.core.Flyway flyway) {
+    private void migrateWithActionableErrors(org.flywaydb.core.Flyway flyway, DataSource dataSource) {
         try {
             flyway.migrate();
         } catch (org.flywaydb.core.api.FlywayException e) {
+            // A failed H2 migration can have committed earlier DDL. Preserve its
+            // failure row and surface an explicit operator-recovery requirement
+            // on the first failure as well as every subsequent startup.
+            try (Connection connection = dataSource.getConnection()) {
+                int failed = failedHistoryCount(connection, flyway.getConfiguration().getTable());
+                if (failed > 0) throw failedHistoryException(failed, e);
+            } catch (SQLException inspectionFailure) {
+                inspectionFailure.addSuppressed(e);
+                throw new IllegalStateException("DESKTOP_FLYWAY_HISTORY_INSPECTION_FAILED：迁移失败后无法确认历史；"
+                        + "启动中止，不删除失败记录，也不自动重跑。请备份并核对实际结构与数据。", inspectionFailure);
+            }
             String message = String.valueOf(e.getMessage());
             if (message.contains("Found more than one migration with version")) {
                 throw new IllegalStateException(
@@ -104,27 +116,35 @@ public class DesktopFlywayConfig {
         }
     }
 
-    /** 删掉历史表里执行失败的行（success=0），让被卡死的迁移链能重跑。见类注释的安全性论证。 */
-    private void clearFailedRows(Connection connection, String historyTable) throws SQLException {
+    /** Read-only inspection: a failed row is recovery evidence, never an invitation to retry. */
+    private int failedHistoryCount(Connection connection, String historyTable) throws SQLException {
         String table = findTableName(connection, historyTable);
         if (table == null) {
-            return;
+            return 0;
         }
         String successColumn = findColumnName(connection, table, "success");
         if (successColumn == null) {
-            // 历史表结构不是 Flyway 标准结构，不碰它。
-            return;
+            throw new SQLException("Flyway history table does not contain its required success column");
         }
-        String quote = connection.getMetaData().getIdentifierQuoteString();
-        String sql = "DELETE FROM " + quote + table + quote
-                + " WHERE " + quote + successColumn + quote + " = FALSE";
-        try (Statement statement = connection.createStatement()) {
-            int removed = statement.executeUpdate(sql);
-            if (removed > 0) {
-                System.out.println("[MiniAgent] Flyway 历史表清理了 " + removed
-                        + " 条失败记录（success=0），迁移将重跑");
-            }
+        String quote = connection.getMetaData().getIdentifierQuoteString().trim();
+        if (quote.isEmpty()) throw new SQLException("Database does not expose an identifier quote");
+        String sql = "SELECT COUNT(*) FROM " + quoted(quote, table)
+                + " WHERE " + quoted(quote, successColumn) + " = FALSE";
+        try (Statement statement = connection.createStatement(); ResultSet rows = statement.executeQuery(sql)) {
+            if (!rows.next()) throw new SQLException("Flyway failed-history count was not returned");
+            return rows.getInt(1);
         }
+    }
+
+    private static String quoted(String quote, String identifier) {
+        return quote + identifier.replace(quote, quote + quote) + quote;
+    }
+
+    private static IllegalStateException failedHistoryException(int failed, Throwable cause) {
+        return new IllegalStateException("DESKTOP_FLYWAY_FAILED_MIGRATION：发现 " + failed
+                + " 条失败迁移历史，启动中止，所有历史记录保持不变。H2 DDL 可能已经部分提交；"
+                + "请先备份，核对失败迁移对应的实际结构、索引与数据，再执行受控人工恢复。"
+                + "系统不会自动删除失败记录、repair 或重跑迁移。", cause);
     }
 
     /** 按名字在当前库里找表（大小写不敏感），返回库里实际存储的名字；找不到返回 null。 */

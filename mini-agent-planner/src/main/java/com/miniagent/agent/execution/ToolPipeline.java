@@ -18,6 +18,7 @@ import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.permission.PermissionPolicy;
 import com.miniagent.agent.permission.SessionPermissionStore;
 import com.miniagent.agent.permission.AskGrant;
+import com.miniagent.agent.permission.SharedAskPersistence;
 import com.miniagent.agent.tool.AskUserQuestionTool;
 import com.miniagent.agent.tool.BuiltinTools;
 import com.miniagent.agent.tool.ToolConcurrencyPolicy;
@@ -25,6 +26,11 @@ import com.miniagent.agent.tool.ToolDescriptor;
 import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.tool.ToolRegistry;
 import com.miniagent.agent.tool.ToolResult;
+import com.miniagent.agent.effect.LocalFileEffectObserver;
+import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.PreparedToolExecution;
+import com.miniagent.agent.effect.EffectObserver;
+import com.miniagent.agent.effect.EffectContract;
 import com.miniagent.agent.tool.ToolSideEffect;
 import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.impl.ExecCommandParams;
@@ -41,6 +47,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
 
@@ -60,6 +67,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 工具执行唯一入口。ReAct 循环与规划器绑定动作走同一条管道：
@@ -97,6 +105,9 @@ public class ToolPipeline {
     private DesktopInteractionService desktopInteractionService;
     private TaskTodoStore taskTodoStore;
     private ContainerSandboxExecutor sandboxExecutor;
+    private EffectObserver localFileEffectObserver;
+    @Value("${agent.effects.file-verification-required:false}")
+    private boolean fileVerificationRequired;
     @Value("${agent.browser.evaluate-enabled:false}")
     private boolean browserEvaluateEnabled;
     @Value("${agent.permissions.ask-grant-ttl-seconds:300}")
@@ -153,6 +164,11 @@ public class ToolPipeline {
         this.sandboxExecutor = sandboxExecutor;
     }
 
+    @Autowired(required = false)
+    public void setLocalFileEffectObserver(@Qualifier("localFileEffectObserver") EffectObserver observer) {
+        this.localFileEffectObserver = observer;
+    }
+
     /**
      * 一次审批的有效窗口（秒）。
      *
@@ -175,7 +191,9 @@ public class ToolPipeline {
         }
         RunScope run = request.scope();
         String sid = run.sessionId();
+        String permissionSession = permissionAuthoritySession(run);
         String name = request.name();
+        ToolRegistry.Registration registration = toolRegistry.capture(name);
         String args = request.arguments();
         int turn = request.turn();
 
@@ -285,9 +303,13 @@ public class ToolPipeline {
         // Grants are exact invocation approvals. A grant for one command or
         // request must never become a standing approval for the tool name.
         boolean alwaysHuman = riskPolicy.requiresHuman(name);
-        boolean granted = !alwaysHuman && sid != null
-                && permissionStore.isAskGranted(sid, name, effective);
-        boolean storedGrant = granted;
+        boolean standingGrant = !alwaysHuman && permissionSession != null && registration != null
+                && permissionStore.isStandingAllowed(permissionSession, name, registration.identity(), run.owner());
+        AskGrant storedGrant = !alwaysHuman && !standingGrant && permissionSession != null && registration != null
+                ? permissionStore.findExecutableGrant(permissionSession, name, effective, registration.identity(), run.owner()).orElse(null) : null;
+        boolean granted = storedGrant != null || standingGrant;
+        SharedAskPersistence.DecisionSource decisionSource = storedGrant != null
+                ? storedGrant.decisionSource() : SharedAskPersistence.DecisionSource.NONE;
         boolean grantAuditRecorded = false;
 
         // exec_command 的生效策略：会话覆盖 ?? 全局默认，再计入会话模式（ACCEPT_EDITS 相当于"别问我"）。
@@ -318,6 +340,8 @@ public class ToolPipeline {
                     RunStatus.SUCCESS.name());
         }
         if (needsGrant && !granted) {
+            if (registration == null) return ToolInvocation.executed(name,
+                    ToolResult.failure(ToolErrorCode.UNKNOWN_TOOL, "未知工具: " + name, false));
             AskGrant grant;
             if ("desktop_act".equals(name)) {
                 long observationExpiry = desktopObservationExpiry(run, effective);
@@ -325,16 +349,16 @@ public class ToolPipeline {
                 long ttl = TimeUnit.SECONDS.toMillis(askGrantTtlSeconds());
                 long now = System.currentTimeMillis();
                 long normalExpiry = now > Long.MAX_VALUE - ttl ? Long.MAX_VALUE : now + ttl;
-                grant = permissionStore.issueAskGrantUntil(sid, name, effective,
-                        Math.min(normalExpiry, observationExpiry));
+                grant = permissionStore.issueAskGrantUntil(permissionSession, name, effective,
+                        Math.min(normalExpiry, observationExpiry), registration.identity(), run.owner());
                 if (grant == null) return staleDesktopObservation(name);
             } else {
-                grant = permissionStore.issueAskGrant(sid, name, effective,
-                        TimeUnit.SECONDS.toMillis(askGrantTtlSeconds()));
+                grant = permissionStore.issueAskGrant(permissionSession, name, effective,
+                        TimeUnit.SECONDS.toMillis(askGrantTtlSeconds()), registration.identity(), run.owner());
             }
             boolean attached = request.waitForApproval() && grant != null
-                    && permissionStore.attachAskResume(sid, grant.token());
-            emitPermissionAsk(sid, name, effective, grant == null ? null : grant.token(),
+                    && permissionStore.attachAskResume(permissionSession, grant.token(), run.owner());
+            emitPermissionAsk(permissionSession, name, effective, grant == null ? null : grant.token(),
                     grant == null ? 0L : grant.expiresAtEpochMillis());
             recordNode(sid, turn, AgentStepNode.WAITING_FOR_HUMAN,
                     permissionAuditJson(name, effective, "ask", "\"mode\":\"" + mode.wireName() + "\","),
@@ -348,16 +372,16 @@ public class ToolPipeline {
                 executionControl.markHumanWaitpoint(sid, true);
                 var waitStop = executionControl.checkpoint(sid);
                 if (waitStop != ExecutionControl.StopReason.NONE) {
-                    permissionStore.denyAskToken(sid, grant.token(), name);
+                    permissionStore.denyAskToken(permissionSession, grant.token(), name, run.owner());
                     recordNode(sid, turn, AgentStepNode.PERM_DENY,
                             permissionAuditJson(name, effective, "deny", "\"reason\":\"control_stop\","),
                             RunStatus.FAILURE.name());
                     return ToolInvocation.controlStop(name, ToolResult.failure(
                             controlErrorCode(waitStop), controlMessage(waitStop), false), waitStop);
                 }
-                var approval = permissionStore.awaitAskApproval(sid, grant.token(),
+                var approval = permissionStore.awaitAskApproval(permissionSession, grant.token(),
                         Math.max(1L, grant.expiresAtEpochMillis() - System.currentTimeMillis()),
-                        () -> executionControl.stopReason(sid) != ExecutionControl.StopReason.NONE);
+                        () -> executionControl.stopReason(sid) != ExecutionControl.StopReason.NONE, run.owner());
                 if (approval.isEmpty()) {
                     waitStop = executionControl.stopReason(sid);
                     if (waitStop != ExecutionControl.StopReason.NONE) {
@@ -374,9 +398,11 @@ public class ToolPipeline {
                             ToolErrorCode.PERMISSION_DENIED, "用户未批准本次工具调用（已拒绝或已超时）", false));
                 }
                 AskGrant approvedGrant = approval.get();
+                decisionSource = approvedGrant.decisionSource();
                 granted = approvedGrant.toolName().equals(name)
                         && approvedGrant.argumentsDigest().equals(
-                        SessionPermissionStore.argumentDigest(name, effective));
+                        SessionPermissionStore.argumentDigest(name, effective))
+                        && registration.identity().equals(approvedGrant.registrationIdentity());
                 if (!granted) {
                     recordNode(sid, turn, AgentStepNode.PERM_DENY,
                             permissionAuditJson(name, effective, "deny", "\"reason\":\"argument_mismatch\","),
@@ -404,8 +430,9 @@ public class ToolPipeline {
                     permissionAuditJson(name, effective, "grant", "\"source\":\"exact_prior_grant\","),
                     RunStatus.SUCCESS.name());
         }
-        PermissionAdmission admission = new PermissionAdmission(authority, effectiveExec, granted, storedGrant);
-        ToolInvocation boundaryRejection = executionBoundary(run, name, effective, turn, admission);
+        PermissionAdmission admission = new PermissionAdmission(authority, effectiveExec, granted, storedGrant,
+                standingGrant, registration == null ? null : registration.identity(), decisionSource);
+        ToolInvocation boundaryRejection = executionBoundary(run, name, effective, turn, admission, false);
         if (boundaryRejection != null) return boundaryRejection;
         ToolInvocation invocation = executeJournaled(
                 run,
@@ -417,7 +444,7 @@ public class ToolPipeline {
                 request.allowedTools(),
                 request.actionBinding(),
                 request.budget(),
-                admission);
+                admission, registration);
         if (invocation.outcome() != ToolInvocation.Outcome.EXECUTED) return invocation;
         ToolResult raw = invocation.result();
         // A text-only post hook has no authority to turn a failed or unresolved
@@ -457,8 +484,9 @@ public class ToolPipeline {
 
     /** Recheck after every blocking boundary, including the resource lock wait. */
     private ToolInvocation executionBoundary(RunScope run, String name, String arguments, int turn,
-                                             PermissionAdmission admission) {
+                                             PermissionAdmission admission, boolean consume) {
         String sid = run.sessionId();
+        String permissionSession = permissionAuthoritySession(run);
         ExecutionControl.StopReason stop = executionControl.checkpoint(sid);
         if (stop != ExecutionControl.StopReason.NONE) {
             return ToolInvocation.controlStop(name, ToolResult.failure(
@@ -489,39 +517,45 @@ public class ToolPipeline {
                 || (PermissionPolicy.EXEC_TOOL.equals(name)
                 && currentExec == ExecPolicy.ASK && admission.execPolicy() == ExecPolicy.ALLOW)
                 || (!admission.granted() && requiresGrant)
+                || (riskPolicy.requiresHuman(name) && admission.granted()
+                && admission.decisionSource() != SharedAskPersistence.DecisionSource.HUMAN)
+                || (admission.standingGrant() && requiresGrant
+                && !permissionStore.isStandingAllowed(permissionSession, name, admission.registrationIdentity(), run.owner()))
                 // Stored exact/standing grants remain revocable while queued.
                 // A consumed single-use approval is intentionally not looked up
                 // here: it belongs only to this already resumed invocation.
-                || (admission.storedGrant() && requiresGrant
+                || (admission.storedGrant() != null
                 && (riskPolicy.requiresHuman(name)
-                || !permissionStore.isAskGranted(sid, name, arguments))))
+                || !(consume ? permissionStore.consumeExecutableGrant(permissionSession, admission.storedGrant(), run.owner())
+                        : permissionStore.containsExecutableGrant(permissionSession, admission.storedGrant(), run.owner())))))
             return permissionChanged(run, name, turn);
         return null;
     }
 
     private record PermissionAdmission(SessionPermissionStore.SessionPerm authority,
-                                       ExecPolicy execPolicy, boolean granted, boolean storedGrant) { }
+                                       ExecPolicy execPolicy, boolean granted, AskGrant storedGrant,
+                                       boolean standingGrant, com.miniagent.agent.tool.RegistrationIdentity registrationIdentity,
+                                       SharedAskPersistence.DecisionSource decisionSource) { }
 
     private String permissionAuthoritySession(RunScope run) {
         if (!run.subagent()) return run.sessionId();
         if (StringUtils.isNotBlank(run.operationRootSession())) return run.operationRootSession();
-        return StringUtils.isNotBlank(run.parentSessionId()) ? run.parentSessionId() : run.sessionId();
+        throw new IllegalStateException("SUBAGENT_ROOT_AUTHORITY_REQUIRED");
     }
 
     private SessionPermissionStore.SessionPerm currentPermissionAuthority(RunScope run) {
         // Derived scopes have no independent mode record. Their frozen limits
         // remain in force, while revocation belongs to the originating session.
-        return permissionStore.get(permissionAuthoritySession(run));
+        return permissionStore.get(permissionAuthoritySession(run), run.owner());
     }
 
     private ExecPolicy currentExecPolicy(RunScope run, SessionPermissionStore.SessionPerm authority) {
         if (execPolicyService.isBlockLocked()) return ExecPolicy.BLOCK;
         ExecPolicy root = authority.execPolicyOverride() == null
                 ? execPolicyService.globalDefault() : authority.execPolicyOverride();
-        if (Objects.equals(permissionAuthoritySession(run), run.sessionId())) return root;
-        ExecPolicy child = execPolicyService.effective(run.sessionId(), run.permissionMode());
-        if (root == ExecPolicy.BLOCK || child == ExecPolicy.BLOCK) return ExecPolicy.BLOCK;
-        return root == ExecPolicy.ASK || child == ExecPolicy.ASK ? ExecPolicy.ASK : ExecPolicy.ALLOW;
+        // A derived scope has no independently persisted session record. Its frozen
+        // mode still constrains admission while the root remains the authority.
+        return PermissionPolicy.effectiveExecPolicy(run.permissionMode(), root);
     }
 
     private static boolean hardPermissionDenied(RunScope run,
@@ -595,10 +629,11 @@ public class ToolPipeline {
             RunScope run, String sessionId, String name, String arguments,
             int turn, String runId, Set<String> allowedTools,
             ExecutionTurnContext.ActionBinding actionBinding, ToolInvocationBudget budget,
-            PermissionAdmission admission) {
+            PermissionAdmission admission, ToolRegistry.Registration registration) {
         // 必须吃参数：exec_command 的幂等性取决于命令行（只读命令可安全重试，
         // 写类命令重跑可能重复副作用）。按名字取到的永远是注册期那份保守契约。
-        ToolDescriptor descriptor = toolExecutionGuards.descriptor(name, arguments);
+        ToolDescriptor descriptor = registration == null ? toolExecutionGuards.descriptor(name, arguments)
+                : toolExecutionGuards.descriptor(registration.descriptor(), arguments);
         ActionJournalKey key = journalKey(run, sessionId, name, arguments, turn, runId,
                 actionBinding);
         String argumentsHash = sha256(arguments);
@@ -722,15 +757,21 @@ public class ToolPipeline {
         ToolInvocation invocation = null;
         boolean interrupted = false;
         boolean handlerStarted = false;
+        ActionEffectEvidence completedEvidence = null;
+        AtomicReference<ActionEffectEvidence> preparedEvidence = new AtomicReference<>();
+        AtomicReference<ActionEffectEvidence> postEvidence = new AtomicReference<>();
         try {
             GuardedExecution execution = executeBounded(run, name, arguments, turn, allowedTools,
                     budget == null ? new ToolInvocationBudget(descriptor.timeoutSeconds()) : budget,
-                    descriptor, admission);
+                    descriptor, registration, admission, key, attempt, effect, preparedEvidence, postEvidence);
             invocation = execution.invocation();
             result = invocation.result();
             journalResult = execution.journalResult();
             interrupted = execution.interrupted();
             handlerStarted = execution.handlerStarted();
+            if (handlerStarted && invocation.outcome() == ToolInvocation.Outcome.EXECUTED
+                    && journalResult.status() != ToolStatus.TIMEOUT && journalResult.status() != ToolStatus.CANCELLED)
+                completedEvidence = postEvidence.get();
         } catch (ToolLockTimeoutException e) {
             // 没轮到锁 = 工具根本没跑 = 零副作用。必须是可重试的失败，
             // 绝不能落进下面那个 EXECUTION_FAILED（更不能升级成 OUTCOME_UNKNOWN 中止整轮）。
@@ -745,8 +786,26 @@ public class ToolPipeline {
             journalResult = result;
         }
         try {
-            journal(key, name, argumentsHash, terminalStatus(journalResult), attempt,
-                    journalResult.errorCode(), journalResult.message(), sha256(journalResult.legacyText()));
+            if (preparedEvidence.get() != null && completedEvidence == null) {
+                // Neither no-dispatch interruption nor an unpaired post failure has
+                // an atomic evidence closure yet. Keep both receipts RUNNING rather
+                // than committing inconsistent terminal snapshots or retry authority.
+                return ToolInvocation.executed(name, ToolResult.unknown(
+                        "文件执行前观测已落库，但本次执行未完成原子收口；需人工核验", null));
+            }
+            if (completedEvidence != null && effect != null) {
+                ActionExecutionStatus status = terminalStatus(journalResult);
+                if (status != ActionExecutionStatus.SUCCEEDED) status = ActionExecutionStatus.UNKNOWN;
+                ActionJournalEntry operationTerminal = new ActionJournalEntry(key, name, argumentsHash,
+                        status, attempt, System.currentTimeMillis(), journalResult.errorCode().name(),
+                        journalResult.message(), sha256(journalResult.legacyText()));
+                ActionJournalEntry effectTerminal = new ActionJournalEntry(effect.key(), name, effect.argumentsHash(),
+                        status, effect.attempt(), System.currentTimeMillis(), journalResult.errorCode().name(),
+                        journalResult.message(), sha256(journalResult.legacyText()));
+                actionJournal.appendWithEffectEvidence(operationTerminal, effectTerminal, completedEvidence);
+            } else {
+                journal(key, name, argumentsHash, terminalStatus(journalResult), attempt,
+                        journalResult.errorCode(), journalResult.message(), sha256(journalResult.legacyText()));
             // Never release the stable effect quarantine until its operation
             // outcome committed. A failure in either write leaves it blocking.
             if (effect != null) {
@@ -754,6 +813,7 @@ public class ToolPipeline {
                 actionJournal.append(new ActionJournalEntry(effect.key(), name, effect.argumentsHash(),
                         outcome.status(), effect.attempt(), System.currentTimeMillis(), outcome.errorCode(),
                         journalResult.message(), sha256(journalResult.legacyText())));
+            }
             }
         } catch (Exception e) {
             log.error("工具 {} 已执行但无法写入终态 Journal: {}", name, e.getMessage());
@@ -939,14 +999,17 @@ public class ToolPipeline {
     private GuardedExecution executeBounded(RunScope run, String name, String arguments,
                                             int turn, Set<String> allowedTools,
                                             ToolInvocationBudget budget,
-                                            ToolDescriptor descriptor, PermissionAdmission admission) throws Exception {
+                                            ToolDescriptor descriptor, ToolRegistry.Registration registration, PermissionAdmission admission,
+                                            ActionJournalKey operationKey, int operationAttempt, EffectPermit effect,
+                                            AtomicReference<ActionEffectEvidence> preparedEvidence,
+                                            AtomicReference<ActionEffectEvidence> postEvidence) throws Exception {
         Object gate = new Object();
         AtomicBoolean abandoned = new AtomicBoolean();
         AtomicBoolean handlerStarted = new AtomicBoolean();
         FutureTask<ToolInvocation> future = new FutureTask<>(() -> {
             try (var ignored = run.bind(); var tools = ToolCallContext.bind(allowedTools)) {
-                return toolExecutionGuards.executeGuarded(name, arguments, run.sessionId(), () -> {
-                    ToolInvocation rejection = executionBoundary(run, name, arguments, turn, admission);
+                return toolExecutionGuards.executeGuarded(descriptor, arguments, run.sessionId(), null, () -> {
+                    ToolInvocation rejection = executionBoundary(run, name, arguments, turn, admission, true);
                     if (rejection != null) return rejection;
                     if (run.goalContinuation() != null && run.goalContinuation().unattended()
                             && !com.miniagent.agent.core.GoalContinuationContext.allows(name)
@@ -954,16 +1017,92 @@ public class ToolPipeline {
                         return ToolInvocation.policyDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
                                 "实际派发前工作区修复授权已被撤销、到期或目标不再有效", false));
                     }
+                    ToolRegistry.PreparedHandle prepared = null;
+                    if (registration != null && toolRegistry.hasPreparedEffect(registration)) {
+                        if (fileVerificationRequired) {
+                            return ToolInvocation.policyDenied(name, ToolResult.failure(
+                                    ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                                    "严格文件安全模式缺少受支持的句柄相对写入后端，已在派发前拒绝", false));
+                        }
+                        if (effect == null || localFileEffectObserver == null) {
+                            return ToolInvocation.policyDenied(name, ToolResult.failure(
+                                    ToolErrorCode.DEPENDENCY_UNAVAILABLE, "文件观测器或副作用回执不可用", false));
+                        }
+                        try {
+                            String ownerId = LocalFileEffectObserver.currentOwnerIdentity();
+                            EffectContract.AuthorizedWorkspace workspace = EffectContract.AuthorizedWorkspace.pin(
+                                    ownerId, BuiltinTools.effectiveWorkspaceRoot());
+                            String scopeDigest = sha256(run.owner().tenantId() + "\n" + run.owner().userId() + "\n"
+                                    + run.sessionId() + "\n" + run.taskId() + "\n"
+                                    + Objects.requireNonNullElse(run.executionRunToken(), "") + "\n"
+                                    + workspace.rootIdentity());
+                            EffectExecutionContext context = new EffectExecutionContext(fileVerificationRequired,
+                                    workspace, localFileEffectObserver, scopeDigest, (contract, before) -> {
+                                ActionEffectEvidence pre = new ActionEffectEvidence(operationKey, operationAttempt,
+                                        effect.key(), effect.attempt(), scopeDigest, contract.intentDigest(),
+                                        contract.observationNonce(), localFileEffectObserver.observerId(),
+                                        before.observed() ? EffectObserver.Authority.AUTHORITATIVE
+                                                : EffectObserver.Authority.NON_AUTHORITATIVE,
+                                        before, null, EffectObserver.Outcome.INDETERMINATE, "PREPARED",
+                                        fileVerificationRequired, false);
+                                actionJournal.recordEffectPre(pre);
+                                preparedEvidence.set(pre);
+                            });
+                            prepared = toolRegistry.prepareEffect(registration, arguments, context);
+                            if (prepared == null) throw new IllegalStateException("prepared effect adapter disappeared");
+                            if (prepared.rejected()) {
+                                ToolResult rejectionResult = prepared.rejectedBeforeDispatch();
+                                toolRegistry.discardPrepared(prepared);
+                                return ToolInvocation.executed(name, rejectionResult);
+                            }
+                            toolRegistry.commitPrepared(prepared);
+                        } catch (Exception invalid) {
+                            if (prepared != null && !prepared.rejected()) toolRegistry.discardPrepared(prepared);
+                            return ToolInvocation.executed(name, ToolResult.failure(
+                                    ToolErrorCode.DEPENDENCY_UNAVAILABLE, "无法持久化文件执行前观测，已拒绝写入", false));
+                        }
+                    }
+                    final ToolRegistry.PreparedHandle ready = prepared;
                     synchronized (gate) {
-                        if (abandoned.get()) return ToolInvocation.controlStop(name,
-                                ToolResult.failure(ToolErrorCode.CANCELLED, "工具调用已停止", false),
-                                ExecutionControl.StopReason.CANCELLED);
+                        if (abandoned.get()) {
+                            if (ready != null) toolRegistry.discardPrepared(ready);
+                            return ToolInvocation.controlStop(name,
+                                    ToolResult.failure(ToolErrorCode.CANCELLED, "工具调用已停止", false),
+                                    ExecutionControl.StopReason.CANCELLED);
+                        }
                         handlerStarted.set(true);
                         // Approval, pauses and resource-lock waits have their own bounds.
                         budget.start();
                     }
                     try (var deadlineScope = com.miniagent.agent.tool.ToolExecutionDeadline.bind(budget.deadline())) {
-                        return ToolInvocation.executed(name, toolRegistry.executeResult(name, arguments));
+                        if (ready != null) {
+                            PreparedToolExecution execution;
+                            execution = toolRegistry.executePrepared(ready);
+                            ActionEffectEvidence pre = preparedEvidence.get();
+                            EffectObserver.EffectObservation observation = execution.observation();
+                            ActionEffectEvidence post = new ActionEffectEvidence(pre.operationKey(), pre.operationAttempt(),
+                                    pre.effectKey(), pre.effectAttempt(), pre.scopeDigest(), pre.intentDigest(),
+                                    pre.observationNonce(), pre.observerId(), observation.authority(),
+                                    pre.before(), execution.after(), observation.outcome(), observation.reasonCode(),
+                                    pre.required(), true);
+                            synchronized (gate) {
+                                if (!abandoned.get()) postEvidence.set(post);
+                            }
+                            ToolResult delivered = execution.result();
+                            if (fileVerificationRequired && (observation.authority() != EffectObserver.Authority.AUTHORITATIVE
+                                    || observation.outcome() != EffectObserver.Outcome.APPLIED)) {
+                                delivered = ToolResult.unknown("文件已派发但后置状态未能权威核验，禁止自动重试", null);
+                            } else if (!delivered.isSuccess()) {
+                                delivered = ToolResult.unknown("文件动作已进入派发边界，结果需人工核验", null);
+                            } else if (!fileVerificationRequired && delivered.isSuccess()) {
+                                delivered = ToolResult.success("{\"success\":true,\"verification\":\"UNVERIFIED\",\"detail\":"
+                                        + com.fasterxml.jackson.databind.node.TextNode.valueOf(delivered.legacyText()) + "}");
+                            }
+                            return ToolInvocation.executed(name, delivered);
+                        }
+                        return ToolInvocation.executed(name, registration == null
+                                ? ToolResult.failure(ToolErrorCode.UNKNOWN_TOOL, "未知工具: " + name, false)
+                                : toolRegistry.executeResult(registration, arguments));
                     } finally {
                         budget.finish();
                     }
@@ -1011,6 +1150,10 @@ public class ToolPipeline {
                 ToolResult timedOut = budget.timeoutResult(descriptor);
                 return new GuardedExecution(ToolInvocation.executed(name, timedOut), timedOut, false,
                         handlerStarted.get());
+            }
+            if (handlerStarted.get() && descriptor.sideEffect() != ToolSideEffect.READ_ONLY) {
+                ToolResult unknown = ToolResult.unknown("工具已开始执行但处理或后置观测异常，结果需人工核验", null);
+                return new GuardedExecution(ToolInvocation.executed(name, unknown), unknown, false, true);
             }
             Throwable cause = e.getCause();
             if (cause instanceof Exception exception) throw exception;
@@ -1121,7 +1264,7 @@ public class ToolPipeline {
         if (!com.miniagent.agent.core.GoalContinuationContext.repairLive(continuation)
                 || run.subagent() || run.execution() == null || !run.execution().isValid()) return false;
         var grant = continuation.repairAuthority();
-        var live = permissionStore.get(run.sessionId());
+        var live = permissionStore.get(run.sessionId(), run.owner());
         return com.miniagent.agent.planner.WorkspaceRepairAuthority.validRuntime(grant,
                 run.owner().userId(), run.owner().tenantId(), run.sessionId(), grant.sessionId(), run.execution().executionId(),
                 run.taskId(), continuation.recoveryRoundId(), run.workspaceRoot(),

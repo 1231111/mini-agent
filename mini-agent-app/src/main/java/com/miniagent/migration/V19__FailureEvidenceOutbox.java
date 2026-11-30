@@ -20,10 +20,10 @@ public class V19__FailureEvidenceOutbox extends BaseJavaMigration {
                     + "session_id VARCHAR(100) NOT NULL, task_id BIGINT NOT NULL, node_id VARCHAR(128) NOT NULL,"
                     + "procedure_id BIGINT NOT NULL, procedure_version INT NOT NULL, failure_code VARCHAR(128) NOT NULL,"
                     + "task_summary VARCHAR(500) NOT NULL, resolution TEXT NOT NULL, status VARCHAR(16) NOT NULL,"
-                    + "attempts INT NOT NULL DEFAULT 0, next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+                    + "attempts INT NOT NULL DEFAULT 0, next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
                     + "lease_until DATETIME(6), claim_token VARCHAR(36), last_error VARCHAR(1000), "
-                    + "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,"
-                    + "updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (id))");
+                    + "created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),"
+                    + "updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), PRIMARY KEY (id))");
             s.execute("CREATE UNIQUE INDEX ux_afeo_source ON " + TABLE
                     + " (tenant_id, user_id, session_id, task_id, node_id, procedure_id, procedure_version)");
             s.execute("CREATE INDEX idx_afeo_due ON " + TABLE + " (status, next_attempt_at)");

@@ -25,6 +25,8 @@ spring:
         sslMode: VERIFY_IDENTITY
 
 agent:
+  effects:
+    file-verification-required: true
   replica:
     # Active workers renew; crashed workers release authority within two minutes.
     run-lock-ttl-seconds: ${AGENT_RUN_LOCK_TTL_SECONDS:120}

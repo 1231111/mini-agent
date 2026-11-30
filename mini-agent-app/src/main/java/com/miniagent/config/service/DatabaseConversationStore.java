@@ -14,6 +14,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import org.springframework.data.domain.PageRequest;
 
 import java.time.Instant;
@@ -34,6 +36,9 @@ public class DatabaseConversationStore {
 
     private ChatMessageRepository messageRepo;
 
+    @PersistenceContext
+    private EntityManager entityManager;
+
     
 
     private static final int TITLE_MAX = 200;
@@ -51,7 +56,7 @@ public class DatabaseConversationStore {
         entity.setCreatedAt(now);
         entity.setUpdatedAt(now);
         entity.setDeleted(false);
-        conversationRepo.save(entity);
+        entityManager.persist(entity);
         return toModel(entity);
     }
 
@@ -70,9 +75,7 @@ public class DatabaseConversationStore {
             if (!Objects.equals(userId, conversation.getUserId())) {
                 return false;
             }
-            if (conversation.isDeleted()) {
-                conversation.setDeleted(false);
-            }
+            if (conversation.isDeleted()) return false;
             if (StringUtils.isNotBlank(title)) {
                 conversation.setTitle(truncateTitle(title));
             }

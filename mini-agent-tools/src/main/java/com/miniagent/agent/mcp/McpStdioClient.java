@@ -87,7 +87,7 @@ public class McpStdioClient implements AutoCloseable {
         Thread.ofVirtual().name("mcp-stderr-" + serverId).start(this::drainStderr);
     }
 
-    public static McpStdioClient start(McpProperties.Server cfg) throws Exception {
+    static McpStdioClient start(McpProperties.Server cfg) throws Exception {
         if (StringUtils.isBlank(cfg.getCommand())) {
             throw new IllegalArgumentException("MCP server " + cfg.getId() + " 缺少 command");
         }

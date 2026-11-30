@@ -2410,6 +2410,11 @@ public class PlanningLoop {
                                                 String taskId, ChatModel chat,
                                                 String userMessage, TaskPlan taskPlan,
                                                 List<ChatMessage> history) {
+        if (dx == null) {
+            if (snap == null || node == null) return rejectRecovery(sessionId, snap, "RECOVERY_DIAGNOSIS_MISSING");
+            return blockRecoveryAnalysis(sessionId, snap, node,
+                    "失败诊断不可用；已保留当前失败证据和执行进度，等待人工核验。");
+        }
         StateSnapshot required = RecoveryRequirement.remember(snap, node, dx);
         if (!required.execution().equals(snap.execution())) {
             try { snap = stateStore.commit(sessionId, snap.version(), required); }

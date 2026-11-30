@@ -54,7 +54,7 @@ must('apiSuccess 按 success === true 判定',
 
 // 3) 批准请求必须带一次性 token（服务端拒绝只有工具名的请求）。
 must('grantAskTool 提交 grantToken',
-  /action:\s*'grant_ask'[\s\S]{0,120}?grantToken/.test(stripped));
+  /action:\s*alsoAllowAlways\s*\?\s*'grant_ask_and_always'\s*:\s*'grant_ask'[\s\S]{0,120}?grantToken/.test(stripped));
 
 // 4) 失败时不能只剩一个已作废的「批准并继续」按钮。
 must('存在「知道了」这类只读提示按钮', /id="askNoticeActions"/.test(templateSource));

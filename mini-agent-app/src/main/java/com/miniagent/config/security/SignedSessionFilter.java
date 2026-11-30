@@ -66,7 +66,9 @@ public class SignedSessionFilter extends OncePerRequestFilter {
                                     FilterChain filterChain) throws ServletException, IOException {
         // 放行 OPTIONS 预检请求，避免干扰 CORS
         if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
-            filterChain.doFilter(request, response);
+            try (var ignored = com.miniagent.common.context.OwnerContext.bind(null)) {
+                filterChain.doFilter(request, response);
+            }
             return;
         }
 
@@ -108,7 +110,8 @@ public class SignedSessionFilter extends OncePerRequestFilter {
                 return;
             }
         }
-        try {
+        try (var ownerScope = com.miniagent.common.context.OwnerContext.bind(principal == null ? null
+                : new com.miniagent.common.context.OwnerContext(principal.userId(), principal.tenantKey()))) {
             filterChain.doFilter(request, response);
         } finally {
             // 初始请求若已 startAsync，勿清掉上下文，留给异步派发；派发结束时再清

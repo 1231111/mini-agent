@@ -3098,7 +3098,7 @@ public class AgentLoop {
                 continue;
             }
 
-            log.info("  [并行] {}({})", name, truncate(redactSensitive(args), 150));
+            log.info("  [并行] {} 参数字符数: {}", name, args == null ? 0 : args.length());
 
             long timeout = resolveToolTimeout(name, args);
             ToolRequest request = toolRequest(
@@ -3179,7 +3179,8 @@ public class AgentLoop {
                 state.consecutiveFailures = 0;
             }
 
-            log.info("  [并行] {}: {}", name, truncate(redactSensitive(result), 200));
+            log.info("  [并行] {} 状态: {} 结果字符数: {}", name, structuredResult.status(),
+                    result == null ? 0 : result.length());
             recordToolOutcome(state, name, argumentsOf(tc), result,
                     bindings.get(toolIdOf(tc)), structuredResult,
                     timings.get(index) == null ? 0L : timings.get(index).elapsedMillis(), resultForContext);
@@ -3207,7 +3208,7 @@ public class AgentLoop {
 
         String cacheKey = name + ":" + args;
 
-        log.info("  {}({})", name, truncate(redactSensitive(args), 150));
+        log.info("  {} 参数字符数: {}", name, args == null ? 0 : args.length());
 
         String result;
         ToolResult structuredResult = null;
@@ -3250,6 +3251,7 @@ public class AgentLoop {
                         name, timeout);
                 ToolResult timeoutResult = timeoutToolResult(name, args, timeout);
                 state.noteStructuredResult(name, timeoutResult);
+                structuredResult = timeoutResult;
                 result = timeoutResult.legacyText();
             } catch (InterruptedException interrupted) {
                 future.cancel(true);
@@ -3294,7 +3296,8 @@ public class AgentLoop {
             state.lastFailedTool = null;
         }
 
-        log.info("  {}: {}", name, truncate(redactSensitive(result), 300));
+        log.info("  {} 状态: {} 结果字符数: {}", name, structuredResult.status(),
+                result == null ? 0 : result.length());
         recordToolOutcome(state, name, args, result, binding, structuredResult,
                 timing == null ? 0L : timing.elapsedMillis(), resultForContext);
         state.pendingObservations.add(new ToolObservationProjector.Observation(name, toolIdOf(tc), structuredResult));
@@ -4304,7 +4307,7 @@ public class AgentLoop {
             case "desktop_release"   -> "🖥️ 已释放电脑控制";
             case "memory"            -> "🧠 更新记忆...";
             case "http_get"          -> "📡 请求：" + extractJsonField(arguments, "url");
-            case "http_post"         -> "📡 POST：" + extractJsonField(arguments, "url");
+            case "http_post"         -> "📡 正在发送 POST 请求";
             default                  -> "🔧 调用工具：" + toolName;
         };
     }

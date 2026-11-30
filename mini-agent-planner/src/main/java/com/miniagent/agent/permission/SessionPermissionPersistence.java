@@ -2,6 +2,7 @@ package com.miniagent.agent.permission;
 
 import java.util.Set;
 import java.util.Map;
+import com.miniagent.common.context.OwnerContext;
 
 /** Shared persistence contract implemented by the application module. */
 public interface SessionPermissionPersistence {
@@ -67,4 +68,16 @@ public interface SessionPermissionPersistence {
     boolean compareAndSet(String sessionId, State expected, State next);
 
     void delete(String sessionId);
+
+    default State loadOrCreate(String sessionId, OwnerContext owner) {
+        throw new UnsupportedOperationException("OWNER_BOUND_PERMISSION_REQUIRED");
+    }
+
+    default boolean compareAndSet(String sessionId, State expected, State next, OwnerContext owner) {
+        throw new UnsupportedOperationException("OWNER_BOUND_PERMISSION_REQUIRED");
+    }
+
+    default void delete(String sessionId, OwnerContext owner) {
+        throw new UnsupportedOperationException("OWNER_BOUND_PERMISSION_REQUIRED");
+    }
 }

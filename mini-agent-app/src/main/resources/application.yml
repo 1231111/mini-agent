@@ -141,6 +141,9 @@ memory:
     rollback-failure-rate: ${MEMORY_EVOLUTION_ROLLBACK_FAILURE_RATE:0.25}
 
 agent:
+  effects:
+    # Compatibility mode is explicitly unverified; production overrides this to true.
+    file-verification-required: false
   # 统一数据根（记忆/媒体/skills/workspace）。可用环境变量 MINI_AGENT_HOME 覆盖。
   # 默认：{user.home}/.miniagent ，不再写入项目仓库旁路目录。
   data-dir: ${MINI_AGENT_HOME:${user.home}/.miniagent}

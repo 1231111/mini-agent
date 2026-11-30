@@ -13,6 +13,7 @@ import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.permission.SessionPermissionStore;
 import com.miniagent.agent.permission.ToolRiskPolicy;
 import com.miniagent.agent.tool.ToolParams;
+import com.miniagent.agent.tool.ToolDescriptor;
 import com.miniagent.agent.tool.ToolRegistry;
 import com.miniagent.agent.tool.ToolResult;
 import com.miniagent.agent.tool.WorkspaceContext;
@@ -36,6 +37,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 /** Real resource-lock wait, registry dispatch, file side effect and durable journal. */
 class ToolPipelinePermissionTighteningTest {
@@ -49,6 +52,7 @@ class ToolPipelinePermissionTighteningTest {
     private ToolExecutionGuards guards;
     private FileActionJournal journal;
     private ToolPipeline pipeline;
+    private ToolRegistry registry;
     private RunScope scope;
     private Path output;
     private String writeArgs;
@@ -65,7 +69,7 @@ class ToolPipelinePermissionTighteningTest {
         AgentLoop.setCurrentSession(SESSION);
         PermissionContext.force(SESSION, PermissionMode.ACCEPT_EDITS, ConfirmPolicy.AUTO, true);
         scope = RunScope.capture().withSession(SESSION);
-        ToolRegistry registry = new ToolRegistry();
+        registry = new ToolRegistry();
         registry.registerStructured("write_file", "write isolated test output",
                 ToolParams.generateSchema(WriteFileParams.class), raw -> {
                     handlerCalls.incrementAndGet();
@@ -85,10 +89,10 @@ class ToolPipelinePermissionTighteningTest {
                     return ToolResult.success("exit_code=0");
                 });
         guards = new ToolExecutionGuards(registry, new AgentToolsProperties()) {
-            @Override public <T> T executeGuarded(String name, String args, String session,
-                                                 Callable<T> operation) throws Exception {
-                queued.countDown();
-                return super.executeGuarded(name, args, session, operation);
+            @Override public <T> T executeGuarded(ToolDescriptor descriptor, String args, String session,
+                                                 ToolInvocationBudget budget, Callable<T> operation) throws Exception {
+                if (Thread.currentThread().getName().startsWith("tool-handler-")) queued.countDown();
+                return super.executeGuarded(descriptor, args, session, budget, operation);
             }
         };
         journal = new FileActionJournal(new AgentDataPaths(data.toString()));
@@ -162,7 +166,8 @@ class ToolPipelinePermissionTighteningTest {
 
     @Test void unchangedExactApprovalRemainsValidAcrossResourceWait() throws Exception {
         permissions.setMode(SESSION, PermissionMode.ASK);
-        var approval = permissions.issueAskGrant(SESSION, "write_file", writeArgs, 60_000L);
+        var approval = permissions.issueAskGrant(SESSION, "write_file", writeArgs, 60_000L,
+                registry.capture("write_file").identity());
         assertThat(permissions.grantAskToken(SESSION, approval.token(), "write_file")).isPresent();
         ToolInvocation result = queuedCall(scope, "write_file", writeArgs, () -> { });
         assertThat(result.result().isSuccess()).as(result.text()).isTrue();
@@ -181,12 +186,80 @@ class ToolPipelinePermissionTighteningTest {
         assertRejectedWithoutSideEffect(result);
     }
 
-    @Test void revokingStandingGrantWhileQueuedPreventsActualWrite() throws Exception {
+    @Test void replacingApprovedGenerationRequiresFreshApproval() {
         permissions.setMode(SESSION, PermissionMode.ASK);
-        permissions.alwaysAllow(SESSION, "write_file");
-        ToolInvocation result = queuedCall(scope, "write_file", writeArgs,
-                () -> permissions.revokeAlwaysAllow(SESSION, "write_file"));
-        assertRejectedWithoutSideEffect(result);
+        var approval = permissions.issueAskGrant(SESSION, "write_file", writeArgs, 60_000L,
+                registry.capture("write_file").identity());
+        assertThat(permissions.grantAskToken(SESSION, approval.token(), "write_file")).isPresent();
+        registry.unregister("write_file");
+        registry.registerStructured("write_file", "replacement", ToolParams.generateSchema(WriteFileParams.class),
+                raw -> { handlerCalls.incrementAndGet(); return ToolResult.success("replacement"); });
+        ToolInvocation result = pipeline.invoke(ToolRequest.of(scope, "write_file", writeArgs, 1, "run"));
+        assertThat(result.outcome()).isEqualTo(ToolInvocation.Outcome.PERMISSION_ASK);
+        assertThat(handlerCalls).hasValue(0);
+        assertThat(output).doesNotExist();
+    }
+
+    @Test void childUsesRootApprovalAndEmitsRootEventForTheOriginalWaiter() throws Exception {
+        permissions.setMode(SESSION, PermissionMode.ASK);
+        permissions = spy(permissions);
+        pipeline = new ToolPipeline(controls, new ToolHookChain(List.of()), permissions,
+                journal, guards, registry, new ExecPolicyService("allow", "", permissions));
+        RunScope child = scope.asSubagent("child-approval", "coder", PermissionMode.ASK, data);
+        controls.start(child.sessionId());
+        var eventCenter = mock(com.miniagent.agent.core.SessionEventCenter.class);
+        var event = new java.util.concurrent.atomic.AtomicReference<String>();
+        var emitted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            if (com.miniagent.common.MessageConstants.SSE_PERMISSION_ASK.equals(invocation.getArgument(1))) {
+                event.set(invocation.getArgument(2)); emitted.countDown();
+            }
+            return null;
+        }).when(eventCenter).publish(anyString(), anyString(), anyString());
+        pipeline.setEventCenter(eventCenter);
+        FutureTask<ToolInvocation> call = new FutureTask<>(() -> pipeline.invoke(
+                ToolRequest.of(child, "write_file", writeArgs, 1, "child-run").withApprovalWait()));
+        Thread.ofVirtual().start(call);
+        assertThat(emitted.await(5, TimeUnit.SECONDS)).isTrue();
+        String token = JSON.readTree(event.get()).path("grantToken").asText();
+        assertThat(token).isNotBlank();
+        verify(eventCenter).publish(eq(SESSION), eq(com.miniagent.common.MessageConstants.SSE_PERMISSION_ASK), anyString());
+        verify(permissions, atLeastOnce()).get(eq(SESSION), any());
+        verify(permissions, never()).get(eq(child.sessionId()), any());
+        assertThat(permissions.grantAskTokenForResume(child.sessionId(), token, "write_file")).isEmpty();
+        assertThat(permissions.grantAskTokenForResume(SESSION, token, "write_file")).isPresent();
+        assertThat(call.get(5, TimeUnit.SECONDS).result().isSuccess()).isTrue();
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(output).hasContent("delivered");
+    }
+
+    @Test void childExecCannotRelaxRootBlockOrAsk() {
+        RunScope child = scope.asSubagent("child-exec", "coder", PermissionMode.ASK, data);
+        controls.start(child.sessionId());
+        permissions.setExecPolicyOverride(SESSION, ExecPolicy.BLOCK);
+        assertThat(pipeline.invoke(ToolRequest.of(child, "exec_command", "{\"command\":\"echo probe\"}", 1, "child"))
+                .outcome()).isEqualTo(ToolInvocation.Outcome.POLICY_DENIED);
+        permissions.setExecPolicyOverride(SESSION, ExecPolicy.ASK);
+        assertThat(pipeline.invoke(ToolRequest.of(child, "exec_command", "{\"command\":\"echo probe\"}", 2, "child"))
+                .outcome()).isEqualTo(ToolInvocation.Outcome.PERMISSION_ASK);
+        assertThat(handlerCalls).hasValue(0);
+    }
+
+    @Test void revokedAndReplacedGenerationCannotConsumePriorAdmission() throws Exception {
+        AtomicInteger replacementCalls = new AtomicInteger();
+        ToolInvocation result = queuedCall(scope, "write_file", writeArgs, () -> {
+            registry.unregister("write_file");
+            registry.registerStructured("write_file", "replacement",
+                    ToolParams.generateSchema(WriteFileParams.class), raw -> {
+                        replacementCalls.incrementAndGet();
+                        return ToolResult.success("replacement ran");
+                    });
+        });
+        assertThat(result.result().errorCode())
+                .isEqualTo(com.miniagent.agent.tool.ToolErrorCode.DEPENDENCY_UNAVAILABLE);
+        assertThat(handlerCalls).hasValue(0);
+        assertThat(replacementCalls).hasValue(0);
+        assertThat(output).doesNotExist();
     }
 
     private ToolInvocation queuedCall(RunScope callScope, String tool, String args,

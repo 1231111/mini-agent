@@ -95,7 +95,7 @@ check_chain "agent" \
   "mini-agent-app/src/main/java/com/miniagent/migration"
 check_chain "account" \
   "mini-agent-account/src/main/resources/db/migration" \
-  "mini-agent-account/src/main/java/com/miniagent/account/migration"
+  "mini-agent-account/src/main/java/db/migration"
 check_chain "memory-service" \
   "mini-agent-memory-service/src/main/resources/db/migration-memory" \
   "mini-agent-memory-service/src/main/java/com/miniagent/memoryservice/migration"

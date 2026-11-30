@@ -6,6 +6,7 @@ import com.miniagent.agent.memory.manager.CloudMemoryClient;
 import com.miniagent.common.context.OwnerContext;
 import com.miniagent.config.repository.UserRepository;
 import com.miniagent.config.service.FileStorageService;
+import com.miniagent.config.service.SubjectErasureGate;
 import com.miniagent.memory.MemoryStore;
 import com.miniagent.memory.contract.MemoryApi.SubjectErasureResult;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -96,8 +97,7 @@ public class SubjectErasureService {
     public Result erase(long userId, String tenantId) {
         validateOwner(userId, tenantId);
         Status afterLocal = tx.execute(ignored -> {
-            ensureGateRow(userId, tenantId);
-            String current = lockedStatus(userId, tenantId);
+            String current = SubjectErasureGate.lock(jdbc, tenantId, userId).status();
             if (Status.COMPLETE.name().equals(current)) return Status.COMPLETE;
             if (Status.PENDING_REMOTE.name().equals(current)) return Status.PENDING_REMOTE;
             eraseLocalInternal(userId, tenantId);
@@ -125,8 +125,7 @@ public class SubjectErasureService {
     public void assertWritable(String tenantId, long userId) {
         if (userId <= 0 || tenantId == null || tenantId.isBlank()) return;
         Runnable check = () -> {
-            ensureGateRow(userId, tenantId);
-            String current = lockedStatus(userId, tenantId);
+            String current = SubjectErasureGate.lock(jdbc, tenantId, userId).status();
             if (current != null && !"ACTIVE".equals(current)) {
                 throw new IllegalStateException(
                         "subject memory is being erased or has been erased; re-provision the account before writing");
@@ -231,21 +230,6 @@ public class SubjectErasureService {
                 "SELECT COUNT(*) FROM memory_subject_erasure WHERE status='PENDING_REMOTE'", Long.class));
     }
 
-    private void ensureGateRow(long userId, String tenantId) {
-        try {
-            jdbc.update("INSERT INTO memory_subject_erasure(tenant_id,user_id,subject_hash,status,"
-                            + "updated_at,next_attempt_at,attempts) VALUES(?,?,?,'ACTIVE',CURRENT_TIMESTAMP(6),"
-                            + "CURRENT_TIMESTAMP(6),0)", tenantId, userId, subjectHash(tenantId, userId));
-        } catch (DuplicateKeyException concurrentCreation) {
-            // The unique owner key arbitrates concurrent first writes; the row is locked next.
-        }
-    }
-
-    private String lockedStatus(long userId, String tenantId) {
-        return jdbc.query("SELECT status FROM memory_subject_erasure WHERE tenant_id=? AND user_id=? FOR UPDATE",
-                rs -> rs.next() ? rs.getString(1) : null, tenantId, userId);
-    }
-
     private void eraseLocalInternal(long userId, String tenantId) {
         jdbc.update("UPDATE memory_subject_erasure SET status='PENDING_LOCAL',updated_at=CURRENT_TIMESTAMP(6),"
                 + "last_error=NULL WHERE tenant_id=? AND user_id=?", tenantId, userId);
@@ -298,6 +282,8 @@ public class SubjectErasureService {
             jdbc.update("DELETE FROM agent_events WHERE tenant_id=? AND session_id=?", tenantId, session);
             jdbc.update("DELETE FROM agent_trace_steps WHERE session_id=?", session);
             jdbc.update("DELETE FROM agent_invocation_approvals WHERE session_id=?", session);
+            jdbc.update("DELETE FROM agent_invocation_standing WHERE session_id=?", session);
+            jdbc.update("DELETE FROM agent_session_permissions WHERE session_id=?", session);
             jdbc.update("DELETE FROM chat_messages WHERE conversation_id=?", session);
             jdbc.update("DELETE FROM chat_tasks WHERE user_id=? AND session_id=?", userId, session);
         }

@@ -55,6 +55,16 @@ class DesktopFlywayFreshInstallTest {
             assertThat(flyway.info().pending()).isEmpty();
             assertThat(tableExists(dataSource, "memory_subject_erasure")).isTrue();
             assertThat(tableExists(dataSource, "agent_action_receipt")).isTrue();
+            assertThat(tableExists(dataSource, "agent_action_receipt_event")).isTrue();
+
+            // A store with the successful desktop baseline and the actual latest
+            // production migrations must remain restartable under the history guard.
+            int appliedBeforeRestart = flyway.info().applied().length;
+            new DesktopFlywayConfig().desktopFlywayPostJpaInitializer(flyway, dataSource)
+                    .afterPropertiesSet();
+            assertThat(flyway.info().current().getVersion()).isEqualTo(latestResolved);
+            assertThat(flyway.info().applied()).hasSize(appliedBeforeRestart);
+            assertThat(flyway.info().pending()).isEmpty();
         } finally {
             entityManagerFactory.destroy();
         }

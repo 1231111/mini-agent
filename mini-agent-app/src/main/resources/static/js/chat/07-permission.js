@@ -168,7 +168,7 @@ function registerInlineAskCard(card, tool, display, grantToken, expiresAt) {
     if (description) description.textContent = display
         ? label + '：' + display
         : 'Agent 请求「' + label + '」权限以继续当前步骤。';
-    if (status) status.textContent = '允许一次仅限本次调用；始终允许仅对本会话生效。';
+    if (status) status.textContent = '允许一次仅限本次调用；始终允许仅对本会话及当前工具版本生效，工具变更或服务重启后需要重新确认。';
 
     const remaining = expiresAt ? Number(expiresAt) - Date.now() : 0;
     if (!tool || !grantToken) {
@@ -283,7 +283,7 @@ function denyAskTool() {
         }).catch(e => console.warn('deny approval failed', e));
     }
 }
-async function grantAskTool() {
+async function grantAskTool(alsoAllowAlways = false) {
     const tool = pendingAskTool;
     const grantToken = pendingAskGrantToken;
     const card = pendingAskCard;
@@ -292,7 +292,7 @@ async function grantAskTool() {
         const resp = await fetch(permissionUrl(), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: currentId, action: 'grant_ask', tool,
+            body: JSON.stringify({ sessionId: currentId, action: alsoAllowAlways ? 'grant_ask_and_always' : 'grant_ask', tool,
                 grantToken })
         });
         const body = await readApiBody(resp);
@@ -306,7 +306,7 @@ async function grantAskTool() {
         clearTimeout(pendingAskExpiryTimer);
         pendingAskExpiryTimer = null;
         pendingAskCard = null;
-        if (card) updateInlineAskCard(card, '已批准，Agent 正在继续执行。', 'approved');
+        if (card) updateInlineAskCard(card, '已记录批准，执行前仍会核验工具和权限状态。', 'approved');
         document.getElementById('askModal').classList.remove('show');
         setAskModalText('工具待确认');
         showAskActions();
@@ -333,39 +333,9 @@ async function grantAskTool() {
     }
 }
 
-/**
- * 「本会话始终允许」：把当前工具写进会话级白名单，再放行这一次待批的调用。
- *
- * 顺序不能反：白名单只是让「之后的同名调用」不再询问，当前这一次仍然持有一次性
- * grantToken，必须由 grantAskTool() 走 PUT /api/permission 才能继续跑。
- * 白名单请求失败时不放行 —— 否则用户以为已经记住，实际下一轮还会再问一次。
- */
+/** Approve this waiting invocation and its registration-bound standing grant together. */
 async function alwaysAllowAskTool() {
-    const tool = pendingAskTool;
-    if (!tool || !currentId) return;
-    try {
-        const resp = await fetch('/api/shell/permission/always', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId: currentId, tool })
-        });
-        const body = await readApiBody(resp);
-        if (!resp.ok || !apiSuccess(body)) {
-            throw new Error(apiFailureMessage(body, resp));
-        }
-        await grantAskTool();
-    } catch (e) {
-        console.warn('always allow failed', e);
-        if (pendingAskCard) {
-            const status = pendingAskCard.querySelector('.permission-request-status');
-            if (status) status.textContent = '没能记住这个工具：' + e.message
-                + '。仍可批准并继续这一次调用。';
-            return;
-        }
-        setAskModalText('没能记住这个工具：' + e.message + '。可以改用「批准并继续」只放行这一次。');
-        document.getElementById('askModal').classList.add('show');
-        showAskActions();
-    }
+    await grantAskTool(true);
 }
 
 function registerUserQuestionCard(card) {

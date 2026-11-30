@@ -6,6 +6,8 @@ import java.util.Optional;
 public interface ActionJournal {
     String EFFECT_RETRY_NO_DISPATCH = "EFFECT_RETRY_NO_DISPATCH";
     String EFFECT_RETRY_VERIFIED_SANDBOX = "EFFECT_RETRY_VERIFIED_SANDBOX";
+    int MAX_HISTORY_PAGE_SIZE = 200;
+    int MAX_HISTORY_OFFSET = 1_000_000;
 
     /** Returns an execution permit only after its RUNNING receipt has durably committed. */
     record Claim(boolean acquired, ActionJournalEntry entry) {
@@ -42,13 +44,36 @@ public interface ActionJournal {
     }
 
     void append(ActionJournalEntry entry);
+
+    /** Persist a pre-observation only for the exact RUNNING operation/effect attempts before mutation dispatch. */
+    default void recordEffectPre(ActionEffectEvidence evidence) {
+        throw new UnsupportedOperationException("ACTION_JOURNAL_EFFECT_EVIDENCE_REQUIRED");
+    }
+
+    /** Atomically commit operation terminal snapshot, transition event and its paired post-observation evidence. */
+    default void appendWithEffectEvidence(ActionJournalEntry operationTerminal,
+                                          ActionJournalEntry effectTerminal,
+                                          ActionEffectEvidence evidence) {
+        throw new UnsupportedOperationException("ACTION_JOURNAL_EFFECT_EVIDENCE_REQUIRED");
+    }
     Optional<ActionJournalEntry> latest(ActionJournalKey key);
     List<ActionJournalEntry> unresolved();
 
     /**
+     * Return an SQL-bounded, append-only view of state transitions for a receipt.
+     * Production implementations must validate the opaque receipt digest and enforce
+     * both bounds in the backing query. Implementations that cannot provide durable
+     * history fail closed instead of manufacturing a partial view.
+     */
+    default List<ActionJournalEvent> history(String receiptId, int limit, int offset) {
+        throw new UnsupportedOperationException("ACTION_JOURNAL_HISTORY_UNSUPPORTED");
+    }
+
+    /**
      * Explicit operator reconciliation for an unresolved receipt.  Implementations
-     * must only allow a human decision to move RUNNING/UNKNOWN to a terminal
-     * non-success state; this never replays the side effect automatically.
+     * must only allow a human decision to move UNKNOWN to a terminal non-success
+     * state. RUNNING can still have a live worker and cannot be reconciled without
+     * a separate, verifiable worker termination and fencing protocol.
      */
     default Optional<ActionJournalEntry> reconcile(String receiptId,
                                                     ActionExecutionStatus resolution,

@@ -386,11 +386,14 @@ public class GuardedHttpClient {
             request.headers().forEach(outbound::setHeader);
             ScheduledFuture<?> deadline = REQUEST_DEADLINES.schedule(outbound::cancel,
                     Math.max(1, request.timeout().toMillis()), TimeUnit.MILLISECONDS);
-            try (CloseableHttpClient client = HttpClients.custom()
+            var clientBuilder = HttpClients.custom()
                     .setConnectionManager(manager)
                     .disableRedirectHandling()
-                    .disableContentCompression()
-                    .build()) {
+                    .disableContentCompression();
+            // A server can commit a POST before returning an error or dropping
+            // the response. Transport retries cannot prove replay is safe.
+            if ("POST".equals(request.method())) clientBuilder.disableAutomaticRetries();
+            try (CloseableHttpClient client = clientBuilder.build()) {
                 try (CloseableHttpResponse response = client.execute(outbound)) {
                     Map<String, List<String>> headers = new LinkedHashMap<>();
                     for (Header header : response.getHeaders()) {

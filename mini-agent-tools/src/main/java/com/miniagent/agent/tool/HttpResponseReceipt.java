@@ -22,11 +22,28 @@ public final class HttpResponseReceipt {
     public static String from(String method, String requestedUrl, GuardedHttpClient.Response response) {
         String content = response.bodyText();
         int status = response.statusCode();
+        if ("POST".equals(method)) {
+            // A transport response, including 2xx or a business-error body,
+            // cannot establish the resulting state of an arbitrary endpoint.
+            // Do not expose URLs, query credentials or response bodies to the
+            // model: retain bounded fingerprints for independent correlation.
+            ObjectNode diagnostic = JSON.createObjectNode();
+            diagnostic.put("kind", POST_KIND);
+            diagnostic.put("schemaVersion", 1);
+            diagnostic.put("dispatchAttempted", true);
+            diagnostic.put("statusCode", status);
+            diagnostic.put("requestedUrlSha256", sha256(requestedUrl));
+            diagnostic.put("finalUrlSha256", sha256(response.finalUri() == null ? "" : response.finalUri().toString()));
+            diagnostic.put("contentCharacters", content.length());
+            diagnostic.put("contentSha256", sha256(content));
+            diagnostic.put("originMetadataOmitted", true);
+            diagnostic.put("contentOmitted", true);
+            return ToolResult.unknown("HTTP POST was dispatched; the transport response does not verify "
+                    + "the business outcome. Verify the remote state before any retry.", diagnostic.toString()).legacyText();
+        }
         boolean success = status >= 200 && status < 300;
         ObjectNode result = JSON.createObjectNode();
-        boolean write = "POST".equals(method);
-        boolean unknown = write && !success && (status < 400 || status == 408 || status >= 500);
-        result.put("kind", write ? POST_KIND : GET_KIND);
+        result.put("kind", GET_KIND);
         result.put("schemaVersion", 1);
         result.put("success", success);
         result.put("statusCode", status);
@@ -35,7 +52,7 @@ public final class HttpResponseReceipt {
         result.put("contentCharacters", content.length());
         result.put("contentSha256", sha256(content));
         if (!success) {
-            ToolErrorCode code = unknown ? ToolErrorCode.OUTCOME_UNKNOWN : switch (status) {
+            ToolErrorCode code = switch (status) {
                 case 401, 403 -> ToolErrorCode.PERMISSION_DENIED;
                 case 404, 410 -> ToolErrorCode.NOT_FOUND;
                 case 408, 504 -> ToolErrorCode.TIMEOUT;
@@ -44,10 +61,9 @@ public final class HttpResponseReceipt {
                 default -> status >= 500 ? ToolErrorCode.DEPENDENCY_UNAVAILABLE : ToolErrorCode.EXECUTION_FAILED;
             };
             result.put("errorCode", code.name());
-            result.put("status", unknown ? "unknown" : "failed");
-            result.put("error", "HTTP " + method + " returned status " + status
-                    + (unknown ? "; side effect outcome is unknown; verify before retrying" : ""));
-            result.put("retriable", !write && (status == 408 || status == 429 || status >= 500));
+            result.put("status", "failed");
+            result.put("error", "HTTP " + method + " returned status " + status);
+            result.put("retriable", status == 408 || status == 429 || status >= 500);
         }
         int length = Math.min(6_000, content.length());
         while (true) {
@@ -62,15 +78,6 @@ public final class HttpResponseReceipt {
             if (encoded.length() <= MAX_RECEIPT_CHARS) return encoded;
             if (length == 0) {
                 // Do not clip an origin into a different URL to force a receipt to fit.
-                if (write) {
-                    ObjectNode diagnostic = JSON.createObjectNode();
-                    diagnostic.put("kind", POST_KIND);
-                    diagnostic.put("statusCode", status);
-                    diagnostic.put("requestedUrlSha256", sha256(requestedUrl));
-                    diagnostic.put("originMetadataOmitted", true);
-                    return ToolResult.unknown("HTTP POST was dispatched, but origin metadata exceeds the bounded receipt size; "
-                            + "verify the remote result before retrying", diagnostic.toString()).legacyText();
-                }
                 return ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT,
                         "HTTP " + method + " origin metadata exceeds the bounded receipt size", false).legacyText();
             }

@@ -91,10 +91,11 @@ class RecoveryReadbackPolicyTest {
     void parentCheckedPredecessorCanAuthorizeOnlyItsOwnScopeAndIsConsumedOnce() {
         TaskNode node = node();
         StateSnapshot snapshot = recovery(node);
+        TaskNode scopedNode = snapshot.graph().byId(node.id());
         ExecutionEvidence evidence = readEvidence();
         var predecessor = new RecoveryExecutionGuard.Verification(snapshot.executionId(),
-                snapshot.planVersion(), "readback-predecessor", evidence);
-        RecoveryReadbackPolicy policy = new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE, predecessor);
+                snapshot.planVersion(), "readback", evidence);
+        RecoveryReadbackPolicy policy = new RecoveryReadbackPolicy(snapshot, scopedNode, LoopTurnPolicy.NONE, predecessor);
 
         assertThat(policy.denyToolInvocation("write_file", WRITE)).isNull();
         assertThat(policy.denyRewrittenToolInvocation("write_file", WRITE)).isNull();
@@ -102,7 +103,7 @@ class RecoveryReadbackPolicyTest {
 
         var stale = new RecoveryExecutionGuard.Verification("old-execution", snapshot.planVersion(),
                 "readback-predecessor", evidence);
-        assertThat(new RecoveryReadbackPolicy(snapshot, node, LoopTurnPolicy.NONE, stale)
+        assertThat(new RecoveryReadbackPolicy(snapshot, scopedNode, LoopTurnPolicy.NONE, stale)
                 .denyToolInvocation("write_file", WRITE)).isNotNull();
     }
 
@@ -151,10 +152,19 @@ class RecoveryReadbackPolicyTest {
     }
 
     private static StateSnapshot recovery(TaskNode node) {
-        TaskNode original = node.withOutput("legacy successful write receipt")
+        String evidenceEnvelope = ExecutionEvidence.build("", List.of(
+                AiMessage.from(ToolExecutionRequest.builder().id("read1").name("read_file")
+                        .arguments(READ).build()),
+                ToolExecutionResultMessage.from("read1", "read_file",
+                        ToolResult.success(COMPLETE_READ).legacyText())));
+        TaskNode readback = new TaskNode("readback", "Read the target before recovery", "file_read",
+                List.of(), List.of(), List.of(), TaskNodeStatus.SUCCESS, 100,
+                DoneWhen.note(), "", Map.of(), "", List.of(), "", 0, evidenceEnvelope);
+        TaskNode original = node.withIdentityAndDependencies(node.id(), List.of(readback.id()))
+                .withOutput("legacy successful write receipt")
                 .withToolStatus(com.miniagent.agent.tool.ToolStatus.SUCCESS);
         StateSnapshot source = new StateSnapshot(1, "session", "execution", new Goal("goal", "repair", "", "code",
-                Map.of(), List.of(), List.of()), new TaskGraph(List.of(original)), Map.of(), Map.of(), List.of(), 0);
+                Map.of(), List.of(), List.of()), new TaskGraph(List.of(readback, original)), Map.of(), Map.of(), List.of(), 0);
         StateSnapshot target = source.revisePlan(source.graph(), source.goal(), "recovery");
         return RecoveryExecutionGuard.register(target, source, target.graph());
     }

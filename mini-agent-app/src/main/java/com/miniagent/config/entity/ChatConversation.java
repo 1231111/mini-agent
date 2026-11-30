@@ -24,6 +24,10 @@ public class ChatConversation {
     @Column(nullable = false)
     private boolean deleted = false;
 
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
     /**
      * 会话绑定的工作目录（绝对路径，已规范化）。为空表示跟随默认工作区
      * {@code {dataDir}/workspace}。

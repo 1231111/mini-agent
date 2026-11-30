@@ -9,9 +9,11 @@ import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { compareFlywayMigrationSets, discoverJarMigrationVersions, parseDesktopBaselineVersion,
+    parseFlywayHistoryOutput } from './flyway-migration-set.mjs';
 
 const repository = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
 const requireThat = (condition, code) => { if (!condition) throw new Error(code); };
@@ -34,10 +36,18 @@ function argumentsOf(argv) {
         'SMOKE_INVALID_TIMEOUT');
     const bundledJava = path.join(repository, 'mini-agent-desktop/jre/bin', process.platform === 'win32' ? 'java.exe' : 'java');
     result.java ??= fs.existsSync(bundledJava) ? bundledJava : 'java';
-    if (result.java !== 'java') {
-        result.java = fs.realpathSync(result.java);
-        requireThat(fs.statSync(result.java).isFile(), 'SMOKE_INVALID_JAVA');
+    if (result.java === 'java') {
+        try {
+            const command = process.platform === 'win32' ? 'where.exe' : 'which';
+            result.java = execFileSync(command, ['java'], { encoding: 'utf8', windowsHide: true })
+                .split(/\r?\n/).map(value => value.trim()).find(Boolean);
+        } catch { throw new Error('SMOKE_JAVA_NOT_FOUND'); }
     }
+    try { result.java = fs.realpathSync(result.java); }
+    catch { throw new Error('SMOKE_INVALID_JAVA'); }
+    requireThat(fs.statSync(result.java).isFile(), 'SMOKE_INVALID_JAVA');
+    result.jarTool = path.join(path.dirname(result.java), process.platform === 'win32' ? 'jar.exe' : 'jar');
+    requireThat(fs.existsSync(result.jarTool) && fs.statSync(result.jarTool).isFile(), 'SMOKE_JAR_TOOL_NOT_FOUND');
     return result;
 }
 
@@ -91,13 +101,43 @@ async function stopChild(child) {
     requireThat(child.exitCode !== null || child.signalCode !== null, 'SMOKE_PROCESS_CLEANUP_FAILED');
 }
 
-async function inspectMigrations(configuration, home, env, evidence) {
-    const sql = `SELECT CASE WHEN COUNT(*) = 6 THEN 'SMOKE_V45_V50_OK' ELSE 'SMOKE_V45_V50_MISSING' END AS migration_check
-        FROM "flyway_schema_history" WHERE "version" IN ('45','46','47','48','49','50') AND "success" = TRUE;
-        SELECT CASE WHEN COUNT(*) = 0 THEN 'SMOKE_NO_FAILED_MIGRATIONS' ELSE 'SMOKE_FAILED_MIGRATIONS' END AS failed_check
-        FROM "flyway_schema_history" WHERE "success" = FALSE;
-        SELECT "version", "description", "success" FROM "flyway_schema_history"
-        WHERE "version" IN ('45','46','47','48','49','50') ORDER BY "installed_rank";`;
+async function artifactMigrationSet(configuration, evidence) {
+    let listing;
+    try {
+        listing = execFileSync(configuration.jarTool, ['tf', configuration.jar],
+            { encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 });
+    } catch { throw new Error('SMOKE_JAR_MIGRATION_SCAN_FAILED'); }
+    const discovered = discoverJarMigrationVersions(listing.split(/\r?\n/));
+    requireThat(discovered.versions.length > 0, 'SMOKE_JAR_MIGRATIONS_NOT_FOUND');
+
+    const inspectionRoot = path.join(evidence, 'artifact-inspection');
+    fs.mkdirSync(inspectionRoot, { mode: 0o700 });
+    try {
+        execFileSync(configuration.jarTool,
+            ['xf', configuration.jar, 'BOOT-INF/classes/application-desktop.yml'],
+            { cwd: inspectionRoot, windowsHide: true, timeout: 30_000, stdio: 'ignore' });
+    } catch { throw new Error('SMOKE_JAR_DESKTOP_CONFIG_EXTRACTION_FAILED'); }
+    const desktopConfiguration = path.join(inspectionRoot, 'BOOT-INF/classes/application-desktop.yml');
+    requireThat(fs.existsSync(desktopConfiguration) && fs.statSync(desktopConfiguration).isFile(),
+        'SMOKE_JAR_DESKTOP_CONFIG_MISSING');
+    const baseline = parseDesktopBaselineVersion(fs.readFileSync(desktopConfiguration, 'utf8'));
+    requireThat(baseline, 'SMOKE_FLYWAY_BASELINE_UNAVAILABLE');
+    const expected = compareFlywayMigrationSets(discovered.versions, baseline, [], discovered.duplicates);
+    requireThat(discovered.duplicates.length === 0, 'SMOKE_JAR_MIGRATION_VERSION_DUPLICATE');
+    fs.writeFileSync(path.join(evidence, 'artifact-migrations.json'),
+        JSON.stringify({ baselineVersion: baseline, jarMigrationVersions: discovered.versions,
+            expectedDatabaseVersions: expected.expectedVersions, duplicateVersions: discovered.duplicates }, null, 2) + '\n',
+        { flag: 'wx', mode: 0o600 });
+    return { baselineVersion: baseline, jarMigrationVersions: discovered.versions,
+        expectedDatabaseVersions: expected.expectedVersions, duplicateVersions: discovered.duplicates };
+}
+
+async function inspectMigrations(configuration, home, env, evidence, artifactMigrations) {
+    const sql = `SELECT 'SMOKE_FLYWAY_HISTORY_BEGIN' AS marker;
+        SELECT 'SMOKE_FLYWAY_ROW|' || COALESCE(CAST("version" AS VARCHAR), '') || '|'
+            || COALESCE("type", '') || '|' || CASE WHEN "success" THEN '1' ELSE '0' END AS marker
+        FROM "flyway_schema_history" ORDER BY "installed_rank";
+        SELECT 'SMOKE_FLYWAY_HISTORY_END' AS marker;`;
     const url = `jdbc:h2:file:${path.join(home, 'data/miniagent').replaceAll('\\', '/')};MODE=MySQL;IFEXISTS=TRUE;ACCESS_MODE_DATA=r`;
     const args = ['-Dloader.main=org.h2.tools.Shell', '-cp', configuration.jar,
         'org.springframework.boot.loader.launch.PropertiesLauncher', '-url', url, '-user', 'sa', '-password', '', '-sql', sql];
@@ -113,9 +153,14 @@ async function inspectMigrations(configuration, home, env, evidence) {
     } finally { clearTimeout(timer); await stopChild(child); }
     fs.writeFileSync(path.join(evidence, 'migration-check.log'), output, { flag: 'wx', mode: 0o600 });
     requireThat(!tooLarge && !timedOut && exitCode === 0
-        && output.includes('SMOKE_V45_V50_OK') && output.includes('SMOKE_NO_FAILED_MIGRATIONS')
-        && !/Exception|Error:|SMOKE_V45_V50_MISSING|SMOKE_FAILED_MIGRATIONS/.test(output), 'SMOKE_MIGRATIONS_FAILED');
-    return { versions: [45, 46, 47, 48, 49, 50], failedMigrations: 0, source: 'fresh-H2-flyway-history' };
+        && output.includes('SMOKE_FLYWAY_HISTORY_BEGIN') && output.includes('SMOKE_FLYWAY_HISTORY_END')
+        && !/Exception|Error:/.test(output), 'SMOKE_MIGRATION_HISTORY_READ_FAILED');
+    const actual = compareFlywayMigrationSets(artifactMigrations.jarMigrationVersions,
+        artifactMigrations.baselineVersion, parseFlywayHistoryOutput(output), artifactMigrations.duplicateVersions);
+    fs.writeFileSync(path.join(evidence, 'migration-set-comparison.json'),
+        JSON.stringify({ ...actual, source: 'jar-migrations-vs-fresh-flyway-history' }, null, 2) + '\n',
+        { flag: 'wx', mode: 0o600 });
+    return { ...actual, source: 'jar-migrations-vs-fresh-flyway-history' };
 }
 
 async function run(configuration) {
@@ -127,9 +172,9 @@ async function run(configuration) {
     fs.mkdirSync(home); fs.mkdirSync(userHome);
     const report = { schemaVersion: 1, mode: 'isolated-offline-startup', startedAt: new Date().toISOString(),
         targetArtifact: configuration.jar, targetSha256: await fileDigest(configuration.jar), evidence,
-        isolatedHome: home, checks: [], status: 'FAILED', modelRequests: 0,
+        isolatedHome: home, artifactMigrations: null, checks: [], status: 'FAILED', modelRequests: 0,
         excludes: ['real-LLM-quality', 'cloud-account-billing', 'MySQL', 'Redis', 'Milvus', 'native-desktop', 'exec', 'production-egress'] };
-    let child, token, token2, spawnError, gracefulShutdown = false;
+    let child, token, token2, spawnError, gracefulShutdown = false, artifactMigrations;
     const trap = http.createServer((request, response) => {
         report.modelRequests++;
         request.resume();
@@ -164,6 +209,8 @@ async function run(configuration) {
     };
     const check = (name, detail = {}) => report.checks.push({ name, status: 'PASS', ...detail });
     try {
+        artifactMigrations = await artifactMigrationSet(configuration, evidence);
+        report.artifactMigrations = artifactMigrations;
         const stdout = fs.openSync(path.join(evidence, 'backend-console.log'), 'wx', 0o600);
         try { child = spawn(configuration.java, args, { cwd: home, env, windowsHide: true, shell: false, stdio: ['ignore', stdout, stdout] }); }
         finally { fs.closeSync(stdout); }
@@ -240,8 +287,12 @@ async function run(configuration) {
         } catch { /* Cleanup below remains restricted to our own child PID. */ }
         await stopChild(child);
         check('own-child-stopped', { gracefulShutdown });
-        report.migrations = await inspectMigrations(configuration, home, env, evidence);
-        check('flyway-V45-through-V50-successful');
+        report.migrations = await inspectMigrations(configuration, home, env, evidence, artifactMigrations);
+        requireThat(report.migrations.passed, 'SMOKE_MIGRATION_SET_MISMATCH');
+        check('jar-migrations-match-successful-flyway-history', {
+            expectedVersions: report.migrations.expectedVersions,
+            actualVersions: report.migrations.successfulVersions
+        });
         requireThat(report.modelRequests === 0, 'SMOKE_UNEXPECTED_MODEL_REQUEST');
         report.status = 'PASS';
     } catch (error) {

@@ -2,8 +2,8 @@ package com.miniagent.agent.tool;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import lombok.Getter;
+import lombok.AccessLevel;
 
 import java.util.Collections;
 import java.util.Map;
@@ -17,28 +17,29 @@ import java.util.Objects;
  * 由 {@code ToolConcurrencyPolicy.profileOf(...)} 一处声明。下面的
  * {@code getTimeoutSeconds()} 等派生视图保持旧签名，调用方不必跟着改。</p>
  */
-@Data
+@Getter
 @Builder
-@AllArgsConstructor
-@NoArgsConstructor
-public class Tool {
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
+public final class Tool {
 
-    private String name;
-    private String description;
+    private final String name;
+    private final String description;
     /** JSON Schema 格式的参数描述 */
     @Builder.Default
-    private Map<String, Object> parameters = Collections.emptyMap();
+    private final Map<String, Object> parameters = Collections.emptyMap();
     @Builder.Default
-    private ToolSideEffect sideEffect = ToolSideEffect.EXTERNAL_WRITE;
+    private final ToolSideEffect sideEffect = ToolSideEffect.EXTERNAL_WRITE;
     @Builder.Default
-    private boolean idempotent = false;
+    private final ToolResourceCapability resourceCapability = ToolResourceCapability.UNCLASSIFIED;
     @Builder.Default
-    private boolean streamPrefetchSafe = false;
+    private final boolean idempotent = false;
     @Builder.Default
-    private boolean cancellable = false;
+    private final boolean streamPrefetchSafe = false;
+    @Builder.Default
+    private final boolean cancellable = false;
     /** 执行契约：预算 / 闸门 / 锁等待 / 并发范围 / 超时处置，一次声明。 */
     @Builder.Default
-    private ToolExecutionProfile executionProfile = ToolExecutionProfile.DEFAULT;
+    private final ToolExecutionProfile executionProfile = ToolExecutionProfile.DEFAULT;
 
     /**
      * 按本次参数求外层闸门的函数（返回 0 或 null 表示回退到 {@link #executionProfile}）。
@@ -47,11 +48,17 @@ public class Tool {
      * {@code mvnw package} 需要的预算差三个数量级。注册只有工具名，没有参数，
      * 所以「随调用变化的闸门」只能由参数来算。</p>
      */
-    private Function<String, Long> adaptiveTimeoutSeconds;
+    @Getter(AccessLevel.PACKAGE)
+    private final Function<String, Long> adaptiveTimeoutSeconds;
     /** 执行函数：接收参数 JSON 字符串，返回结果字符串 */
-    private Function<String, String> handler;
+    @Getter(AccessLevel.NONE)
+    private final Function<String, String> handler;
     /** 新执行器优先使用的结构化 handler；旧字符串 handler 继续兼容。 */
-    private Function<String, ToolResult> resultHandler;
+    @Getter(AccessLevel.NONE)
+    private final Function<String, ToolResult> resultHandler;
+    /** Typed prepare/dispatch adapter for file effects that require a durable journal boundary. */
+    @Getter(AccessLevel.PACKAGE)
+    private final PreparedEffectActionFactory preparedEffectActionFactory;
 
     // ─── 派生自 executionProfile 的执行契约视图（保持旧签名） ───
 
@@ -80,11 +87,15 @@ public class Tool {
      * @param argumentsJson LLM 返回的参数 JSON
      * @return 执行结果
      */
-    public String execute(String argumentsJson) {
+    String execute(String argumentsJson) {
         return executeResult(argumentsJson).legacyText();
     }
 
-    public ToolResult executeResult(String argumentsJson) {
+    ToolResult executeResult(String argumentsJson) {
+        if (preparedEffectActionFactory != null) {
+            return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                    "该副作用工具必须通过带持久回执的受控执行管道派发", false);
+        }
         ToolArgumentValidator.ValidationResult validation =
                 ToolArgumentValidator.validate(parameters, argumentsJson);
         if (!validation.valid()) {
@@ -135,5 +146,48 @@ public class Tool {
     public ToolDescriptor descriptor() {
         return new ToolDescriptor(name, description, parameters, sideEffect, idempotent,
                 streamPrefetchSafe, cancellable, executionProfile);
+    }
+
+    Tool frozenCopy() {
+        return Tool.builder().name(name).description(description)
+                .parameters(freezeMap(parameters, 0)).sideEffect(sideEffect)
+                .resourceCapability(Objects.requireNonNullElse(resourceCapability, ToolResourceCapability.UNCLASSIFIED))
+                .idempotent(idempotent).streamPrefetchSafe(streamPrefetchSafe)
+                .cancellable(cancellable).executionProfile(executionProfile)
+                .adaptiveTimeoutSeconds(adaptiveTimeoutSeconds).handler(handler)
+                .resultHandler(resultHandler).preparedEffectActionFactory(preparedEffectActionFactory).build();
+    }
+
+    private static Map<String, Object> freezeMap(Map<String, Object> input, int depth) {
+        if (input == null) return Map.of();
+        if (depth > 64) throw new IllegalArgumentException("tool schema nesting exceeds limit");
+        Map<String, Object> copy = new java.util.LinkedHashMap<>();
+        input.forEach((key, value) -> {
+            if (key == null) throw new IllegalArgumentException("tool schema key cannot be null");
+            copy.put(key, freezeValue(value, depth + 1));
+        });
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static Object freezeValue(Object value, int depth) {
+        if (depth > 64) throw new IllegalArgumentException("tool schema nesting exceeds limit");
+        if (value == null || value instanceof String || value instanceof Boolean
+                || value instanceof Byte || value instanceof Short || value instanceof Integer
+                || value instanceof Long || value instanceof Float || value instanceof Double
+                || value instanceof java.math.BigInteger || value instanceof java.math.BigDecimal) return value;
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new java.util.LinkedHashMap<>();
+            map.forEach((key, child) -> {
+                if (!(key instanceof String name)) throw new IllegalArgumentException("tool schema keys must be strings");
+                copy.put(name, freezeValue(child, depth + 1));
+            });
+            return Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof java.util.List<?> list) {
+            java.util.List<Object> copy = new java.util.ArrayList<>(list.size());
+            for (Object child : list) copy.add(freezeValue(child, depth + 1));
+            return Collections.unmodifiableList(copy);
+        }
+        throw new IllegalArgumentException("tool schema contains unsupported mutable value type");
     }
 }

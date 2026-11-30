@@ -5,12 +5,19 @@ import com.miniagent.common.event.SessionEvictedEvent;
 import com.miniagent.config.service.DatabaseConversationStore;
 import com.miniagent.config.service.DatabaseConversationStore.Conversation;
 import com.miniagent.config.service.DatabaseConversationStore.ConversationSummary;
+import com.miniagent.config.service.AuthService;
+import com.miniagent.config.service.DbSharedAskPersistence;
+import com.miniagent.config.repository.ChatTaskRepository;
+import com.miniagent.common.context.OwnerContext;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 import java.util.Objects;
@@ -25,6 +32,12 @@ public class ConversationService {
 
     @Autowired
     private DatabaseConversationStore conversationStore;
+    @Autowired
+    private DbSharedAskPersistence approvals;
+    @Autowired
+    private AuthService authService;
+    @Autowired
+    private ChatTaskRepository chatTasks;
     @Autowired(required = false)
     private SessionHistoryVectorStore sessionHistoryVectorStore;
     /**
@@ -39,13 +52,10 @@ public class ConversationService {
     @Autowired
     private ApplicationEventPublisher eventPublisher;
 
+    @Transactional
     public void resetConversation(Long userId, String sessionId) {
         if (StringUtils.isNotBlank(sessionId)) {
-            String sid = sessionId.trim();
-            if (conversationStore.deleteForUser(userId, sid)) {
-                deleteSessionHistoryVectors(sid);
-                evictSessionCaches(sid);
-            }
+            deleteOwnedConversation(userId, sessionId.trim());
         }
     }
 
@@ -61,22 +71,38 @@ public class ConversationService {
         return conversationStore.getForUserBounded(userId, sessionId);
     }
 
+    @Transactional
     public boolean deleteConversation(String sessionId) {
-        boolean ok = conversationStore.delete(sessionId);
-        if (ok) {
-            deleteSessionHistoryVectors(sessionId);
-            evictSessionCaches(sessionId);
-        }
-        return ok;
+        OwnerContext owner = OwnerContext.capture();
+        if (owner.userId() == null || StringUtils.isBlank(owner.tenantId())) return false;
+        var user = authService.getUserById(owner.userId()).orElse(null);
+        if (user == null || user.getTenantId() == null
+                || !owner.tenantId().equals(user.getTenantId().toString())) return false;
+        return deleteOwnedConversation(owner.userId(), sessionId);
     }
 
+    @Transactional
     public boolean deleteConversationForUser(Long userId, String sessionId) {
-        boolean ok = conversationStore.deleteForUser(userId, sessionId);
-        if (ok) {
-            deleteSessionHistoryVectors(sessionId);
-            evictSessionCaches(sessionId);
-        }
-        return ok;
+        return deleteOwnedConversation(userId, sessionId);
+    }
+
+    private boolean deleteOwnedConversation(Long userId, String sessionId) {
+        if (userId == null || StringUtils.isBlank(sessionId)) return false;
+        String sid = sessionId.trim();
+        var user = authService.getUserById(userId).orElse(null);
+        if (user == null || user.getTenantId() == null) return false;
+        OwnerContext owner = new OwnerContext(userId, user.getTenantId().toString());
+        if (!approvals.eraseSession(sid, owner)) return false;
+        chatTasks.softDeleteByUserIdAndSessionId(userId, sid);
+        if (!conversationStore.deleteForUser(userId, sid))
+            throw new IllegalStateException("SESSION_DELETION_CHANGED_AFTER_LOCK");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() {
+                deleteSessionHistoryVectors(sid);
+                evictSessionCaches(sid);
+            }
+        });
+        return true;
     }
 
     public boolean renameConversation(String sessionId, String newTitle) {

@@ -125,6 +125,11 @@ public class ToolExecutionGuards implements SmartInitializingSingleton {
                 name, "", Map.of(),
                 ToolSideEffect.EXTERNAL_WRITE, false, false, false,
                 ToolExecutionProfile.DEFAULT));
+        return descriptor(base, argumentsJson);
+    }
+
+    public ToolDescriptor descriptor(ToolDescriptor base, String argumentsJson) {
+        String name = base.name();
         ToolDescriptor resolved = !ToolConcurrencyPolicy.EXEC_TOOL.equals(name) ? base
                 : new ToolDescriptor(base.name(), base.description(), base.parameters(),
                         ToolConcurrencyPolicy.sideEffectOf(name, argumentsJson),
@@ -201,6 +206,12 @@ public class ToolExecutionGuards implements SmartInitializingSingleton {
     public <T> T executeGuarded(String toolName, String args, String sessionId,
                               ToolInvocationBudget budget, Callable<T> operation) throws Exception {
         ToolDescriptor descriptor = descriptor(toolName, args);
+        return executeGuarded(descriptor, args, sessionId, budget, operation);
+    }
+
+    public <T> T executeGuarded(ToolDescriptor descriptor, String args, String sessionId,
+                              ToolInvocationBudget budget, Callable<T> operation) throws Exception {
+        String toolName = descriptor.name();
         String resourceKey = resourceKey(descriptor, args, sessionId);
         Semaphore resource = resourceKey.isEmpty() ? null
                 : resourceLocks[Math.floorMod(resourceKey.hashCode(), resourceLocks.length)];

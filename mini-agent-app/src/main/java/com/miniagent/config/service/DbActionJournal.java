@@ -5,7 +5,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.miniagent.agent.execution.ActionExecutionStatus;
 import com.miniagent.agent.execution.ActionJournal;
 import com.miniagent.agent.execution.ActionJournalEntry;
+import com.miniagent.agent.execution.ActionJournalEvent;
 import com.miniagent.agent.execution.ActionJournalKey;
+import com.miniagent.agent.execution.ActionEffectEvidence;
+import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.common.io.AgentDataPaths;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
@@ -31,7 +34,9 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -46,13 +51,34 @@ import java.util.Optional;
 public final class DbActionJournal implements ActionJournal {
     private static final Logger log = LoggerFactory.getLogger(DbActionJournal.class);
     private static final String LEGACY_REVIEW_REQUIRED = "ACTION_JOURNAL_LEGACY_REVIEW_REQUIRED";
+    private static final int TERMINAL_RETENTION_BATCH_SIZE = 500;
+    private static final int TERMINAL_RETENTION_MAX_CANDIDATES = 100;
+    private static final int TERMINAL_RETENTION_MAX_QUERIES = 1_000;
+    private static final long TERMINAL_RETENTION_MAX_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final java.util.Set<String> OBSERVATION_CODES = java.util.Set.of(
+            "", "PREPARED", "EXPECTED_POSTCONDITION_OBSERVED", "FINAL_STATE_UNCHANGED",
+            "OBSERVATION_BINDING_MISMATCH", "OBSERVATION_IO_FAILURE", "OBSERVATION_NOT_AUTHORITATIVE",
+            "OBSERVATION_TIME_NOT_MONOTONIC", "OWNER_SCOPE_MISMATCH", "PATH_IDENTITY_CHANGED",
+            "POST_OBSERVATION_MISSING", "POSTCONDITION_NOT_MET", "PRE_OBSERVATION_MISSING",
+            "PRECONDITION_ALREADY_SATISFIED", "DESCRIPTOR_CLOSE_FAILED", "DESCRIPTOR_OPEN_FAILED",
+            "DESCRIPTOR_READ_FAILED", "DESCRIPTOR_READ_SIZE_INVALID", "DESCRIPTOR_REWIND_FAILED",
+            "DESCRIPTOR_STAT_FAILED", "DESCRIPTOR_STAT_FIELDS_INVALID", "DESCRIPTOR_STAT_FIELDS_UNAVAILABLE",
+            "NATIVE_FILE_OBSERVER_UNAVAILABLE", "NATIVE_STATX_UNAVAILABLE", "UNSAFE_DESCRIPTOR_PATH",
+            "DIRECTORY_CHANGED_DURING_OBSERVATION", "DIRECTORY_PATH_REBOUND", "OBSERVATION_DIRECTORY_DEPTH_EXCEEDED",
+            "PATH_COMPONENT_NOT_DIRECTORY", "TARGET_CHANGED_DURING_OBSERVATION", "TARGET_EXCEEDS_OBSERVATION_LIMIT",
+            "TARGET_NOT_REGULAR_FILE", "TARGET_PATH_REBOUND", "WORKSPACE_ROOT_CHANGED", "WORKSPACE_ROOT_NOT_CANONICAL");
+    private static final String EFFECT_EVIDENCE_COLUMNS = "receipt_key_digest,operation_attempt,effect_key_digest,effect_attempt,"
+            + "scope_digest,intent_digest,observation_nonce,observer_id,authority,outcome,reason_code,required_flag,"
+            + "dispatched_flag,pre_snapshot_json,post_snapshot_json,created_ms,updated_ms";
     private static final String COLUMNS = "key_digest,tool_name,arguments_hash,execution_status,attempt,"
             + "timestamp_ms,error_code,diagnostic_message,result_digest,session_id_hash";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate committed;
     private final Path legacyFile;
     private volatile boolean legacyReviewRequired;
+    // Rotation is per process; restart begins a new pass. It is not a distributed lease.
+    private String retentionCursor = "";
     @Value("${agent.action-journal.terminal-retention-days:3650}")
     private int terminalRetentionDays = 3650;
 
@@ -105,11 +131,18 @@ public final class DbActionJournal implements ActionJournal {
                             ? new ActionJournalEntry(old.key(), old.toolName(), old.argumentsHash(),
                             ActionExecutionStatus.UNKNOWN, old.attempt(), old.timestampEpochMillis(),
                             "OUTCOME_UNKNOWN", "旧进程退出前未确认工具结果；需人工核验", "") : old;
-                    try { insert(receipt); }
-                    catch (DuplicateKeyException alreadyImportedOrRunning) {
+                    boolean imported;
+                    try {
+                        insert(receipt);
+                        imported = true;
+                    } catch (DuplicateKeyException alreadyImportedOrRunning) {
                         // Existing database ownership always wins, even if another
                         // replica is executing a copy of the legacy action.
+                        imported = false;
                     }
+                    if (imported) appendEvent(receipt, null, receipt.status(),
+                            ActionJournalEvent.Source.LEGACY_IMPORT,
+                            receipt.errorCode(), receipt.resultDigest());
                 }
             });
         } catch (RuntimeException failure) {
@@ -146,6 +179,10 @@ public final class DbActionJournal implements ActionJournal {
                 if (existing.isEmpty()) {
                     ActionJournalEntry running = running(key, toolName, argumentsHash, 1);
                     insert(running); // Unique key arbitrates concurrent first dispatches.
+                    appendEvent(running, null, ActionExecutionStatus.RUNNING,
+                            confirmedEffect ? ActionJournalEvent.Source.EFFECT_CLAIM
+                                    : ActionJournalEvent.Source.CLAIM,
+                            "", "");
                     return new Claim(true, running);
                 }
                 ActionJournalEntry previous = existing.get();
@@ -155,7 +192,13 @@ public final class DbActionJournal implements ActionJournal {
                         || previous.status() == ActionExecutionStatus.TIMEOUT);
                 if (!sameAction(previous, toolName, argumentsHash) || !retryable) return new Claim(false, previous);
                 ActionJournalEntry running = running(key, toolName, argumentsHash, Math.addExact(previous.attempt(), 1));
-                if (replace(previous, running) == 1) return new Claim(true, running);
+                if (replace(previous, running) == 1) {
+                    appendEvent(running, previous.status(), ActionExecutionStatus.RUNNING,
+                            confirmedEffect ? ActionJournalEvent.Source.EFFECT_RETRY_CLAIM
+                                    : ActionJournalEvent.Source.RETRY_CLAIM,
+                            previous.errorCode(), previous.resultDigest());
+                    return new Claim(true, running);
+                }
                 return new Claim(false, find(key).orElseThrow());
             });
         } catch (DuplicateKeyException lostInitialClaim) {
@@ -167,14 +210,148 @@ public final class DbActionJournal implements ActionJournal {
     public void append(ActionJournalEntry entry) {
         requireLegacyReady();
         committed.executeWithoutResult(tx -> {
-            ActionJournalEntry previous = find(entry.key())
+            ActionJournalEntry previous = jdbc.query("SELECT " + COLUMNS
+                            + " FROM agent_action_receipt WHERE key_digest=? FOR UPDATE",
+                    (row, index) -> read(entry.key(), row), keyDigest(entry.key())).stream().findFirst()
                     .orElseThrow(() -> new IllegalStateException("ACTION_JOURNAL_CLAIM_REQUIRED"));
             if (!sameAction(previous, entry.toolName(), entry.argumentsHash())
                     || previous.attempt() != entry.attempt()
                     || previous.status() != ActionExecutionStatus.RUNNING || !entry.status().terminal())
                 throw new IllegalStateException("ACTION_JOURNAL_STALE_OUTCOME");
+            // The same row lock is taken by recordEffectPre before it can insert
+            // a new link. A prepared/inconsistent effect can only close through
+            // the paired atomic evidence path, never through an ordinary append.
+            List<RetentionEvidence> related = retentionEvidence(keyDigest(entry.key()));
+            if (related.size() > TERMINAL_RETENTION_BATCH_SIZE
+                    || related.stream().anyMatch(item -> !isClosedEvidence(item))) {
+                throw new IllegalStateException("ACTION_JOURNAL_UNCLOSED_EFFECT_REQUIRES_PAIRED_CLOSURE");
+            }
             if (replace(previous, entry) != 1) throw new IllegalStateException("ACTION_JOURNAL_STALE_OUTCOME");
+            appendEvent(entry, previous.status(), entry.status(),
+                    ActionJournalEvent.Source.TERMINAL_APPEND, entry.errorCode(), entry.resultDigest());
         });
+    }
+
+    @Override
+    public void recordEffectPre(ActionEffectEvidence evidence) {
+        requireLegacyReady();
+        Objects.requireNonNull(evidence, "evidence");
+        evidence.requirePreObservation();
+        String operationDigest = keyDigest(evidence.operationKey());
+        String effectDigest = keyDigest(evidence.effectKey());
+        if (operationDigest.equals(effectDigest)) {
+            throw new IllegalArgumentException("ACTION_JOURNAL_EFFECT_DISTINCT_RECEIPTS_REQUIRED");
+        }
+        committed.executeWithoutResult(tx -> {
+            // Retention locks all linked receipt rows in this same digest order.
+            // Pre-observation cannot race retention past a stale unlocked RUNNING read.
+            if (operationDigest.compareTo(effectDigest) < 0) {
+                requireRunningAttempt(evidence.operationKey(), evidence.operationAttempt());
+                requireRunningAttempt(evidence.effectKey(), evidence.effectAttempt());
+            } else {
+                requireRunningAttempt(evidence.effectKey(), evidence.effectAttempt());
+                requireRunningAttempt(evidence.operationKey(), evidence.operationAttempt());
+            }
+            for (String identity : List.of(operationDigest, effectDigest)) {
+                List<RetentionEvidence> existing = retentionEvidence(identity);
+                if (existing.size() > TERMINAL_RETENTION_BATCH_SIZE
+                        || existing.stream().anyMatch(item -> !isClosedEvidence(item))) {
+                    throw new IllegalStateException("ACTION_JOURNAL_UNCLOSED_EFFECT_REQUIRES_PAIRED_CLOSURE");
+                }
+            }
+            long now = System.currentTimeMillis();
+            String before = encodeSnapshot(evidence.before());
+            jdbc.update("INSERT INTO agent_action_effect_observation (" + EFFECT_EVIDENCE_COLUMNS
+                            + ",pre_snapshot_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    keyDigest(evidence.operationKey()), evidence.operationAttempt(), keyDigest(evidence.effectKey()),
+                    evidence.effectAttempt(), evidence.scopeDigest(), evidence.intentDigest(), hashText(evidence.observationNonce()),
+                    hashText(evidence.observerId()), evidence.authority().name(), evidence.outcome().name(), safeObservationFailure(evidence.reasonCode()),
+                    evidence.required(), false, before, null, now, now, hashText(before));
+        });
+    }
+
+    @Override
+    public void appendWithEffectEvidence(ActionJournalEntry operationEntry, ActionJournalEntry effectEntry,
+                                         ActionEffectEvidence evidence) {
+        requireLegacyReady();
+        Objects.requireNonNull(operationEntry, "operationEntry");
+        Objects.requireNonNull(effectEntry, "effectEntry");
+        Objects.requireNonNull(evidence, "evidence");
+        evidence.requireTerminals(operationEntry, effectEntry);
+        if (keyDigest(operationEntry.key()).equals(keyDigest(effectEntry.key()))
+                || evidence.isPreObservation()) {
+            throw new IllegalArgumentException("ACTION_JOURNAL_EFFECT_TERMINAL_BINDING_REQUIRED");
+        }
+        if (evidence.outcome() == EffectObserver.Outcome.APPLIED
+                && (operationEntry.status() != ActionExecutionStatus.SUCCEEDED
+                    || effectEntry.status() != ActionExecutionStatus.SUCCEEDED)) {
+            throw new IllegalArgumentException("ACTION_JOURNAL_APPLIED_EFFECT_REQUIRES_SUCCESS");
+        }
+        if (evidence.outcome() == EffectObserver.Outcome.APPLIED
+                && (ActionJournal.EFFECT_RETRY_NO_DISPATCH.equals(operationEntry.errorCode())
+                    || ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX.equals(operationEntry.errorCode())
+                    || ActionJournal.EFFECT_RETRY_NO_DISPATCH.equals(effectEntry.errorCode())
+                    || ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX.equals(effectEntry.errorCode()))) {
+            throw new IllegalArgumentException("ACTION_JOURNAL_APPLIED_EFFECT_CANNOT_GRANT_RETRY");
+        }
+        if (evidence.required() && evidence.outcome() == EffectObserver.Outcome.INDETERMINATE
+                && (operationEntry.status() != ActionExecutionStatus.UNKNOWN
+                    || effectEntry.status() != ActionExecutionStatus.UNKNOWN)) {
+            throw new IllegalArgumentException("ACTION_JOURNAL_REQUIRED_EFFECT_UNKNOWN_REQUIRES_QUARANTINE");
+        }
+        committed.executeWithoutResult(tx -> {
+            // Match pre-observation and retention's digest order to avoid a
+            // reverse-order lock cycle across operation/effect identities.
+            if (keyDigest(operationEntry.key()).compareTo(keyDigest(effectEntry.key())) < 0) {
+                requireRunningAttempt(operationEntry.key(), operationEntry.attempt());
+                requireRunningAttempt(effectEntry.key(), effectEntry.attempt());
+            } else {
+                requireRunningAttempt(effectEntry.key(), effectEntry.attempt());
+                requireRunningAttempt(operationEntry.key(), operationEntry.attempt());
+            }
+            String operationDigest = keyDigest(operationEntry.key()), effectDigest = keyDigest(effectEntry.key());
+            for (String identity : List.of(operationDigest, effectDigest)) {
+                List<RetentionEvidence> related = retentionEvidence(identity);
+                if (related.size() > TERMINAL_RETENTION_BATCH_SIZE) {
+                    throw new IllegalStateException("ACTION_JOURNAL_EFFECT_EVIDENCE_EXCEEDS_LIMIT");
+                }
+                for (RetentionEvidence item : related) {
+                    boolean current = operationDigest.equals(item.operation()) && effectDigest.equals(item.effect())
+                            && item.operationAttempt() == operationEntry.attempt()
+                            && item.effectAttempt() == effectEntry.attempt();
+                    if (!current && !isClosedEvidence(item)) {
+                        throw new IllegalStateException("ACTION_JOURNAL_UNCLOSED_EFFECT_REQUIRES_PAIRED_CLOSURE");
+                    }
+                }
+            }
+            transitionTerminal(operationEntry);
+            transitionTerminal(effectEntry);
+            int updated = jdbc.update("UPDATE agent_action_effect_observation SET authority=?,outcome=?,reason_code=?,"
+                            + "dispatched_flag=?,post_snapshot_json=?,updated_ms=? WHERE receipt_key_digest=?"
+                            + " AND operation_attempt=? AND effect_key_digest=? AND effect_attempt=?"
+                            + " AND scope_digest=? AND intent_digest=? AND observation_nonce=? AND observer_id=?"
+                            + " AND required_flag=? AND pre_snapshot_digest=? AND post_snapshot_json IS NULL"
+                            + " AND dispatched_flag=FALSE AND outcome='INDETERMINATE' AND reason_code='PREPARED'",
+                    evidence.authority().name(), evidence.outcome().name(), safeObservationFailure(evidence.reasonCode()), evidence.dispatched(),
+                    encodeSnapshot(evidence.after()), System.currentTimeMillis(), keyDigest(evidence.operationKey()),
+                    evidence.operationAttempt(), keyDigest(evidence.effectKey()), evidence.effectAttempt(),
+                    evidence.scopeDigest(), evidence.intentDigest(), hashText(evidence.observationNonce()), hashText(evidence.observerId()),
+                    evidence.required(), hashText(encodeSnapshot(evidence.before())));
+            if (updated != 1) throw new IllegalStateException("ACTION_JOURNAL_EFFECT_PRE_EVIDENCE_MISSING_OR_STALE");
+        });
+    }
+
+    private void transitionTerminal(ActionJournalEntry entry) {
+        ActionJournalEntry previous = find(entry.key())
+                .orElseThrow(() -> new IllegalStateException("ACTION_JOURNAL_CLAIM_REQUIRED"));
+        if (!sameAction(previous, entry.toolName(), entry.argumentsHash())
+                || previous.attempt() != entry.attempt()
+                || previous.status() != ActionExecutionStatus.RUNNING
+                || replace(previous, entry) != 1) {
+            throw new IllegalStateException("ACTION_JOURNAL_STALE_OUTCOME");
+        }
+        appendEvent(entry, previous.status(), entry.status(), ActionJournalEvent.Source.TERMINAL_APPEND,
+                entry.errorCode(), entry.resultDigest());
     }
 
     @Override
@@ -207,38 +384,30 @@ public final class DbActionJournal implements ActionJournal {
                 (row, index) -> read(reviewKey(row), row), bounded, boundedOffset));
     }
 
-    /**
-     * Resolve an UNKNOWN/RUNNING receipt only after an authenticated operator has
-     * decided what happened externally.  The journal remains the execution
-     * authority: no tool is invoked here and SUCCESS can never be manufactured by
-     * this endpoint.  FAILED deliberately remains retryable only when the normal
-     * idempotency policy permits it; CANCELLED permanently suppresses replay.
-     */
+    @Override
+    public List<ActionJournalEvent> history(String receiptId, int limit, int offset) {
+        requireLegacyReady();
+        String digest = normalizeReceiptId(receiptId);
+        int boundedLimit = Math.max(1, Math.min(MAX_HISTORY_PAGE_SIZE, limit));
+        int boundedOffset = Math.max(0, Math.min(MAX_HISTORY_OFFSET, offset));
+        return committed.execute(tx -> jdbc.query("SELECT event_id,receipt_key_digest,attempt,from_status,to_status,"
+                        + "event_source,error_code,result_digest,timestamp_ms FROM agent_action_receipt_event"
+                        + " WHERE receipt_key_digest=? ORDER BY event_id LIMIT ? OFFSET ?",
+                (row, index) -> readEvent(row), digest, boundedLimit, boundedOffset));
+    }
+
+    /** Neither UNKNOWN nor RUNNING proves that a timed-out worker has stopped. */
     @Override
     public Optional<ActionJournalEntry> reconcile(String receiptId,
                                                   ActionExecutionStatus resolution,
                                                   String note) {
         requireLegacyReady();
-        if (receiptId == null || !receiptId.matches("[0-9a-fA-F]{64}")) {
-            throw new IllegalArgumentException("invalid action receipt id");
-        }
+        normalizeReceiptId(receiptId);
         if (resolution != ActionExecutionStatus.FAILED
                 && resolution != ActionExecutionStatus.CANCELLED) {
             throw new IllegalArgumentException("reconciliation must resolve to FAILED or CANCELLED");
         }
-        String boundedNote = safeDiagnostic(note == null ? "" : note);
-        return committed.execute(tx -> {
-            int updated = jdbc.update("UPDATE agent_action_receipt SET execution_status=?"
-                            + ",timestamp_ms=?,error_code=?,diagnostic_message=?"
-                            + " WHERE key_digest=? AND execution_status IN ('UNKNOWN','RUNNING')",
-                    resolution.name(), System.currentTimeMillis(), "HUMAN_RECONCILED",
-                    boundedNote.isBlank() ? "operator reconciliation" : boundedNote, receiptId);
-            if (updated == 0) {
-                return Optional.empty();
-            }
-            return jdbc.query("SELECT " + COLUMNS + " FROM agent_action_receipt WHERE key_digest=?",
-                    (row, index) -> read(reviewKey(row), row), receiptId).stream().findFirst();
-        });
+        throw new IllegalStateException("ACTION_JOURNAL_WORKER_TERMINATION_PROOF_REQUIRED");
     }
 
     /**
@@ -259,11 +428,115 @@ public final class DbActionJournal implements ActionJournal {
         }
     }
 
-    int purgeTerminalReceiptsBefore(long cutoffEpochMillis) {
+    synchronized int purgeTerminalReceiptsBefore(long cutoffEpochMillis) {
         requireLegacyReady();
-        return committed.execute(status -> jdbc.update("DELETE FROM agent_action_receipt"
-                        + " WHERE timestamp_ms < ? AND execution_status IN ('SUCCEEDED','FAILED','TIMEOUT','CANCELLED')",
-                cutoffEpochMillis));
+        // Each candidate is a connected component of receipt identities joined by
+        // any historical observation, not merely a single operation/effect pair.
+        // Scan by keyset so retained/oversized groups cannot block later entries.
+        // Separate component transactions bound row locks and make a deadlock or
+        // concurrent change roll back the complete component without partial loss.
+        int removed = 0;
+        String after = retentionCursor;
+        long deadline = System.nanoTime() + TERMINAL_RETENTION_MAX_NANOS;
+        int[] queryBudget = {TERMINAL_RETENTION_MAX_QUERIES};
+        TransactionTemplate retentionTransaction = new TransactionTemplate(
+                Objects.requireNonNull(committed.getTransactionManager(), "retention transaction manager"));
+        retentionTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        retentionTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        retentionTransaction.setTimeout((int) java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(TERMINAL_RETENTION_MAX_NANOS));
+        List<String> page = retentionTransaction.execute(tx -> jdbc.query("SELECT key_digest FROM agent_action_receipt"
+                            + " WHERE key_digest > ? AND timestamp_ms < ?"
+                            + " AND execution_status IN ('SUCCEEDED','FAILED','TIMEOUT','CANCELLED')"
+                            + " ORDER BY key_digest LIMIT " + TERMINAL_RETENTION_MAX_CANDIDATES,
+                    (row, index) -> row.getString("key_digest"), after, cutoffEpochMillis));
+        if (page.isEmpty()) {
+            retentionCursor = "";
+            return 0;
+        }
+        for (String candidate : page) {
+                if (queryBudget[0] <= 0 || System.nanoTime() - deadline >= 0) return removed;
+                // Advance past a blocked/oversized component so it cannot starve
+                // unrelated receipts. The next completed pass wraps to the start.
+                retentionCursor = candidate;
+                Integer count = retentionTransaction.execute(tx -> {
+                    java.util.Set<String> component = new java.util.TreeSet<>();
+                    java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+                    boolean[] linked = {false};
+                    component.add(candidate);
+                    queue.add(candidate);
+                    while (!queue.isEmpty()) {
+                        if (--queryBudget[0] < 0 || System.nanoTime() - deadline >= 0) return 0;
+                        String identity = queue.removeFirst();
+                        List<RetentionEvidence> links = retentionEvidence(identity);
+                        if (links.size() > TERMINAL_RETENTION_BATCH_SIZE) return 0;
+                        if (!links.isEmpty()) linked[0] = true;
+                        for (RetentionEvidence link : links) {
+                            for (String related : new String[]{link.operation(), link.effect()}) {
+                                // Malformed/orphan evidence is never deleted by retention.
+                                if (related == null || !related.matches("[0-9a-f]{64}")) return 0;
+                                if (component.add(related)) {
+                                    if (component.size() > TERMINAL_RETENTION_BATCH_SIZE) return 0;
+                                    queue.addLast(related);
+                                }
+                            }
+                        }
+                    }
+
+                    // Lock in exactly the same order as recordEffectPre. Missing,
+                    // unresolved, or not-yet-expired members preserve the group.
+                    java.util.Map<String, Integer> attempts = new java.util.HashMap<>();
+                    for (String identity : component) {
+                        if (--queryBudget[0] < 0 || System.nanoTime() - deadline >= 0) return 0;
+                        List<Object[]> receipts = jdbc.query("SELECT execution_status,timestamp_ms,attempt"
+                                        + " FROM agent_action_receipt WHERE key_digest=? FOR UPDATE",
+                                (row, index) -> new Object[]{row.getString(1), row.getLong(2), row.getInt(3)}, identity);
+                        if (receipts.size() != 1) return 0;
+                        Object[] receipt = receipts.get(0);
+                        if (!java.util.Set.of("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED").contains(receipt[0])
+                                || (long) receipt[1] >= cutoffEpochMillis || (int) receipt[2] < 1
+                                || linked[0] && !"SUCCEEDED".equals(receipt[0])) return 0;
+                        attempts.put(identity, (int) receipt[2]);
+                    }
+
+                    // Re-read all links after acquiring the locks. A concurrent
+                    // pre-observation must acquire these same locks before insert.
+                    // New edges or recent evidence make the entire group ineligible.
+                    for (String identity : component) {
+                        if (--queryBudget[0] < 0 || System.nanoTime() - deadline >= 0) return 0;
+                        List<RetentionEvidence> links = retentionEvidence(identity);
+                        if (links.size() > TERMINAL_RETENTION_BATCH_SIZE) return 0;
+                        for (RetentionEvidence link : links) {
+                            if (!component.contains(link.operation()) || !component.contains(link.effect())
+                                    || link.updated() >= cutoffEpochMillis || !isClosedEvidence(link)
+                                    || attempts.get(link.operation()) < link.operationAttempt()
+                                    || attempts.get(link.effect()) < link.effectAttempt()) return 0;
+                            if (queryBudget[0] < 2 || System.nanoTime() - deadline >= 0) return 0;
+                            queryBudget[0] -= 2;
+                            if (!hasSuccessfulTerminalEvent(link.operation(), link.operationAttempt())
+                                    || !hasSuccessfulTerminalEvent(link.effect(), link.effectAttempt())) return 0;
+                        }
+                    }
+                    if (queryBudget[0] < 3 || System.nanoTime() - deadline >= 0) return 0;
+                    queryBudget[0] -= 3;
+                    String placeholders = String.join(",", java.util.Collections.nCopies(component.size(), "?"));
+                    Object[] keys = component.toArray();
+                    Object[] evidenceKeys = java.util.Arrays.copyOf(keys, keys.length * 2);
+                    System.arraycopy(keys, 0, evidenceKeys, keys.length, keys.length);
+                    jdbc.update("DELETE FROM agent_action_effect_observation WHERE receipt_key_digest IN ("
+                            + placeholders + ") OR effect_key_digest IN (" + placeholders + ")", evidenceKeys);
+                    jdbc.update("DELETE FROM agent_action_receipt_event WHERE receipt_key_digest IN (" + placeholders + ")", keys);
+                    Object[] deleteArguments = java.util.Arrays.copyOf(keys, keys.length + 1);
+                    deleteArguments[keys.length] = cutoffEpochMillis;
+                    int deleted = jdbc.update("DELETE FROM agent_action_receipt WHERE key_digest IN (" + placeholders + ")"
+                                    + " AND timestamp_ms < ? AND execution_status IN ('SUCCEEDED','FAILED','TIMEOUT','CANCELLED')",
+                            deleteArguments);
+                    if (deleted != component.size()) throw new IllegalStateException("ACTION_JOURNAL_RETENTION_CAS_FAILED");
+                    return deleted;
+                });
+                removed = Math.addExact(removed, Objects.requireNonNull(count));
+        }
+        if (page.size() < TERMINAL_RETENTION_MAX_CANDIDATES) retentionCursor = "";
+        return removed;
     }
 
     private static ActionJournalKey reviewKey(java.sql.ResultSet row) throws java.sql.SQLException {
@@ -277,11 +550,168 @@ public final class DbActionJournal implements ActionJournal {
                 (row, index) -> read(key, row), keyDigest(key)).stream().findFirst();
     }
 
+    /** At most one more than the allowed component size, so excess evidence fails closed. */
+    private List<RetentionEvidence> retentionEvidence(String identity) {
+        return jdbc.query("SELECT receipt_key_digest,operation_attempt,effect_key_digest,effect_attempt,"
+                        + "scope_digest,intent_digest,observation_nonce,observer_id,authority,outcome,reason_code,"
+                        + "dispatched_flag,pre_snapshot_json,pre_snapshot_digest,post_snapshot_json,created_ms,updated_ms"
+                        + " FROM agent_action_effect_observation WHERE receipt_key_digest=? OR effect_key_digest=? LIMIT "
+                        + (TERMINAL_RETENTION_BATCH_SIZE + 1),
+                (row, index) -> new RetentionEvidence(row.getString(1), row.getInt(2), row.getString(3), row.getInt(4),
+                        row.getString(5), row.getString(6), row.getString(7), row.getString(8), row.getString(9),
+                        row.getString(10), row.getString(11), row.getBoolean(12), row.getString(13), row.getString(14),
+                        row.getString(15), row.getLong(16), row.getLong(17)), identity, identity);
+    }
+
+    /** The exact observation attempt must have one unambiguous successful terminal event. */
+    private boolean hasSuccessfulTerminalEvent(String identity, int attempt) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT CASE WHEN COUNT(*)=1 AND"
+                        + " SUM(CASE WHEN event_source='TERMINAL_APPEND' AND from_status='RUNNING'"
+                        + " AND to_status='SUCCEEDED' AND error_code NOT IN (?,?) THEN 1 ELSE 0 END)=1"
+                        + " THEN TRUE ELSE FALSE END FROM agent_action_receipt_event"
+                        + " WHERE receipt_key_digest=? AND attempt=?"
+                        + " AND event_source IN ('TERMINAL_APPEND','HUMAN_RECONCILE')",
+                Boolean.class, ActionJournal.EFFECT_RETRY_NO_DISPATCH,
+                ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX, identity, attempt));
+    }
+
+    /** Only a complete, bound and authoritative applied observation is safe to age out. */
+    private static boolean isClosedEvidence(RetentionEvidence item) {
+        if (item == null || !isSha256(item.operation()) || !isSha256(item.effect())
+                || item.operation().equals(item.effect()) || item.operationAttempt() < 1 || item.effectAttempt() < 1
+                || !isSha256(item.scope()) || !isSha256(item.intent()) || !isSha256(item.nonce())
+                || !isSha256(item.observer()) || !"AUTHORITATIVE".equals(item.authority())
+                || !"APPLIED".equals(item.outcome()) || !"EXPECTED_POSTCONDITION_OBSERVED".equals(item.reason())
+                || !item.dispatched() || item.pre() == null || item.post() == null
+                || item.pre().length() > 65_536 || item.post().length() > 65_536
+                || !isSha256(item.preDigest()) || !hashText(item.pre()).equals(item.preDigest())
+                || item.created() < 0 || item.updated() < item.created()) return false;
+        try {
+            PersistedEffectSnapshot before = JSON.readerFor(PersistedEffectSnapshot.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(item.pre());
+            PersistedEffectSnapshot after = JSON.readerFor(PersistedEffectSnapshot.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).readValue(item.post());
+            return validRetentionSnapshot(before, item) && validRetentionSnapshot(after, item)
+                    && before.ownerDigest().equals(after.ownerDigest())
+                    && before.workspaceIdentity().equals(after.workspaceIdentity())
+                    && before.targetIdentity().equals(after.targetIdentity())
+                    && before.pathIdentity().equals(after.pathIdentity())
+                    && after.capturedAtMonotonicNanos() > before.capturedAtMonotonicNanos()
+                    && (before.exists() != after.exists()
+                        || !before.fileIdentityDigest().equals(after.fileIdentityDigest())
+                        || before.sizeBytes() != after.sizeBytes()
+                        || before.modifiedAtMillis() != after.modifiedAtMillis()
+                        || !before.contentSha256().equals(after.contentSha256()));
+        } catch (Exception malformed) { return false; }
+    }
+
+    private static boolean validRetentionSnapshot(PersistedEffectSnapshot snapshot, RetentionEvidence item) {
+        if (snapshot == null || !snapshot.authoritative() || !"".equals(snapshot.failureCode())
+                || !item.observer().equals(snapshot.observerId()) || !item.intent().equals(snapshot.intentDigest())
+                || !item.nonce().equals(snapshot.observationNonce()) || !isSha256(snapshot.ownerDigest())
+                || !isSha256(snapshot.workspaceIdentity()) || !isSha256(snapshot.targetIdentity())
+                || !isSha256(snapshot.pathIdentity()) || snapshot.sizeBytes() < 0) return false;
+        return snapshot.exists()
+                ? isSha256(snapshot.fileIdentityDigest()) && isSha256(snapshot.contentSha256())
+                : "".equals(snapshot.fileIdentityDigest()) && "".equals(snapshot.contentSha256())
+                    && snapshot.sizeBytes() == 0 && snapshot.modifiedAtMillis() == 0;
+    }
+
+    private static boolean isSha256(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
+    }
+
+    private record RetentionEvidence(String operation, int operationAttempt, String effect, int effectAttempt,
+                                     String scope, String intent, String nonce, String observer, String authority,
+                                     String outcome, String reason, boolean dispatched, String pre, String preDigest,
+                                     String post, long created, long updated) { }
+
+    private void requireRunningAttempt(ActionJournalKey key, int attempt) {
+        ActionJournalEntry current = jdbc.query("SELECT " + COLUMNS
+                        + " FROM agent_action_receipt WHERE key_digest=? FOR UPDATE",
+                (row, index) -> read(key, row), keyDigest(key)).stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("ACTION_JOURNAL_CLAIM_REQUIRED"));
+        if (current.status() != ActionExecutionStatus.RUNNING || current.attempt() != attempt) {
+            throw new IllegalStateException("ACTION_JOURNAL_STALE_OUTCOME");
+        }
+    }
+
+    private static String encodeSnapshot(EffectObserver.Snapshot snapshot) {
+        if (snapshot == null) return null;
+        PersistedEffectSnapshot safe = new PersistedEffectSnapshot(hashText(snapshot.observerId()), hashText(snapshot.ownerId()),
+                snapshot.intentDigest(), hashText(snapshot.observationNonce()), snapshot.workspaceIdentity(),
+                snapshot.targetIdentity(), snapshot.pathIdentity(), snapshot.authoritative(), snapshot.exists(),
+                snapshot.fileIdentity().isEmpty() ? "" : hashText(snapshot.fileIdentity()), snapshot.sizeBytes(),
+                snapshot.modifiedAtMillis(), snapshot.contentSha256(), safeObservationFailure(snapshot.failureCode()),
+                snapshot.capturedAtMonotonicNanos());
+        try {
+            return JSON.writeValueAsString(safe);
+        } catch (Exception failure) {
+            throw new IllegalStateException("ACTION_JOURNAL_EFFECT_SNAPSHOT_ENCODING_FAILED");
+        }
+    }
+
+    private record PersistedEffectSnapshot(String observerId, String ownerDigest, String intentDigest,
+                                          String observationNonce, String workspaceIdentity,
+                                          String targetIdentity, String pathIdentity, boolean authoritative,
+                                          boolean exists, String fileIdentityDigest, long sizeBytes,
+                                          long modifiedAtMillis, String contentSha256, String failureCode,
+                                          long capturedAtMonotonicNanos) { }
+
+    private static String safeObservationFailure(String value) {
+        return OBSERVATION_CODES.contains(value) ? value : "UNCLASSIFIED";
+    }
+
+    private static String hashText(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(Objects.requireNonNullElse(value, "").getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("ACTION_JOURNAL_HASH_UNAVAILABLE", impossible);
+        }
+    }
+
     private void insert(ActionJournalEntry entry) {
         jdbc.update("INSERT INTO agent_action_receipt (" + COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?)",
                 keyDigest(entry.key()), entry.toolName(), entry.argumentsHash(), entry.status().name(),
                 entry.attempt(), entry.timestampEpochMillis(), safeCode(entry.errorCode()),
                 safeDiagnostic(entry), safeDigest(entry.resultDigest()), sessionIdHash(entry.key().sessionId()));
+    }
+
+    private void appendEvent(ActionJournalEntry entry, ActionExecutionStatus from,
+                             ActionExecutionStatus to, ActionJournalEvent.Source source,
+                             String errorCode, String resultDigest) {
+        appendEvent(keyDigest(entry.key()), entry.attempt(), entry.timestampEpochMillis(),
+                from, to, source, errorCode, resultDigest);
+    }
+
+    private void appendEvent(String receiptDigest, int attempt, long timestampEpochMillis,
+                             ActionExecutionStatus from, ActionExecutionStatus to,
+                             ActionJournalEvent.Source source, String errorCode, String resultDigest) {
+        jdbc.update("INSERT INTO agent_action_receipt_event"
+                        + " (receipt_key_digest,attempt,from_status,to_status,event_source,error_code,result_digest,timestamp_ms)"
+                        + " VALUES (?,?,?,?,?,?,?,?)",
+                receiptDigest, attempt, from == null ? null : from.name(), to.name(),
+                source.name(), safeCode(Objects.requireNonNullElse(errorCode, "")),
+                safeDigest(Objects.requireNonNullElse(resultDigest, "")), timestampEpochMillis);
+    }
+
+    private static ActionJournalEvent readEvent(java.sql.ResultSet row) throws java.sql.SQLException {
+        String from = row.getString("from_status");
+        return new ActionJournalEvent(row.getLong("event_id"), row.getString("receipt_key_digest"),
+                row.getInt("attempt"), from == null ? null : ActionExecutionStatus.valueOf(from),
+                ActionExecutionStatus.valueOf(row.getString("to_status")),
+                ActionJournalEvent.Source.valueOf(row.getString("event_source")),
+                row.getString("error_code"), row.getString("result_digest"), row.getLong("timestamp_ms"));
+    }
+
+    private static String normalizeReceiptId(String receiptId) {
+        if (receiptId == null || !receiptId.matches("[0-9a-fA-F]{64}")) {
+            throw new IllegalArgumentException("invalid action receipt id");
+        }
+        return receiptId.toLowerCase(Locale.ROOT);
     }
 
     private int replace(ActionJournalEntry previous, ActionJournalEntry next) {
@@ -325,11 +755,6 @@ public final class DbActionJournal implements ActionJournal {
         // Tool messages may include provider bodies, user data or credentials.
         // Store only a fixed recovery hint; request/trace storage owns diagnostics.
         return entry.status() == ActionExecutionStatus.UNKNOWN ? "工具结果待核验，禁止自动重试" : "";
-    }
-
-    private static String safeDiagnostic(String note) {
-        String normalized = note.replaceAll("[\\r\\n\\t]+", " ").trim();
-        return normalized.length() <= 1000 ? normalized : normalized.substring(0, 1000);
     }
 
     private static String keyDigest(ActionJournalKey key) {

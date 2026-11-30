@@ -2,6 +2,8 @@ package com.miniagent.agent.permission;
 
 import com.miniagent.common.event.SessionEvictedEvent;
 import com.miniagent.common.permission.ExecPolicy;
+import com.miniagent.agent.tool.RegistrationIdentity;
+import com.miniagent.common.context.OwnerContext;
 import jakarta.annotation.PostConstruct;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -100,8 +102,18 @@ public class SessionPermissionStore {
     private ToolRiskPolicy toolRisk = new ToolRiskPolicy();
     private static final long WAITER_LEASE_MILLIS = TimeUnit.SECONDS.toMillis(15);
     private final ConcurrentHashMap<String, String> sharedWaiters = new ConcurrentHashMap<>();
+    private record StandingKey(String session, String tool, OwnerContext owner) { }
+    private record PendingStanding(OwnerContext owner, long epoch) { }
+    /** Local-mode approval and revocation use the same monitor as pending waiters. */
+    private final Map<StandingKey, Long> localStandingEpochs = new HashMap<>();
+    private final Map<StandingKey, RegistrationIdentity> localStanding = new HashMap<>();
+    private final Map<String, PendingStanding> localPendingStanding = new HashMap<>();
 
-    public record ApprovedAsk(AskGrant grant, boolean resumeAttached, boolean approved) {
+    public record ApprovedAsk(AskGrant grant, boolean resumeAttached, boolean approved,
+                              SharedAskPersistence.DecisionSource source) {
+        public ApprovedAsk(AskGrant grant, boolean resumeAttached, boolean approved) {
+            this(grant, resumeAttached, approved, SharedAskPersistence.DecisionSource.NONE);
+        }
     }
 
     public SessionPermissionStore() {
@@ -133,6 +145,10 @@ public class SessionPermissionStore {
     }
 
     public SessionPerm get(String sessionId) {
+        return get(sessionId, OwnerContext.capture());
+    }
+
+    public SessionPerm get(String sessionId, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId)) {
             return defaults();
         }
@@ -142,7 +158,7 @@ public class SessionPermissionStore {
                     .permission();
         }
         SessionPermissionPersistence.State state =
-                persistence.loadOrCreate(sessionId);
+                persistence.loadOrCreate(sessionId, owner);
         return cache(sessionId, state).permission();
     }
 
@@ -193,6 +209,11 @@ public class SessionPermissionStore {
 
     private void update(
             String sessionId, UnaryOperator<SessionPerm> mutation) {
+        update(sessionId, OwnerContext.capture(), mutation);
+    }
+
+    private void update(
+            String sessionId, OwnerContext owner, UnaryOperator<SessionPerm> mutation) {
         if (persistence == null) {
             bySession.compute(sessionId, (key, current) -> {
                 Cached base = current == null
@@ -205,11 +226,11 @@ public class SessionPermissionStore {
         }
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
             SessionPermissionPersistence.State expected =
-                    persistence.loadOrCreate(sessionId);
+                    persistence.loadOrCreate(sessionId, owner);
             SessionPerm nextPermission = mutation.apply(fromState(expected));
             SessionPermissionPersistence.State next =
                     toState(nextPermission, expected.version() + 1L);
-            if (persistence.compareAndSet(sessionId, expected, next)) {
+            if (persistence.compareAndSet(sessionId, expected, next, owner)) {
                 cache(sessionId, next);
                 return;
             }
@@ -373,15 +394,35 @@ public class SessionPermissionStore {
      */
     public AskGrant issueAskGrant(String sessionId, String toolName,
                                   String arguments, long ttlMillis) {
+        return issueAskGrant(sessionId, toolName, arguments, ttlMillis, null);
+    }
+
+    public AskGrant issueAskGrant(String sessionId, String toolName,
+                                  String arguments, long ttlMillis, RegistrationIdentity identity) {
+        return issueAskGrant(sessionId, toolName, arguments, ttlMillis, identity, OwnerContext.capture());
+    }
+
+    public AskGrant issueAskGrant(String sessionId, String toolName,
+                                  String arguments, long ttlMillis, RegistrationIdentity identity, OwnerContext owner) {
         long now = System.currentTimeMillis();
         long ttl = Math.max(1_000L, ttlMillis);
         return issueAskGrantUntil(sessionId, toolName, arguments,
-                now > Long.MAX_VALUE - ttl ? Long.MAX_VALUE : now + ttl);
+                now > Long.MAX_VALUE - ttl ? Long.MAX_VALUE : now + ttl, identity, owner);
     }
 
     /** Absolute upper bound, including deadlines shorter than the normal one-second TTL floor. */
     public AskGrant issueAskGrantUntil(String sessionId, String toolName,
                                       String arguments, long expiresAtEpochMillis) {
+        return issueAskGrantUntil(sessionId, toolName, arguments, expiresAtEpochMillis, null);
+    }
+
+    public AskGrant issueAskGrantUntil(String sessionId, String toolName,
+                                      String arguments, long expiresAtEpochMillis, RegistrationIdentity identity) {
+        return issueAskGrantUntil(sessionId, toolName, arguments, expiresAtEpochMillis, identity, OwnerContext.capture());
+    }
+
+    public AskGrant issueAskGrantUntil(String sessionId, String toolName,
+                                      String arguments, long expiresAtEpochMillis, RegistrationIdentity identity, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(toolName)) {
             return null;
         }
@@ -390,9 +431,9 @@ public class SessionPermissionStore {
         long now = System.currentTimeMillis();
         if (sharedAsks != null) {
             if (expiresAtEpochMillis <= now) return null;
-            AskGrant grant = new AskGrant(newToken(), tool, digest, expiresAtEpochMillis);
+            AskGrant grant = new AskGrant(newToken(), tool, digest, expiresAtEpochMillis, identity);
             if (!sharedAsks.insert(sessionId, new SharedAskPersistence.State(
-                    grant, SharedAskPersistence.Status.PENDING, null, 0L, 0L))) {
+                    grant, SharedAskPersistence.Status.PENDING, null, 0L, 0L), owner)) {
                 throw new IllegalStateException("Unable to persist pending tool approval");
             }
             return grant;
@@ -405,12 +446,16 @@ public class SessionPermissionStore {
             for (Map.Entry<String, AskGrant> entry : pendingAskGrants.entrySet()) {
                 AskGrant existing = entry.getValue();
                 if (entry.getKey().startsWith(prefix) && existing.toolName().equals(tool)
-                        && existing.argumentsDigest().equals(digest)) {
+                        && existing.argumentsDigest().equals(digest)
+                        && Objects.equals(existing.registrationIdentity(), identity)
+                        && Objects.equals(Optional.ofNullable(localPendingStanding.get(entry.getKey()))
+                                .map(PendingStanding::owner).orElse(null), owner)) {
                     if (!existing.expired(now) && existing.expiresAtEpochMillis() <= expiresAtEpochMillis)
                         return existing;
                     // A previously longer approval cannot remain usable past a tighter deadline.
                     pendingAskGrants.remove(entry.getKey(), existing);
                     approvedAskWaiters.remove(entry.getKey());
+                    localPendingStanding.remove(entry.getKey());
                     approvedAskWaiters.notifyAll();
                 }
             }
@@ -423,10 +468,12 @@ public class SessionPermissionStore {
                 evictOnePendingLocked();
             }
             AskGrant grant = new AskGrant(
-                    newToken(), tool, digest, expiresAtEpochMillis);
+                    newToken(), tool, digest, expiresAtEpochMillis, identity);
             String key = pendingKey(sessionId, grant.token());
             approvedAskWaiters.put(key, new ApprovedAsk(grant, false, false));
             pendingAskGrants.put(key, grant);
+            StandingKey standingKey = new StandingKey(sessionId, tool, owner);
+            localPendingStanding.put(key, new PendingStanding(owner, localStandingEpochs.getOrDefault(standingKey, 0L)));
             return grant;
         }
     }
@@ -439,6 +486,7 @@ public class SessionPermissionStore {
             }
             if (pendingAskGrants.remove(entry.getKey(), entry.getValue())) {
                 approvedAskWaiters.remove(entry.getKey());
+                localPendingStanding.remove(entry.getKey());
             }
         }
         // 已批准但还没被等待线程取走的 waiter 不能因为 pending 已被移除就清掉 ——
@@ -446,6 +494,7 @@ public class SessionPermissionStore {
         // 这里只回收彻底过期的那些，它们本来也只会让等待方拿到 empty。
         approvedAskWaiters.entrySet().removeIf(
                 e -> e.getValue().grant().expired(now));
+        localPendingStanding.keySet().removeIf(key -> !approvedAskWaiters.containsKey(key));
     }
 
     /** Caller must hold the {@code approvedAskWaiters} monitor. */
@@ -458,6 +507,7 @@ public class SessionPermissionStore {
         AskGrant evicted = pendingAskGrants.remove(victim);
         if (evicted != null) {
             approvedAskWaiters.remove(victim);
+            localPendingStanding.remove(victim);
             approvedAskWaiters.notifyAll();
         }
     }
@@ -469,17 +519,21 @@ public class SessionPermissionStore {
      * 重复绑定直接失败，避免同一个 token 唤醒两条工具调用。</p>
      */
     public boolean attachAskResume(String sessionId, String token) {
+        return attachAskResume(sessionId, token, OwnerContext.capture());
+    }
+
+    public boolean attachAskResume(String sessionId, String token, OwnerContext ownerContext) {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return false;
         }
         if (sharedAsks != null) {
             long now = System.currentTimeMillis();
-            var state = sharedAsks.load(sessionId, token.trim()).orElse(null);
+            var state = sharedAsks.load(sessionId, token.trim(), ownerContext).orElse(null);
             if (state == null || state.status() != SharedAskPersistence.Status.PENDING
                     || state.grant().expired(now) || state.waiterToken() != null) return false;
             String owner = UUID.randomUUID().toString();
             if (!sharedAsks.compareAndSet(sessionId, state, state.next(state.status(), owner,
-                    Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)))) return false;
+                    Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)), ownerContext)) return false;
             sharedWaiters.put(pendingKey(sessionId, token.trim()), owner);
             return true;
         }
@@ -490,6 +544,7 @@ public class SessionPermissionStore {
             if (waiting == null) {
                 return false;
             }
+            if (!Objects.equals(Optional.ofNullable(localPendingStanding.get(key)).map(PendingStanding::owner).orElse(null), ownerContext)) return false;
             if (waiting.grant().expired(now)) {
                 pendingAskGrants.remove(key, waiting.grant());
                 approvedAskWaiters.remove(key, waiting);
@@ -513,7 +568,7 @@ public class SessionPermissionStore {
             return false;
         }
         if (sharedAsks != null) {
-            var state = sharedAsks.load(sessionId, token.trim()).orElse(null);
+            var state = sharedAsks.load(sessionId, token.trim(), OwnerContext.capture()).orElse(null);
             return state != null && state.status() == SharedAskPersistence.Status.PENDING
                     && state.live(System.currentTimeMillis());
         }
@@ -539,10 +594,16 @@ public class SessionPermissionStore {
     public Optional<AskGrant> awaitAskApproval(String sessionId, String token, long timeoutMillis,
                                              java.util.function.BooleanSupplier stopRequested)
             throws InterruptedException {
+        return awaitAskApproval(sessionId, token, timeoutMillis, stopRequested, OwnerContext.capture());
+    }
+
+    public Optional<AskGrant> awaitAskApproval(String sessionId, String token, long timeoutMillis,
+                                             java.util.function.BooleanSupplier stopRequested, OwnerContext ownerContext)
+            throws InterruptedException {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return Optional.empty();
         }
-        if (sharedAsks != null) return awaitSharedApproval(sessionId, token.trim(), timeoutMillis, stopRequested);
+        if (sharedAsks != null) return awaitSharedApproval(sessionId, token.trim(), timeoutMillis, stopRequested, ownerContext);
         String key = pendingKey(sessionId, token.trim());
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMillis));
         while (true) {
@@ -565,6 +626,7 @@ public class SessionPermissionStore {
                 if (waiting == null) {
                     return Optional.empty();
                 }
+                if (!Objects.equals(Optional.ofNullable(localPendingStanding.get(key)).map(PendingStanding::owner).orElse(null), ownerContext)) return Optional.empty();
                 if (stop) {
                     abandonLocked(key, waiting);
                     return Optional.empty();
@@ -576,7 +638,8 @@ public class SessionPermissionStore {
                 }
                 if (waiting.approved()) {
                     approvedAskWaiters.remove(key, waiting);
-                    return Optional.of(waiting.grant());
+                    localPendingStanding.remove(key);
+                    return Optional.of(waiting.grant().withDecisionSource(waiting.source()));
                 }
                 long remain = deadline - System.nanoTime();
                 if (remain <= 0L) {
@@ -601,12 +664,13 @@ public class SessionPermissionStore {
     private void abandonLocked(String key, ApprovedAsk waiting) {
         pendingAskGrants.remove(key, waiting.grant());
         approvedAskWaiters.remove(key, waiting);
+        localPendingStanding.remove(key);
         approvedAskWaiters.notifyAll();
     }
 
     /** Only the original live waiter may consume approval; no worker adopts another execution's token. */
     private Optional<AskGrant> awaitSharedApproval(String session, String token, long timeoutMillis,
-                                                   java.util.function.BooleanSupplier stopRequested)
+                                                   java.util.function.BooleanSupplier stopRequested, OwnerContext ownerContext)
             throws InterruptedException {
         String key = pendingKey(session, token);
         String owner = sharedWaiters.get(key);
@@ -617,57 +681,60 @@ public class SessionPermissionStore {
             while (true) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Approval wait interrupted");
                 if ((stopRequested != null && stopRequested.getAsBoolean()) || System.nanoTime() - started >= budget) {
-                    abandonShared(session, token, owner); return Optional.empty();
+                    abandonShared(session, token, owner, ownerContext); return Optional.empty();
                 }
-                var state = sharedAsks.load(session, token).orElse(null);
+                var state = sharedAsks.load(session, token, ownerContext).orElse(null);
                 long now = System.currentTimeMillis();
                 if (state == null || !owner.equals(state.waiterToken()) || !state.live(now)) {
-                    abandonShared(session, token, owner); return Optional.empty();
+                    abandonShared(session, token, owner, ownerContext); return Optional.empty();
                 }
                 if (state.status() == SharedAskPersistence.Status.APPROVED) {
-                    if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.CONSUMED, owner, 0))) {
-                        return Optional.of(state.grant());
+                    if (state.decisionSource() == SharedAskPersistence.DecisionSource.NONE) return Optional.empty();
+                    if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.CONSUMED, owner, 0), ownerContext)) {
+                        return Optional.of(state.grant().withDecisionSource(state.decisionSource()));
                     }
                     continue;
                 }
                 if (state.status() != SharedAskPersistence.Status.PENDING) return Optional.empty();
                 if (state.leaseUntilMillis() - now <= WAITER_LEASE_MILLIS / 2) {
                     if (!sharedAsks.compareAndSet(session, state, state.next(state.status(), owner,
-                            Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)))) continue;
+                            Math.min(state.grant().expiresAtEpochMillis(), now + WAITER_LEASE_MILLIS)), ownerContext)) continue;
                 }
                 Thread.sleep(Math.min(100L, Math.max(1L,
                         TimeUnit.NANOSECONDS.toMillis(budget - (System.nanoTime() - started)))));
             }
         } catch (InterruptedException interrupted) {
-            abandonShared(session, token, owner); throw interrupted;
+            abandonShared(session, token, owner, ownerContext); throw interrupted;
         } catch (RuntimeException failedClosed) {
-            try { abandonShared(session, token, owner); } catch (RuntimeException cleanupFailure) { failedClosed.addSuppressed(cleanupFailure); }
+            try { abandonShared(session, token, owner, ownerContext); } catch (RuntimeException cleanupFailure) { failedClosed.addSuppressed(cleanupFailure); }
             throw failedClosed;
         } finally { sharedWaiters.remove(key, owner); }
     }
 
-    private void abandonShared(String session, String token, String owner) {
+    private void abandonShared(String session, String token, String owner, OwnerContext ownerContext) {
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-            var state = sharedAsks.load(session, token).orElse(null);
+            var state = sharedAsks.load(session, token, ownerContext).orElse(null);
             if (state == null || !owner.equals(state.waiterToken())
                     || (state.status() != SharedAskPersistence.Status.PENDING && state.status() != SharedAskPersistence.Status.APPROVED)) return;
-            if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.EXPIRED, owner, 0))) return;
+            if (sharedAsks.compareAndSet(session, state, state.next(SharedAskPersistence.Status.EXPIRED, owner, 0), ownerContext)) return;
         }
         throw new IllegalStateException("Unable to abandon tool approval after concurrent updates");
     }
 
     private Optional<AskGrant> decideShared(String session, String token, String expectedTool,
-                                            boolean approve, boolean requireResume) {
+                                            boolean approve, boolean requireResume, OwnerContext ownerContext,
+                                            SharedAskPersistence.DecisionSource source) {
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-            var state = sharedAsks.load(session, token).orElse(null);
+            var state = sharedAsks.load(session, token, ownerContext).orElse(null);
             long now = System.currentTimeMillis();
             if (state == null || state.status() != SharedAskPersistence.Status.PENDING || state.grant().expired(now)
                     || (StringUtils.isNotBlank(expectedTool) && !state.grant().toolName().equals(expectedTool.trim()))) return Optional.empty();
             // Shared approval never creates a reusable grant for a missing or restarted execution.
             // The compatibility non-resume API follows the same fail-closed rule in shared mode.
-            if (approve && !state.live(now)) return Optional.empty();
+            if (approve && (!state.live(now) || state.grant().registrationIdentity() == null)) return Optional.empty();
             var decision = approve ? SharedAskPersistence.Status.APPROVED : SharedAskPersistence.Status.DENIED;
-            if (sharedAsks.compareAndSet(session, state, state.next(decision, state.waiterToken(), state.leaseUntilMillis()))) {
+            if (sharedAsks.compareAndSet(session, state, state.next(decision, state.waiterToken(), state.leaseUntilMillis(),
+                    approve ? source : SharedAskPersistence.DecisionSource.NONE), ownerContext)) {
                 return Optional.of(state.grant());
             }
         }
@@ -681,10 +748,15 @@ public class SessionPermissionStore {
      * 否则这一次拒绝等于没拒绝 —— token 仍然可以被后到的批准消费。</p>
      */
     public boolean denyAskToken(String sessionId, String token, String expectedTool) {
+        return denyAskToken(sessionId, token, expectedTool, OwnerContext.capture());
+    }
+
+    public boolean denyAskToken(String sessionId, String token, String expectedTool, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return false;
         }
-        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, false, false).isPresent();
+        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, false, false,
+                owner, SharedAskPersistence.DecisionSource.NONE).isPresent();
         String key = pendingKey(sessionId, token.trim());
         long now = System.currentTimeMillis();
         synchronized (approvedAskWaiters) {
@@ -699,10 +771,12 @@ public class SessionPermissionStore {
                     && !grant.toolName().equals(expectedTool.trim())) {
                 return false;
             }
+            if (!Objects.equals(Optional.ofNullable(localPendingStanding.get(key)).map(PendingStanding::owner).orElse(null), owner)) return false;
             if (!pendingAskGrants.remove(key, grant)) {
                 return false;
             }
             approvedAskWaiters.remove(key);
+            localPendingStanding.remove(key);
             approvedAskWaiters.notifyAll();
             return true;
         }
@@ -713,19 +787,24 @@ public class SessionPermissionStore {
      * is single-use; expired or cross-session tokens are rejected.
      */
     public Optional<AskGrant> grantAskToken(String sessionId, String token) {
-        return grantAskToken(sessionId, token, null, false);
+        return grantAskToken(sessionId, token, null, false, OwnerContext.capture());
     }
 
     /** Same as {@link #grantAskToken(String, String)} with an optional UI tool consistency check. */
     public Optional<AskGrant> grantAskToken(String sessionId, String token,
                                             String expectedTool) {
-        return grantAskToken(sessionId, token, expectedTool, false);
+        return grantAskToken(sessionId, token, expectedTool, false, OwnerContext.capture());
     }
 
     /** Approves only a token that is still bound to a live execution waiting point. */
     public Optional<AskGrant> grantAskTokenForResume(String sessionId, String token,
                                                       String expectedTool) {
-        return grantAskToken(sessionId, token, expectedTool, true);
+        return grantAskToken(sessionId, token, expectedTool, true, OwnerContext.capture());
+    }
+
+    public Optional<AskGrant> grantAskTokenForResume(String sessionId, String token,
+                                                      String expectedTool, OwnerContext owner) {
+        return grantAskToken(sessionId, token, expectedTool, true, owner);
     }
 
     /**
@@ -741,14 +820,19 @@ public class SessionPermissionStore {
      * {@code PermissionPolicy.isFullAuto} 直接判定免批，根本不会再走到这里。</p>
      */
     public int releasePendingAsks(String sessionId) {
+        return releasePendingAsks(sessionId, OwnerContext.capture());
+    }
+
+    public int releasePendingAsks(String sessionId, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId)) {
             return 0;
         }
         if (sharedAsks != null) {
             int released = 0;
-            for (var state : sharedAsks.pending(sessionId)) {
+            for (var state : sharedAsks.pending(sessionId, owner)) {
                 if (!toolRisk.requiresHuman(state.grant().toolName()) && state.live(System.currentTimeMillis())
-                        && decideShared(sessionId, state.grant().token(), state.grant().toolName(), true, true).isPresent()) released++;
+                        && decideShared(sessionId, state.grant().token(), state.grant().toolName(), true, true,
+                        owner, SharedAskPersistence.DecisionSource.AUTO_RELEASE).isPresent()) released++;
             }
             return released;
         }
@@ -763,6 +847,8 @@ public class SessionPermissionStore {
                     continue;
                 }
                 ApprovedAsk waiting = entry.getValue();
+                if (!Objects.equals(Optional.ofNullable(localPendingStanding.get(key)).map(PendingStanding::owner).orElse(null), owner)) continue;
+                if (waiting.grant().registrationIdentity() == null) continue;
                 if (toolRisk.requiresHuman(waiting.grant().toolName())) continue;
                 if (waiting.approved()) {
                     continue;
@@ -773,7 +859,7 @@ public class SessionPermissionStore {
                 }
                 pendingAskGrants.remove(key, waiting.grant());
                 approvedAskWaiters.put(key,
-                        new ApprovedAsk(waiting.grant(), waiting.resumeAttached(), true));
+                        new ApprovedAsk(waiting.grant(), waiting.resumeAttached(), true, SharedAskPersistence.DecisionSource.AUTO_RELEASE));
                 released++;
             }
             if (released > 0) {
@@ -784,11 +870,12 @@ public class SessionPermissionStore {
     }
 
     private Optional<AskGrant> grantAskToken(String sessionId, String token,
-                                              String expectedTool, boolean requireResume) {
+                                              String expectedTool, boolean requireResume, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token)) {
             return Optional.empty();
         }
-        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, true, requireResume);
+        if (sharedAsks != null) return decideShared(sessionId, token.trim(), expectedTool, true, requireResume,
+                owner, SharedAskPersistence.DecisionSource.HUMAN);
         String key = pendingKey(sessionId, token.trim());
         AskGrant approved;
         boolean persist;
@@ -809,6 +896,8 @@ public class SessionPermissionStore {
                     && !candidate.toolName().equals(expectedTool.trim())) {
                 return Optional.empty();
             }
+            if (!Objects.equals(Optional.ofNullable(localPendingStanding.get(key)).map(PendingStanding::owner).orElse(null), owner)) return Optional.empty();
+            if (candidate.registrationIdentity() == null) return Optional.empty();
             boolean attached = waiter != null && waiter.resumeAttached() && !waiter.approved();
             if (requireResume && !attached) {
                 return Optional.empty();
@@ -824,15 +913,16 @@ public class SessionPermissionStore {
                 // 原调用还活着：唤醒它、由它在原线程继续执行。
                 // 这条路径刻意不写持久化 grant —— 一次点击只授权这一次执行，
                 // 否则 token 被重放就等于该参数组合被永久放行。
-                approvedAskWaiters.put(key, new ApprovedAsk(candidate, true, true));
+                approvedAskWaiters.put(key, new ApprovedAsk(candidate, true, true, SharedAskPersistence.DecisionSource.HUMAN));
             } else {
                 approvedAskWaiters.remove(key);
+                localPendingStanding.remove(key);
             }
             approvedAskWaiters.notifyAll();
         }
         if (persist) {
-            AskGrant pending = approved;
-            update(sessionId, old -> {
+            AskGrant pending = approved.withDecisionSource(SharedAskPersistence.DecisionSource.HUMAN);
+            update(sessionId, owner, old -> {
                 Set<String> names = new HashSet<>(old.askGrantedTools());
                 names.add(pending.toolName());
                 Map<String, AskGrant> persisted = new HashMap<>(old.askGrants());
@@ -855,43 +945,80 @@ public class SessionPermissionStore {
 
     /** Exact tool + argument authorization used by ToolPipeline. */
     public boolean isAskGranted(String sessionId, String toolName, String arguments) {
-        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(toolName)) {
-            return false;
-        }
-        // 「始终允许」是会话级、按工具名的显式授权：命中后本会话内该工具不再逐次弹窗，
-        // 因此这里直接放行，**不再要求 argumentDigest 精确匹配**。这不会削弱一次性授权
-        // 的安全性 —— 那条判据仍然只作用于 askGrants（精确参数摘要 + TTL + 单次令牌），
-        // alwaysAllowedTools 是用户另一次显式点选、可随时撤销、作用域仅限本会话的独立维度，
-        // 两者互不替代：askGrants 管「这一次具体调用」，alwaysAllowedTools 管「这个工具以后都别问」。
-        if (!toolRisk.requiresHuman(toolName) && isAlwaysAllowed(sessionId, toolName)) {
-            return true;
-        }
-        SessionPerm permission = get(sessionId);
+        return false; // An invocation without a server-owned registration identity cannot be authorized.
+    }
+
+    /** Locate a bound approval without consuming it; dispatch must subsequently consume it by CAS. */
+    public Optional<AskGrant> findExecutableGrant(String sessionId, String toolName, String arguments,
+                                                   RegistrationIdentity identity) {
+        return findExecutableGrant(sessionId, toolName, arguments, identity, OwnerContext.capture());
+    }
+
+    public Optional<AskGrant> findExecutableGrant(String sessionId, String toolName, String arguments,
+                                                   RegistrationIdentity identity, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(toolName) || identity == null) return Optional.empty();
         String digest = argumentDigest(toolName, arguments);
         long now = System.currentTimeMillis();
-        return permission.askGrants().values().stream()
-                .filter(g -> !g.expired(now))
-                .anyMatch(g -> g.toolName().equals(toolName.trim())
-                        && g.argumentsDigest().equals(digest));
+        return get(sessionId, owner).askGrants().values().stream()
+                .filter(g -> !g.expired(now) && identity.equals(g.registrationIdentity())
+                        && g.decisionSource() == SharedAskPersistence.DecisionSource.HUMAN
+                        && g.toolName().equals(toolName.trim()) && g.argumentsDigest().equals(digest))
+                .findFirst();
+    }
+
+    public boolean containsExecutableGrant(String sessionId, AskGrant grant) {
+        return containsExecutableGrant(sessionId, grant, OwnerContext.capture());
+    }
+
+    public boolean containsExecutableGrant(String sessionId, AskGrant grant, OwnerContext owner) {
+        return StringUtils.isNotBlank(sessionId) && grant != null && grant.registrationIdentity() != null
+                && grant.decisionSource() == SharedAskPersistence.DecisionSource.HUMAN
+                && !grant.expired(System.currentTimeMillis()) && grant.equals(get(sessionId, owner).askGrants().get(grant.token()));
+    }
+
+    /** Consume exactly the located approval using the session snapshot CAS. */
+    public boolean consumeExecutableGrant(String sessionId, AskGrant grant) {
+        return consumeExecutableGrant(sessionId, grant, OwnerContext.capture());
+    }
+
+    public boolean consumeExecutableGrant(String sessionId, AskGrant grant, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || grant == null || grant.registrationIdentity() == null
+                || grant.decisionSource() != SharedAskPersistence.DecisionSource.HUMAN) return false;
+        if (persistence == null) {
+            var consumed = new java.util.concurrent.atomic.AtomicBoolean();
+            bySession.computeIfPresent(sessionId, (key, cached) -> {
+                SessionPerm current = cached.permission();
+                if (grant.expired(System.currentTimeMillis()) || !grant.equals(current.askGrants().get(grant.token()))) return cached;
+                consumed.set(true);
+                return new Cached(withoutGrant(current, grant.token()), cached.version() + 1);
+            });
+            return consumed.get();
+        }
+        for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+            SessionPermissionPersistence.State current = persistence.loadOrCreate(sessionId, owner);
+            SessionPerm permission = fromState(current);
+            if (grant.expired(System.currentTimeMillis()) || !grant.equals(permission.askGrants().get(grant.token()))) return false;
+            SessionPermissionPersistence.State next = toState(withoutGrant(permission, grant.token()), current.version() + 1);
+            if (persistence.compareAndSet(sessionId, current, next, owner)) { cache(sessionId, next); return true; }
+        }
+        throw new IllegalStateException("Unable to consume approval after concurrent updates");
+    }
+
+    private static SessionPerm withoutGrant(SessionPerm permission, String token) {
+        Map<String, AskGrant> remaining = new HashMap<>(permission.askGrants());
+        remaining.remove(token);
+        return new SessionPerm(permission.mode(), permission.planApproved(), permission.askGrantedTools(), remaining,
+                permission.confirmPolicy(), permission.execPolicyOverride(), permission.alwaysAllowedTools());
     }
 
     /** Optional token-aware form for API and audit callers. */
     public boolean isAskGranted(String sessionId, String toolName, String arguments,
                                 String token) {
-        if (StringUtils.isBlank(token)) {
-            return false;
-        }
-        AskGrant grant = get(sessionId).askGrants().get(token.trim());
-        return grant != null && !grant.expired(System.currentTimeMillis())
-                && grant.toolName().equals(toolName == null ? "" : toolName.trim())
-                && grant.argumentsDigest().equals(argumentDigest(toolName, arguments));
+        return false;
     }
 
     public boolean isAskGranted(String sessionId, String toolName) {
-        if (Objects.isNull(toolName) || toolRisk.requiresHuman(toolName)) {
-            return false;
-        }
-        return get(sessionId).askGrantedTools().contains(toolName);
+        return false;
     }
 
     // ==================== 「始终允许」（会话级，按工具名） ====================
@@ -901,10 +1028,7 @@ public class SessionPermissionStore {
      * 作用域只到 sessionId，会话结束/被清空即失效。
      */
     public boolean isAlwaysAllowed(String sessionId, String toolName) {
-        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(toolName)) {
-            return false;
-        }
-        return !toolRisk.requiresHuman(toolName) && get(sessionId).alwaysAllowedTools().contains(toolName.trim());
+        return false;
     }
 
     /** 返回当前「始终允许」列表（不可变快照）。 */
@@ -920,28 +1044,85 @@ public class SessionPermissionStore {
      * 不绕过版本号；重复添加幂等。
      */
     public void alwaysAllow(String sessionId, String tool) {
-        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(tool)) {
-            return;
+        throw new IllegalStateException("LEGACY_STANDING_GRANT_REAUTH_REQUIRED");
+    }
+
+    /** Human approval of the original waiting call and standing authority are one decision. */
+    public Optional<AskGrant> grantAskTokenAndAlwaysAllowForResume(String sessionId, String token,
+                                                                    String expectedTool, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(token) || StringUtils.isBlank(expectedTool)
+                || !validOwner(owner) || toolRisk.requiresHuman(expectedTool)) return Optional.empty();
+        String tool = expectedTool.trim();
+        if (sharedAsks != null) return sharedAsks.approveWithStanding(sessionId, token.trim(), tool, owner);
+        if (persistence != null) throw new IllegalStateException("ATOMIC_STANDING_APPROVAL_REQUIRED");
+        String key = pendingKey(sessionId, token.trim());
+        synchronized (approvedAskWaiters) {
+            AskGrant grant = pendingAskGrants.get(key);
+            ApprovedAsk waiting = approvedAskWaiters.get(key);
+            PendingStanding binding = localPendingStanding.get(key);
+            StandingKey standingKey = new StandingKey(sessionId, tool, owner);
+            if (grant == null || waiting == null || binding == null || !waiting.resumeAttached() || waiting.approved()
+                    || grant.expired(System.currentTimeMillis()) || grant.registrationIdentity() == null
+                    || !tool.equals(grant.toolName()) || !owner.equals(binding.owner())
+                    || binding.epoch() != localStandingEpochs.getOrDefault(standingKey, 0L)) return Optional.empty();
+            localStanding.put(standingKey, grant.registrationIdentity());
+            pendingAskGrants.remove(key, grant);
+            approvedAskWaiters.put(key, new ApprovedAsk(grant, true, true, SharedAskPersistence.DecisionSource.HUMAN));
+            approvedAskWaiters.notifyAll();
+            return Optional.of(grant);
         }
+    }
+
+    public boolean isStandingAllowed(String sessionId, String tool, RegistrationIdentity identity, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(tool) || identity == null || !validOwner(owner)
+                || toolRisk.requiresHuman(tool)) return false;
+        if (sharedAsks != null) return sharedAsks.hasStanding(sessionId, tool.trim(), identity, owner);
+        synchronized (approvedAskWaiters) {
+            return identity.equals(localStanding.get(new StandingKey(sessionId, tool.trim(), owner)));
+        }
+    }
+
+    public java.util.List<SharedAskPersistence.StandingGrant> standingGrants(String sessionId, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || !validOwner(owner)) return java.util.List.of();
+        if (sharedAsks != null) return sharedAsks.standing(sessionId, owner);
+        synchronized (approvedAskWaiters) {
+            return localStanding.entrySet().stream().filter(entry -> entry.getKey().session().equals(sessionId)
+                    && entry.getKey().owner().equals(owner))
+                    .map(entry -> new SharedAskPersistence.StandingGrant(entry.getKey().tool(), entry.getValue())).toList();
+        }
+    }
+
+    public boolean revokeAlwaysAllow(String sessionId, String tool, OwnerContext owner) {
+        if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(tool) || !validOwner(owner)) return false;
         String name = tool.trim();
-        if (toolRisk.requiresHuman(name)) throw new IllegalArgumentException("Tool requires approval for each invocation: " + name);
-        update(sessionId, old -> {
-            Set<String> always = new HashSet<>(old.alwaysAllowedTools());
-            always.add(name);
-            return new SessionPerm(
-                    old.mode(), old.planApproved(), old.askGrantedTools(),
-                    old.askGrants(), old.confirmPolicy(),
-                    old.execPolicyOverride(), always);
-        });
+        if (sharedAsks != null) {
+            if (!sharedAsks.revokeStanding(sessionId, name, owner)) return false;
+        } else {
+            synchronized (approvedAskWaiters) {
+                StandingKey key = new StandingKey(sessionId, name, owner);
+                localStandingEpochs.merge(key, 1L, Math::addExact);
+                localStanding.remove(key);
+            }
+        }
+        revokeLegacyAlwaysAllow(sessionId, name, owner);
+        return true;
+    }
+
+    private static boolean validOwner(OwnerContext owner) {
+        return owner != null && owner.userId() != null && owner.userId() > 0 && StringUtils.isNotBlank(owner.tenantId());
     }
 
     /** 撤销本会话某工具的「始终允许」，之后该工具恢复逐次询问。 */
     public void revokeAlwaysAllow(String sessionId, String tool) {
+        revokeLegacyAlwaysAllow(sessionId, tool, OwnerContext.capture());
+    }
+
+    private void revokeLegacyAlwaysAllow(String sessionId, String tool, OwnerContext owner) {
         if (StringUtils.isBlank(sessionId) || StringUtils.isBlank(tool)) {
             return;
         }
         String name = tool.trim();
-        update(sessionId, old -> {
+        update(sessionId, owner, old -> {
             Set<String> always = new HashSet<>(old.alwaysAllowedTools());
             always.remove(name);
             return new SessionPerm(
@@ -992,13 +1173,16 @@ public class SessionPermissionStore {
         view.put("planApproved", p.planApproved());
         view.put("planActive", p.mode() == PermissionMode.PLAN && !p.planApproved());
         view.put("askGrantedTools", Set.copyOf(p.askGrantedTools()));
-        view.put("alwaysAllowedTools", Set.copyOf(p.alwaysAllowedTools()));
+        view.put("alwaysAllowedTools", Set.of());
+        view.put("legacyAlwaysAllowedTools", Set.copyOf(p.alwaysAllowedTools()));
+        view.put("legacyApprovalNotice", "旧授权未绑定当前工具版本，执行前需要重新确认。");
         long now = System.currentTimeMillis();
         view.put("askGrants", p.askGrants().values().stream()
                 .filter(g -> !g.expired(now))
                 .map(g -> Map.of(
                         "tool", g.toolName(),
                         "argumentsDigest", g.argumentsDigest(),
+                        "status", g.registrationIdentity() == null ? "LEGACY_UNBOUND" : "BOUND",
                         "expiresAt", g.expiresAtEpochMillis()))
                 .toList());
         view.put("confirmPolicy", policy.wireName());
@@ -1013,15 +1197,14 @@ public class SessionPermissionStore {
         if (Objects.nonNull(sessionId)) {
             bySession.remove(sessionId);
             String prefix = sessionId + "\u0000";
-            pendingAskGrants.keySet().removeIf(key -> key.startsWith(prefix));
-            approvedAskWaiters.keySet().removeIf(key -> key.startsWith(prefix));
             synchronized (approvedAskWaiters) {
+                pendingAskGrants.keySet().removeIf(key -> key.startsWith(prefix));
+                approvedAskWaiters.keySet().removeIf(key -> key.startsWith(prefix));
+                localPendingStanding.keySet().removeIf(key -> key.startsWith(prefix));
+                localStanding.keySet().removeIf(key -> key.session().equals(sessionId));
+                localStandingEpochs.keySet().removeIf(key -> key.session().equals(sessionId));
                 approvedAskWaiters.notifyAll();
             }
-            if (persistence != null) {
-                persistence.delete(sessionId);
-            }
-            if (sharedAsks != null) sharedAsks.delete(sessionId);
             sharedWaiters.keySet().removeIf(key -> key.startsWith(prefix));
         }
     }

@@ -1,5 +1,7 @@
 package com.miniagent.agent.permission;
 
+import com.miniagent.agent.tool.RegistrationIdentity;
+
 /**
  * A narrowly scoped approval for one exact tool invocation.
  *
@@ -11,7 +13,19 @@ public record AskGrant(
         String token,
         String toolName,
         String argumentsDigest,
-        long expiresAtEpochMillis) {
+        long expiresAtEpochMillis,
+        RegistrationIdentity registrationIdentity,
+        SharedAskPersistence.DecisionSource decisionSource) {
+
+    /** Older persisted approvals remain readable but carry no execution authority. */
+    public AskGrant(String token, String toolName, String argumentsDigest, long expiresAtEpochMillis) {
+        this(token, toolName, argumentsDigest, expiresAtEpochMillis, null, SharedAskPersistence.DecisionSource.NONE);
+    }
+
+    public AskGrant(String token, String toolName, String argumentsDigest, long expiresAtEpochMillis,
+                    RegistrationIdentity registrationIdentity) {
+        this(token, toolName, argumentsDigest, expiresAtEpochMillis, registrationIdentity, SharedAskPersistence.DecisionSource.NONE);
+    }
 
     public AskGrant {
         if (token == null || token.isBlank()) {
@@ -26,6 +40,11 @@ public record AskGrant(
         if (expiresAtEpochMillis <= 0L) {
             throw new IllegalArgumentException("Ask grant expiry is required");
         }
+        decisionSource = decisionSource == null ? SharedAskPersistence.DecisionSource.NONE : decisionSource;
+    }
+
+    public AskGrant withDecisionSource(SharedAskPersistence.DecisionSource source) {
+        return new AskGrant(token, toolName, argumentsDigest, expiresAtEpochMillis, registrationIdentity, source);
     }
 
     public boolean expired(long now) {

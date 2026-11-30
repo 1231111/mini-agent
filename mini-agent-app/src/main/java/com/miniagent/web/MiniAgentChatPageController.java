@@ -1296,8 +1296,9 @@ public class MiniAgentChatPageController {
         if (!ownsSession(userId, sessionId)) {
             return ApiResponse.fail(ErrorCode.AUTH_FORBIDDEN);
         }
-        chatTaskRepository.softDeleteByUserIdAndSessionId(userId, sessionId);
-        conversationService.deleteConversationForUser(userId, sessionId);
+        if (!conversationService.deleteConversationForUser(userId, sessionId)) {
+            return ApiResponse.fail(ErrorCode.CONFIG_INVALID, "会话不存在或已删除");
+        }
         return ApiResponse.ok();
     }
 
@@ -1810,7 +1811,7 @@ public class MiniAgentChatPageController {
             }
             return ApiResponse.ok(permissionView(sessionId));
         }
-        if ("grant_ask".equalsIgnoreCase(action)) {
+        if ("grant_ask".equalsIgnoreCase(action) || "grant_ask_and_always".equalsIgnoreCase(action)) {
             String tool = Objects.isNull(body.get("tool")) ? "" : String.valueOf(body.get("tool"));
             Object rawGrantToken = body.get("grantToken");
             if (rawGrantToken == null) {
@@ -1828,7 +1829,10 @@ public class MiniAgentChatPageController {
                 return ApiResponse.fail(ErrorCode.CONFIG_INVALID,
                         "grantToken required; approval must be bound to the displayed invocation");
             }
-            var approved = permissionStore.grantAskTokenForResume(sessionId, grantToken, tool);
+            var owner = com.miniagent.common.context.OwnerContext.capture();
+            var approved = "grant_ask_and_always".equalsIgnoreCase(action)
+                    ? permissionStore.grantAskTokenAndAlwaysAllowForResume(sessionId, grantToken, tool, owner)
+                    : permissionStore.grantAskTokenForResume(sessionId, grantToken, tool, owner);
             if (approved.isEmpty()) {
                 return ApiResponse.fail(ErrorCode.AUTH_FORBIDDEN,
                         "grantToken 无效、已过期、无活动等待调用或不属于本会话");
