@@ -1,0 +1,762 @@
+package com.miniagent.config.service;
+
+import com.miniagent.agent.execution.ActionExecutionStatus;
+import com.miniagent.agent.execution.ActionEffectEvidence;
+import com.miniagent.agent.execution.ActionJournal;
+import com.miniagent.agent.execution.ActionJournalEntry;
+import com.miniagent.agent.execution.ActionJournalEvent;
+import com.miniagent.agent.execution.ActionJournalKey;
+import com.miniagent.agent.effect.EffectObserver;
+import com.miniagent.common.io.AgentDataPaths;
+import com.miniagent.migration.V53__DurableOutboxSchemaAudit;
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.MigrationVersion;
+import org.flywaydb.core.api.MigrationInfo;
+import org.flywaydb.core.api.migration.Context;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.config.YamlPropertiesFactoryBean;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.TransactionSystemException;
+import org.springframework.transaction.support.DefaultTransactionStatus;
+
+import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * Opt-in MySQL 8.4 integration coverage for the durable effect ledger.
+ *
+ * <p>This test only runs inside the isolated CI MySQL service. It creates a fresh,
+ * randomly named schema and drops only that schema after successful ownership has
+ * been established. It never reads the application's DB_URL or shared schema URL.</p>
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class DbActionJournalMySqlConcurrencyTest {
+    private static final String OPT_IN = "MINIAGENT_SCHEMA_TEST";
+    private static final String ADMIN_URL = "SCHEMA_DB_ADMIN_URL";
+    private static final String ADMIN_USERNAME = "SCHEMA_DB_ADMIN_USERNAME";
+    private static final String ADMIN_PASSWORD = "SCHEMA_DB_ADMIN_PASSWORD";
+    private static final Pattern LOOPBACK_ADMIN_URL = Pattern.compile(
+            "(?i)^jdbc:mysql://(localhost|127\\.0\\.0\\.1)(?::([0-9]{1,5}))?/?(?:\\?([^#]*))?$");
+    private static final Pattern SCHEMA_NAME = Pattern.compile("miniagent_it_action_journal_[0-9a-f]{32}");
+
+    @TempDir
+    Path tempRoot;
+
+    private String schemaName;
+    private boolean ownsSchema;
+    private boolean schemaReady;
+    private DataSource adminDataSource;
+    private DataSource firstDataSource;
+    private DataSource secondDataSource;
+    private DbActionJournal first;
+    private DbActionJournal second;
+
+    @BeforeEach
+    void createIsolatedSchemaAndMigrateWhenExplicitlyEnabled() throws Exception {
+        // This suite is opt-in and accepts only a loopback MySQL admin endpoint.
+        // CI supplies an ephemeral service; local runs must explicitly point at
+        // a dedicated disposable test container, never the application's DB_URL.
+        Assumptions.assumeTrue("true".equalsIgnoreCase(env(OPT_IN)),
+                "MySQL integration requires explicit MINIAGENT_SCHEMA_TEST=true opt-in");
+
+        String adminUrl = requiredEnv(ADMIN_URL);
+        String adminUsername = requiredEnv(ADMIN_USERNAME);
+        String adminPassword = requiredEnv(ADMIN_PASSWORD);
+
+        if (schemaReady) return;
+        if (ownsSchema) throw new IllegalStateException("Previous test-owned schema cleanup has not completed");
+
+        AdminEndpoint endpoint = parseAdminEndpoint(adminUrl);
+        adminDataSource = dataSource(adminUrl, adminUsername, adminPassword);
+        schemaName = "miniagent_it_action_journal_" + UUID.randomUUID().toString().replace("-", "");
+        if (!SCHEMA_NAME.matcher(schemaName).matches()) {
+            throw new IllegalStateException("Generated isolated schema name failed validation");
+        }
+
+        // No IF NOT EXISTS: a collision or preexisting object must fail before this
+        // test considers itself the owner and therefore before cleanup can drop it.
+        try (Connection connection = adminDataSource.getConnection(); Statement statement = connection.createStatement()) {
+            assertMySql84(connection);
+            statement.execute("CREATE DATABASE `" + schemaName
+                    + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+            ownsSchema = true;
+        }
+
+        try {
+            String targetUrl = endpoint.urlFor(schemaName);
+            firstDataSource = dataSource(targetUrl, adminUsername, adminPassword);
+            secondDataSource = dataSource(targetUrl, adminUsername, adminPassword);
+
+            Flyway flyway = configureFlyway(firstDataSource);
+            flyway.migrate();
+            assertAllMigrationsApplied(flyway);
+            assertEventTableExists(firstDataSource);
+            assertOutboxDateTimeDefaults(firstDataSource);
+
+            DbActionJournal initializedFirst = newJournal(firstDataSource, tempRoot.resolve("journal-first"));
+            DbActionJournal initializedSecond = newJournal(secondDataSource, tempRoot.resolve("journal-second"));
+            initializedFirst.initialize();
+            initializedSecond.initialize();
+            first = initializedFirst;
+            second = initializedSecond;
+            schemaReady = true;
+        } catch (Throwable failure) {
+            try {
+                dropOwnedSchema();
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    @AfterAll
+    void dropOnlyOwnedSchema() throws SQLException {
+        dropOwnedSchema();
+    }
+
+    @Test
+    void outboxAuditRejectsWrongPrecisionAndRepairsDefaultOnMySql() throws Exception {
+        try (Connection connection = firstDataSource.getConnection(); Statement statement = connection.createStatement()) {
+            Context context = mock(Context.class);
+            when(context.getConnection()).thenReturn(connection);
+            V53__DurableOutboxSchemaAudit audit = new V53__DurableOutboxSchemaAudit();
+            try {
+                statement.execute("ALTER TABLE agent_procedure_definition_outbox MODIFY COLUMN next_attempt_at"
+                        + " DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)");
+                assertThatThrownBy(() -> audit.migrate(context))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("V53_DATETIME_PRECISION_MISMATCH: "
+                                + "agent_procedure_definition_outbox.next_attempt_at");
+            } finally {
+                statement.execute("ALTER TABLE agent_procedure_definition_outbox MODIFY COLUMN next_attempt_at"
+                        + " DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)");
+            }
+            statement.execute("ALTER TABLE agent_procedure_definition_outbox ALTER COLUMN next_attempt_at"
+                    + " SET DEFAULT '2000-01-01 00:00:00'");
+            audit.migrate(context);
+            try (var rows = statement.executeQuery("SELECT column_default FROM information_schema.columns"
+                    + " WHERE table_schema=DATABASE() AND table_name='agent_procedure_definition_outbox'"
+                    + " AND column_name='next_attempt_at'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualToIgnoringCase("now(6)");
+            }
+            // A second audit must accept the server-normalized expression.
+            audit.migrate(context);
+        }
+    }
+
+    @Test
+    void outboxAuditDoesNotAcceptUniqueIndexWithTrailingExpression() throws Exception {
+        try (Connection connection = firstDataSource.getConnection(); Statement statement = connection.createStatement()) {
+            Context context = mock(Context.class);
+            when(context.getConnection()).thenReturn(connection);
+            statement.execute("DROP INDEX ux_apdo_version ON agent_procedure_definition_outbox");
+            boolean expressionIndexCreated = false;
+            try {
+                statement.execute("CREATE UNIQUE INDEX ux_apdo_version ON agent_procedure_definition_outbox"
+                        + " (tenant_id, procedure_id, procedure_version, ((procedure_version + 1)))");
+                expressionIndexCreated = true;
+                try (var rows = statement.executeQuery("SELECT expression FROM information_schema.statistics"
+                        + " WHERE table_schema=DATABASE() AND table_name='agent_procedure_definition_outbox'"
+                        + " AND index_name='ux_apdo_version' AND seq_in_index=4")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isNotBlank();
+                }
+                assertThatThrownBy(() -> new V53__DurableOutboxSchemaAudit().migrate(context))
+                        .isInstanceOfAny(SQLException.class, IllegalStateException.class)
+                        .hasMessageContaining("V53_");
+            } finally {
+                if (expressionIndexCreated) statement.execute("DROP INDEX ux_apdo_version ON agent_procedure_definition_outbox");
+                statement.execute("CREATE UNIQUE INDEX ux_apdo_version ON agent_procedure_definition_outbox"
+                        + " (tenant_id, procedure_id, procedure_version)");
+            }
+        }
+    }
+
+    @Test
+    void concurrentInstancesGrantExactlyOneEffectPermitAndPersistOneClaimEvent() throws Exception {
+        ActionJournalKey key = key("claim-race");
+        String argumentsHash = digest("effect arguments");
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+
+        List<ActionJournal.Claim> claims;
+        try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+            Future<ActionJournal.Claim> left = workers.submit(
+                    () -> claimWhenReleased(first, key, argumentsHash, ready, start));
+            Future<ActionJournal.Claim> right = workers.submit(
+                    () -> claimWhenReleased(second, key, argumentsHash, ready, start));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            claims = List.of(left.get(30, TimeUnit.SECONDS), right.get(30, TimeUnit.SECONDS));
+        }
+
+        assertThat(claims).extracting(ActionJournal.Claim::acquired)
+                .containsExactlyInAnyOrder(true, false);
+        ActionJournalEntry durable = second.latest(key).orElseThrow();
+        assertThat(durable.status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(durable.attempt()).isEqualTo(1);
+        assertThat(countReceiptRows(key)).isEqualTo(1);
+        assertThat(second.history(receiptId(key), 20, 0))
+                .singleElement()
+                .satisfies(event -> {
+                    assertThat(event.source()).isEqualTo(ActionJournalEvent.Source.EFFECT_CLAIM);
+                    assertThat(event.fromStatus()).isNull();
+                    assertThat(event.toStatus()).isEqualTo(ActionExecutionStatus.RUNNING);
+                    assertThat(event.attempt()).isEqualTo(1);
+                });
+    }
+
+    @Test
+    void recreatedInstanceReadsDurableSnapshotAndOrderedTransitionHistory() {
+        ActionJournalKey key = key("restart-read");
+        String argumentsHash = digest("restart arguments");
+        ActionJournal.Claim claim = first.claimEffect(key, "http_post", argumentsHash);
+        assertThat(claim.acquired()).isTrue();
+        first.append(entry(key, argumentsHash, ActionExecutionStatus.UNKNOWN,
+                claim.entry().attempt(), "OUTCOME_UNKNOWN", digest("opaque-result")));
+
+        DbActionJournal restarted = newJournal(secondDataSource, tempRoot.resolve("journal-restarted"));
+        restarted.initialize();
+
+        assertThat(restarted.latest(key)).get().satisfies(snapshot -> {
+            assertThat(snapshot.status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+            assertThat(snapshot.attempt()).isEqualTo(1);
+        });
+        assertThat(restarted.history(receiptId(key), 20, 0))
+                .extracting(ActionJournalEvent::source)
+                .containsExactly(ActionJournalEvent.Source.EFFECT_CLAIM,
+                        ActionJournalEvent.Source.TERMINAL_APPEND);
+    }
+
+    @Test
+    void losingTerminalCompareAndSetCreatesNoPseudoEvent() throws Exception {
+        ActionJournalKey key = key("terminal-cas-race");
+        String argumentsHash = digest("CAS arguments");
+        ActionJournal.Claim claim = first.claimEffect(key, "http_post", argumentsHash);
+        assertThat(claim.acquired()).isTrue();
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        AppendOutcome succeeded;
+        AppendOutcome failed;
+        try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+            Future<AppendOutcome> successFuture = workers.submit(() -> appendWhenReleased(first,
+                    entry(key, argumentsHash, ActionExecutionStatus.SUCCEEDED, claim.entry().attempt(), "", digest("result")),
+                    ready, start));
+            Future<AppendOutcome> failureFuture = workers.submit(() -> appendWhenReleased(second,
+                    entry(key, argumentsHash, ActionExecutionStatus.FAILED, claim.entry().attempt(), "REMOTE_FAILURE", ""),
+                    ready, start));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            succeeded = successFuture.get(30, TimeUnit.SECONDS);
+            failed = failureFuture.get(30, TimeUnit.SECONDS);
+        }
+
+        List<AppendOutcome> outcomes = List.of(succeeded, failed);
+        assertThat(outcomes.stream().filter(AppendOutcome::committed)).hasSize(1);
+        AppendOutcome loser = outcomes.stream().filter(outcome -> !outcome.committed()).findFirst().orElseThrow();
+        assertThat(loser.failure()).isExactlyInstanceOf(IllegalStateException.class)
+                .hasMessage("ACTION_JOURNAL_STALE_OUTCOME");
+
+        List<ActionJournalEvent> history = first.history(receiptId(key), 20, 0);
+        assertThat(history).hasSize(2);
+        assertThat(history).extracting(ActionJournalEvent::source)
+                .containsExactly(ActionJournalEvent.Source.EFFECT_CLAIM,
+                        ActionJournalEvent.Source.TERMINAL_APPEND);
+        assertThat(history.get(1).toStatus()).isIn(ActionExecutionStatus.SUCCEEDED, ActionExecutionStatus.FAILED);
+        assertThat(first.latest(key).orElseThrow().status()).isEqualTo(history.get(1).toStatus());
+    }
+
+    @Test
+    void operatorReconciliationAddsExactlyOneAuditableTransition() {
+        ActionJournalKey key = key("human-reconcile");
+        String argumentsHash = digest("reconcile arguments");
+        ActionJournal.Claim claim = first.claimEffect(key, "http_post", argumentsHash);
+        assertThat(claim.acquired()).isTrue();
+
+        String receiptId = receiptId(key);
+        assertThatThrownBy(() -> second.reconcile(receiptId, ActionExecutionStatus.CANCELLED,
+                "worker may still be active")).hasMessage("ACTION_JOURNAL_WORKER_TERMINATION_PROOF_REQUIRED");
+        first.append(new ActionJournalEntry(key, "http_post", argumentsHash,
+                ActionExecutionStatus.UNKNOWN, claim.entry().attempt(), System.currentTimeMillis(),
+                "OUTCOME_UNKNOWN", "", ""));
+        assertThatThrownBy(() -> second.reconcile(receiptId, ActionExecutionStatus.CANCELLED,
+                "operator verified the remote outcome")).hasMessage("ACTION_JOURNAL_WORKER_TERMINATION_PROOF_REQUIRED");
+
+        assertThat(first.latest(key).orElseThrow().status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+        List<ActionJournalEvent> history = first.history(receiptId, 20, 0);
+        assertThat(history).hasSize(2);
+        assertThat(history).extracting(ActionJournalEvent::source)
+                .containsExactly(ActionJournalEvent.Source.EFFECT_CLAIM,
+                        ActionJournalEvent.Source.TERMINAL_APPEND);
+        assertThat(history.get(1).toStatus()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+    }
+
+    @Test
+    void preObservationWaitsForARealRowLockAndRejectsCommittedTerminalState() throws Exception {
+        ActionJournalKey operation = key("pre-lock-operation"), effect = key("pre-lock-effect");
+        var opClaim = first.claim(operation, "write_file", digest("pre-op"), false);
+        var effectClaim = first.claimEffect(effect, "write_file", digest("pre-effect"));
+        ActionEffectEvidence pre = evidence(operation, opClaim.entry().attempt(), effect,
+                effectClaim.entry().attempt(), false);
+        try (ExecutorService workers = Executors.newSingleThreadExecutor();
+             Connection blocker = firstDataSource.getConnection()) {
+            blocker.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            blocker.setAutoCommit(false);
+            long blockerId = connectionId(blocker);
+            try (var update = blocker.prepareStatement("UPDATE agent_action_receipt SET execution_status='SUCCEEDED'"
+                    + " WHERE key_digest=?")) {
+                update.setString(1, receiptId(effect));
+                assertThat(update.executeUpdate()).isEqualTo(1);
+            }
+            CountDownLatch started = new CountDownLatch(1);
+            Future<?> pending = workers.submit(() -> {
+                started.countDown();
+                second.recordEffectPre(pre);
+            });
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            awaitBlockedTransaction(blockerId);
+            blocker.commit();
+            assertThatThrownBy(() -> pending.get(30, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasStackTraceContaining("ACTION_JOURNAL_STALE_OUTCOME");
+        }
+        assertThat(countEvidence(operation, effect)).isZero();
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(first.latest(effect).orElseThrow().status()).isEqualTo(ActionExecutionStatus.SUCCEEDED);
+    }
+
+    @Test
+    void retentionRechecksLockedReceiptsBeforeConcurrentPreIsCreated() throws Exception {
+        ActionJournalKey operation = key("purge-lock-operation"), effect = key("purge-lock-effect");
+        String opHash = digest("purge-op"), effectHash = digest("purge-effect");
+        var opClaim = first.claim(operation, "write_file", opHash, false);
+        var effectClaim = first.claimEffect(effect, "write_file", effectHash);
+        long cutoff = System.currentTimeMillis() - 1_000;
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        // Model old terminal data being reclaimed by a concurrent retry. The
+        // uncommitted update is invisible to retention's candidate scan.
+        jdbc.update("UPDATE agent_action_receipt SET execution_status='FAILED',timestamp_ms=?"
+                        + " WHERE key_digest IN (?,?)", cutoff - 10_000, receiptId(operation), receiptId(effect));
+        try (ExecutorService workers = Executors.newSingleThreadExecutor();
+             Connection blocker = firstDataSource.getConnection()) {
+            blocker.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            blocker.setAutoCommit(false);
+            long blockerId = connectionId(blocker);
+            try (var update = blocker.prepareStatement("UPDATE agent_action_receipt SET execution_status='RUNNING'"
+                    + " WHERE key_digest IN (?,?)")) {
+                update.setString(1, receiptId(operation));
+                update.setString(2, receiptId(effect));
+                assertThat(update.executeUpdate()).isEqualTo(2);
+            }
+            CountDownLatch started = new CountDownLatch(1);
+            Future<Integer> purge = workers.submit(() -> {
+                started.countDown();
+                return second.purgeTerminalReceiptsBefore(cutoff);
+            });
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            awaitBlockedTransaction(blockerId);
+            blocker.commit();
+            purge.get(30, TimeUnit.SECONDS);
+        }
+        first.recordEffectPre(evidence(operation, opClaim.entry().attempt(), effect, effectClaim.entry().attempt(), false));
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(first.latest(effect).orElseThrow().status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(countEvidence(operation, effect)).isEqualTo(1);
+    }
+
+    @Test
+    void retentionPreservesOldUnclosedEvidenceEvenIfReceiptStatesAreInconsistent() {
+        ActionJournalKey operation = key("unclosed-operation"), effect = key("unclosed-effect");
+        var opClaim = first.claim(operation, "write_file", digest("unclosed-op"), false);
+        var effectClaim = first.claimEffect(effect, "write_file", digest("unclosed-effect"));
+        first.recordEffectPre(evidence(operation, opClaim.entry().attempt(), effect, effectClaim.entry().attempt(), false));
+        long cutoff = System.currentTimeMillis() - 1_000;
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        // Model legacy/corrupt data that has terminal rows but no paired post.
+        jdbc.update("UPDATE agent_action_receipt SET execution_status='SUCCEEDED',timestamp_ms=?"
+                        + " WHERE key_digest IN (?,?)", cutoff - 10_000, receiptId(operation), receiptId(effect));
+        jdbc.update("UPDATE agent_action_effect_observation SET updated_ms=? WHERE receipt_key_digest=?"
+                + " AND effect_key_digest=?", cutoff - 10_000, receiptId(operation), receiptId(effect));
+        second.purgeTerminalReceiptsBefore(cutoff);
+        assertThat(countReceiptRows(operation)).isEqualTo(1);
+        assertThat(countReceiptRows(effect)).isEqualTo(1);
+        assertThat(countEvidence(operation, effect)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT post_snapshot_json IS NULL FROM agent_action_effect_observation"
+                + " WHERE receipt_key_digest=? AND effect_key_digest=?", Boolean.class,
+                receiptId(operation), receiptId(effect))).isTrue();
+    }
+
+    @Test
+    void failureBeforeCommitRollsBackBothTerminalsAndPostEvidence() {
+        ActionJournalKey operation = key("commit-operation"), effect = key("commit-effect");
+        String opHash = digest("commit-op"), effectHash = digest("commit-effect");
+        var opClaim = first.claim(operation, "write_file", opHash, false);
+        var effectClaim = first.claimEffect(effect, "write_file", effectHash);
+        first.recordEffectPre(evidence(operation, opClaim.entry().attempt(), effect, effectClaim.entry().attempt(), false));
+        AtomicBoolean failCommit = new AtomicBoolean(true);
+        DataSourceTransactionManager manager = new DataSourceTransactionManager(secondDataSource) {
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                if (failCommit.getAndSet(false)) throw new TransactionSystemException("injected pre-commit failure");
+                super.doCommit(status);
+            }
+        };
+        manager.setRollbackOnCommitFailure(true);
+        DbActionJournal failing = new DbActionJournal(secondDataSource, manager,
+                new AgentDataPaths(tempRoot.resolve("journal-commit-failure").toString()));
+        assertThatThrownBy(() -> failing.appendWithEffectEvidence(
+                fileTerminal(operation, opHash, opClaim.entry().attempt()),
+                fileTerminal(effect, effectHash, effectClaim.entry().attempt()),
+                evidence(operation, opClaim.entry().attempt(), effect, effectClaim.entry().attempt(), true)))
+                .isInstanceOf(TransactionSystemException.class).hasMessageContaining("injected pre-commit failure");
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(first.latest(effect).orElseThrow().status()).isEqualTo(ActionExecutionStatus.RUNNING);
+        assertThat(first.history(receiptId(operation), 20, 0)).hasSize(1);
+        assertThat(first.history(receiptId(effect), 20, 0)).hasSize(1);
+        assertThat(countEvidence(operation, effect)).isEqualTo(1);
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT post_snapshot_json IS NULL FROM agent_action_effect_observation"
+                        + " WHERE receipt_key_digest=? AND effect_key_digest=?", Boolean.class,
+                receiptId(operation), receiptId(effect))).isTrue();
+        // Prove the same contract can commit once the injected fault is removed.
+        second.appendWithEffectEvidence(fileTerminal(operation, opHash, opClaim.entry().attempt()),
+                fileTerminal(effect, effectHash, effectClaim.entry().attempt()),
+                evidence(operation, opClaim.entry().attempt(), effect, effectClaim.entry().attempt(), true));
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.SUCCEEDED);
+        assertThat(first.latest(effect).orElseThrow().status()).isEqualTo(ActionExecutionStatus.SUCCEEDED);
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT post_snapshot_json IS NOT NULL FROM agent_action_effect_observation"
+                        + " WHERE receipt_key_digest=? AND effect_key_digest=?", Boolean.class,
+                receiptId(operation), receiptId(effect))).isTrue();
+    }
+
+    private void dropOwnedSchema() throws SQLException {
+        if (!ownsSchema) return;
+        if (schemaName == null || !SCHEMA_NAME.matcher(schemaName).matches()) {
+            throw new IllegalStateException("Refusing to drop an unvalidated schema name");
+        }
+        try (Connection connection = adminDataSource.getConnection(); Statement statement = connection.createStatement()) {
+            statement.execute("DROP DATABASE `" + schemaName + "`");
+            ownsSchema = false;
+        }
+    }
+
+    private Flyway configureFlyway(DataSource target) {
+        Properties properties = loadPublicFlywayProperties();
+        String rawLocations = properties.getProperty("spring.flyway.locations");
+        if (blank(rawLocations)) throw new IllegalStateException("Flyway migration locations are not configured");
+        String[] locations = Arrays.stream(rawLocations.split(","))
+                .map(String::trim).filter(value -> !value.isEmpty()).toArray(String[]::new);
+        if (locations.length == 0) throw new IllegalStateException("Flyway migration locations are empty");
+
+        boolean cleanDisabled = Boolean.parseBoolean(
+                properties.getProperty("spring.flyway.clean-disabled", "true"));
+        if (!cleanDisabled) throw new IllegalStateException("Flyway clean must remain disabled for this test");
+        var configuration = Flyway.configure().dataSource(target).locations(locations)
+                .cleanDisabled(cleanDisabled);
+        applyBoolean(properties, "spring.flyway.baseline-on-migrate", configuration::baselineOnMigrate);
+        applyBoolean(properties, "spring.flyway.out-of-order", configuration::outOfOrder);
+        applyBoolean(properties, "spring.flyway.validate-on-migrate", configuration::validateOnMigrate);
+        return configuration.load();
+    }
+
+    private static Properties loadPublicFlywayProperties() {
+        YamlPropertiesFactoryBean yaml = new YamlPropertiesFactoryBean();
+        yaml.setResources(new ClassPathResource("application.yml"));
+        Properties properties = yaml.getObject();
+        if (properties == null) throw new IllegalStateException("Unable to read public Flyway configuration");
+        // Only public migration settings are returned; config import, datasource
+        // credentials, model keys, and other application-specific secrets are ignored.
+        Properties migration = new Properties();
+        for (String property : List.of("locations", "baseline-on-migrate", "out-of-order",
+                "validate-on-migrate", "clean-disabled")) {
+            String value = properties.getProperty("spring.flyway." + property);
+            if (value != null) migration.setProperty("spring.flyway." + property, value);
+        }
+        return migration;
+    }
+
+    private static void applyBoolean(Properties properties, String property,
+                                     java.util.function.Consumer<Boolean> setter) {
+        String value = properties.getProperty(property);
+        if (value != null) setter.accept(Boolean.parseBoolean(value));
+    }
+
+    private static void assertAllMigrationsApplied(Flyway flyway) {
+        MigrationInfo current = flyway.info().current();
+        MigrationVersion latestResolved = Arrays.stream(flyway.info().all())
+                .map(MigrationInfo::getVersion)
+                .filter(java.util.Objects::nonNull)
+                .max(MigrationVersion::compareTo)
+                .orElseThrow(() -> new AssertionError("No Flyway migrations were resolved"));
+        assertThat(current).as("a freshly migrated schema has a current Flyway version").isNotNull();
+        assertThat(current.getVersion()).isEqualTo(latestResolved);
+    }
+
+    private static void assertEventTableExists(DataSource target) {
+        Boolean exists = new JdbcTemplate(target).queryForObject(
+                "SELECT COUNT(*) > 0 FROM information_schema.tables"
+                        + " WHERE table_schema = DATABASE() AND table_name = ?",
+                Boolean.class, "agent_action_receipt_event");
+        assertThat(exists).isTrue();
+    }
+
+    private static void assertOutboxDateTimeDefaults(DataSource target) {
+        JdbcTemplate jdbc = new JdbcTemplate(target);
+        List<OutboxDateTimeColumn> columns = jdbc.query("""
+                SELECT table_name, column_name, data_type, datetime_precision, column_default
+                FROM information_schema.columns
+                WHERE table_schema = DATABASE()
+                  AND table_name IN ('agent_procedure_definition_outbox',
+                                     'agent_project_authorization_outbox',
+                                     'agent_failure_evidence_outbox')
+                  AND column_name IN ('next_attempt_at', 'created_at', 'updated_at', 'lease_until')
+                """, (row, index) -> new OutboxDateTimeColumn(
+                row.getString("table_name"), row.getString("column_name"),
+                row.getString("data_type"), row.getInt("datetime_precision"),
+                row.getString("column_default")));
+
+        assertThat(columns).hasSize(10);
+        for (String table : List.of("agent_procedure_definition_outbox",
+                "agent_project_authorization_outbox", "agent_failure_evidence_outbox")) {
+            for (String column : List.of("next_attempt_at", "created_at", "updated_at")) {
+                OutboxDateTimeColumn actual = columns.stream()
+                        .filter(item -> item.table().equalsIgnoreCase(table)
+                                && item.column().equalsIgnoreCase(column))
+                        .findFirst().orElseThrow(() -> new AssertionError(
+                                "Missing outbox timestamp column " + table + "." + column));
+                assertThat(actual.dataType()).isEqualToIgnoringCase("datetime");
+                assertThat(actual.precision()).isEqualTo(6);
+                assertThat(actual.defaultExpression()).isNotNull();
+                assertThat(actual.defaultExpression().replace(" ", "").toLowerCase(Locale.ROOT))
+                        .isEqualTo("current_timestamp(6)");
+            }
+        }
+        OutboxDateTimeColumn lease = columns.stream()
+                .filter(item -> item.table().equalsIgnoreCase("agent_failure_evidence_outbox")
+                        && item.column().equalsIgnoreCase("lease_until"))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing failure outbox lease_until"));
+        assertThat(lease.dataType()).isEqualToIgnoringCase("datetime");
+        assertThat(lease.precision()).isEqualTo(6);
+        assertThat(lease.defaultExpression()).isNull();
+    }
+
+    private static void assertMySql84(Connection connection) throws SQLException {
+        String product = connection.getMetaData().getDatabaseProductName();
+        String version = connection.getMetaData().getDatabaseProductVersion();
+        assertThat(product).isEqualToIgnoringCase("MySQL");
+        assertThat(version).startsWith("8.4");
+    }
+
+    private static AdminEndpoint parseAdminEndpoint(String url) {
+        Matcher matcher = LOOPBACK_ADMIN_URL.matcher(url);
+        if (!matcher.matches()) {
+            throw new IllegalArgumentException("Admin JDBC URL must be a loopback MySQL server URL without a schema path");
+        }
+        String rawPort = matcher.group(2);
+        if (rawPort != null && (Integer.parseInt(rawPort) < 1 || Integer.parseInt(rawPort) > 65_535)) {
+            throw new IllegalArgumentException("Admin JDBC URL port is out of range");
+        }
+        String query = matcher.group(3);
+        if (query != null) {
+            for (String parameter : query.split("&")) {
+                String name = parameter.split("=", 2)[0].toLowerCase(Locale.ROOT);
+                if (name.equals("user") || name.equals("password") || name.equals("passwd")) {
+                    throw new IllegalArgumentException("Admin JDBC URL must not embed credentials");
+                }
+            }
+        }
+        String hostPort = matcher.group(1) + (matcher.group(2) == null ? "" : ":" + matcher.group(2));
+        return new AdminEndpoint(hostPort, query);
+    }
+
+    private static DriverManagerDataSource dataSource(String url, String username, String password) {
+        DriverManagerDataSource source = new DriverManagerDataSource();
+        source.setDriverClassName("com.mysql.cj.jdbc.Driver");
+        source.setUrl(url);
+        source.setUsername(username);
+        source.setPassword(password);
+        return source;
+    }
+
+    private static DbActionJournal newJournal(DataSource source, Path root) {
+        return new DbActionJournal(source, new DataSourceTransactionManager(source),
+                new AgentDataPaths(root.toString()));
+    }
+
+    private static ActionJournal.Claim claimWhenReleased(DbActionJournal journal, ActionJournalKey key,
+                                                          String argumentsHash, CountDownLatch ready,
+                                                          CountDownLatch start) throws Exception {
+        ready.countDown();
+        if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("claim start timed out");
+        return journal.claimEffect(key, "http_post", argumentsHash);
+    }
+
+    private static AppendOutcome appendWhenReleased(DbActionJournal journal, ActionJournalEntry entry,
+                                                     CountDownLatch ready, CountDownLatch start) throws Exception {
+        ready.countDown();
+        if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("append start timed out");
+        try {
+            journal.append(entry);
+            return new AppendOutcome(true, null);
+        } catch (Throwable failure) {
+            // Capture the loser so the caller can require the exact stale-CAS
+            // failure. Any connection, SQL, or transaction error fails that assertion.
+            return new AppendOutcome(false, failure);
+        }
+    }
+
+    private long connectionId(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             var row = statement.executeQuery("SELECT CONNECTION_ID()")) {
+            if (!row.next()) throw new SQLException("No MySQL connection ID");
+            return row.getLong(1);
+        }
+    }
+
+    private void awaitBlockedTransaction(long blockingConnectionId) {
+        JdbcTemplate monitor = new JdbcTemplate(firstDataSource);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            Integer waits = monitor.queryForObject("SELECT COUNT(*) FROM performance_schema.data_lock_waits w"
+                            + " JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID"
+                            + " WHERE t.PROCESSLIST_ID=?", Integer.class, blockingConnectionId);
+            if (waits != null && waits > 0) return;
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        throw new AssertionError("No MySQL row lock wait observed for blocker " + blockingConnectionId);
+    }
+
+    private int countEvidence(ActionJournalKey operation, ActionJournalKey effect) {
+        return new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT COUNT(*) FROM agent_action_effect_observation WHERE receipt_key_digest=? AND effect_key_digest=?",
+                Integer.class, receiptId(operation), receiptId(effect));
+    }
+
+    private static ActionJournalEntry fileTerminal(ActionJournalKey key, String hash, int attempt) {
+        return new ActionJournalEntry(key, "write_file", hash, ActionExecutionStatus.SUCCEEDED,
+                attempt, System.currentTimeMillis(), "", "", digest("file-result"));
+    }
+
+    private static ActionEffectEvidence evidence(ActionJournalKey operation, int operationAttempt,
+                                                  ActionJournalKey effect, int effectAttempt, boolean post) {
+        String intent = digest("mysql-intent"), nonce = "mysql_observation_nonce_123456", observer = "mysql_observer";
+        EffectObserver.Snapshot before = observation(intent, nonce, observer, 1);
+        EffectObserver.Snapshot after = post ? observation(intent, nonce, observer, 2) : null;
+        return new ActionEffectEvidence(operation, operationAttempt, effect, effectAttempt,
+                digest("mysql-scope"), intent, nonce, observer, EffectObserver.Authority.AUTHORITATIVE,
+                before, after, post ? EffectObserver.Outcome.APPLIED : EffectObserver.Outcome.INDETERMINATE,
+                post ? "EXPECTED_POSTCONDITION_OBSERVED" : "PREPARED", true, post);
+    }
+
+    private static EffectObserver.Snapshot observation(String intent, String nonce, String observer, long time) {
+        return new EffectObserver.Snapshot(observer, "mysql-owner", intent, nonce, digest("mysql-workspace"),
+                digest("mysql-target"), digest("mysql-path"), true, true, "mysql-inode", 17, time,
+                digest("mysql-content-" + time), "", time);
+    }
+
+    private int countReceiptRows(ActionJournalKey key) {
+        return new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT COUNT(*) FROM agent_action_receipt WHERE key_digest=?",
+                Integer.class, receiptId(key));
+    }
+
+    private ActionJournalEntry entry(ActionJournalKey key, String argumentsHash,
+                                     ActionExecutionStatus status, int attempt,
+                                     String errorCode, String resultDigest) {
+        return new ActionJournalEntry(key, "http_post", argumentsHash, status, attempt,
+                System.currentTimeMillis(), errorCode, "", resultDigest);
+    }
+
+    private ActionJournalKey key(String purpose) {
+        return new ActionJournalKey("mysql-it-session-" + UUID.randomUUID(),
+                "mysql-it-plan", "node-" + purpose, "effect-" + UUID.randomUUID());
+    }
+
+    private static String receiptId(ActionJournalKey key) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            for (String value : List.of(key.sessionId(), key.planVersion(), key.nodeId(), key.idempotencyKey())) {
+                byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+                digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+                digest.update(bytes);
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is unavailable", impossible);
+        }
+    }
+
+    private static String digest(String value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is unavailable", impossible);
+        }
+    }
+
+    private static String env(String name) {
+        return System.getenv(name);
+    }
+
+    private static String requiredEnv(String name) {
+        String value = env(name);
+        if (blank(value)) throw new IllegalStateException(name + " is required when " + OPT_IN + "=true");
+        return value;
+    }
+
+    private static boolean blank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private record AdminEndpoint(String hostPort, String query) {
+        String urlFor(String schema) {
+            if (!SCHEMA_NAME.matcher(schema).matches()) {
+                throw new IllegalArgumentException("Refusing to build JDBC URL for an unvalidated schema");
+            }
+            return "jdbc:mysql://" + hostPort + "/" + schema + (query == null ? "" : "?" + query);
+        }
+    }
+
+    private record AppendOutcome(boolean committed, Throwable failure) { }
+    private record OutboxDateTimeColumn(String table, String column, String dataType,
+                                        int precision, String defaultExpression) { }
+}

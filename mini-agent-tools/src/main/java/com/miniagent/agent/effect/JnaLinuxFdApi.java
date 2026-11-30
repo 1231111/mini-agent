@@ -1,0 +1,116 @@
+package com.miniagent.agent.effect;
+
+import com.sun.jna.Library;
+import com.sun.jna.Memory;
+import com.sun.jna.Native;
+import com.sun.jna.NativeLong;
+import com.sun.jna.Platform;
+import com.sun.jna.Pointer;
+
+import java.io.IOException;
+
+/** Linux 64-bit libc bridge. statx uses Linux's architecture-independent 256-byte UAPI layout. */
+final class JnaLinuxFdApi implements LinuxFdApi {
+    private static final int AT_EMPTY_PATH = 0x1000;
+    private static final int STATX_BASIC_STATS = 0x7ff;
+    private static final int STATX_MNT_ID = 0x1000;
+    private static final int REQUIRED_MASK = 0x13c3; // TYPE, MODE, MTIME, CTIME, INO, SIZE, MNT_ID
+    private static final int EINTR = 4;
+    private final LibC libc;
+
+    interface LibC extends Library {
+        int openat(int directoryFd, String pathname, int flags, int mode);
+        int statx(int directoryFd, String pathname, int flags, int mask, Pointer statxBuffer);
+        NativeLong read(int fd, byte[] buffer, NativeLong count);
+        NativeLong lseek(int fd, NativeLong offset, int whence);
+        int close(int fd);
+    }
+
+    static LinuxFdApi system() { return Holder.INSTANCE; }
+
+    private static final class Holder {
+        private static final LinuxFdApi INSTANCE = load();
+        private static LinuxFdApi load() {
+            if (!Platform.isLinux() || Native.POINTER_SIZE != Long.BYTES || NativeLong.SIZE != Long.BYTES)
+                return new Unavailable();
+            try {
+                return new JnaLinuxFdApi(Native.load(Platform.C_LIBRARY_NAME, LibC.class));
+            } catch (LinkageError | RuntimeException unavailable) {
+                return new Unavailable();
+            }
+        }
+    }
+
+    private JnaLinuxFdApi(LibC libc) { this.libc = libc; }
+    @Override public boolean available() { return true; }
+
+    @Override public int openAt(int directoryFd, String name, int flags) throws IOException {
+        if (name == null || name.indexOf('\0') >= 0 || !(name.equals("/") || safeSegment(name)))
+            throw new Failure("UNSAFE_DESCRIPTOR_PATH");
+        int fd;
+        do { fd = libc.openat(directoryFd, name, flags, 0); }
+        while (fd < 0 && Native.getLastError() == EINTR);
+        if (fd < 0) throw new Failure("DESCRIPTOR_OPEN_FAILED", Native.getLastError());
+        return fd;
+    }
+
+    @Override public Metadata stat(int fd) throws IOException {
+        try (Memory result = new Memory(256)) {
+            result.clear();
+            int status;
+            do { status = libc.statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS | STATX_MNT_ID, result); }
+            while (status < 0 && Native.getLastError() == EINTR);
+            if (status < 0) throw new Failure("DESCRIPTOR_STAT_FAILED", Native.getLastError());
+            int mask = result.getInt(0);
+            if ((mask & REQUIRED_MASK) != REQUIRED_MASK) throw new Failure("DESCRIPTOR_STAT_FIELDS_UNAVAILABLE");
+            long size = result.getLong(40);
+            int changedNanos = result.getInt(104), modifiedNanos = result.getInt(120);
+            if (size < 0 || changedNanos < 0 || changedNanos >= 1_000_000_000
+                    || modifiedNanos < 0 || modifiedNanos >= 1_000_000_000)
+                throw new Failure("DESCRIPTOR_STAT_FIELDS_INVALID");
+            return new Metadata(result.getInt(136), result.getInt(140), result.getLong(32),
+                    Short.toUnsignedInt(result.getShort(28)), size,
+                    result.getLong(112), modifiedNanos, result.getLong(96), changedNanos,
+                    result.getLong(144));
+        } catch (UnsatisfiedLinkError unavailable) {
+            throw new Failure("NATIVE_STATX_UNAVAILABLE");
+        }
+    }
+
+    @Override public int read(int fd, byte[] buffer) throws IOException {
+        if (buffer == null || buffer.length == 0) throw new IllegalArgumentException("read buffer is required");
+        long count;
+        do { count = libc.read(fd, buffer, new NativeLong(buffer.length)).longValue(); }
+        while (count < 0 && Native.getLastError() == EINTR);
+        if (count < 0) throw new Failure("DESCRIPTOR_READ_FAILED", Native.getLastError());
+        if (count > buffer.length) throw new Failure("DESCRIPTOR_READ_SIZE_INVALID");
+        return (int) count;
+    }
+
+    @Override public void rewind(int fd) throws IOException {
+        long position;
+        do { position = libc.lseek(fd, new NativeLong(0), 0).longValue(); }
+        while (position < 0 && Native.getLastError() == EINTR);
+        if (position != 0) throw new Failure("DESCRIPTOR_REWIND_FAILED", Native.getLastError());
+    }
+
+    @Override public void close(int fd) throws IOException {
+        // Linux releases the descriptor even when close reports EINTR. Retrying
+        // could close an unrelated fd allocated by another thread in the meantime.
+        if (libc.close(fd) < 0) throw new Failure("DESCRIPTOR_CLOSE_FAILED", Native.getLastError());
+    }
+
+    private static boolean safeSegment(String name) {
+        return !name.isEmpty() && !name.equals(".") && !name.equals("..") && !name.contains("/");
+    }
+
+    private static final class Unavailable implements LinuxFdApi {
+        @Override public boolean available() { return false; }
+        @Override public int openAt(int fd, String name, int flags) throws IOException { throw failure(); }
+        @Override public Metadata stat(int fd) throws IOException { throw failure(); }
+        @Override public int read(int fd, byte[] buffer) throws IOException { throw failure(); }
+        @Override public void rewind(int fd) throws IOException { throw failure(); }
+        @Override public void close(int fd) throws IOException { throw failure(); }
+        private Failure failure() { return new Failure("NATIVE_FILE_OBSERVER_UNAVAILABLE"); }
+    }
+}
