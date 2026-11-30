@@ -98,9 +98,23 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
 
     @Override
     public String denyToolInvocation(String toolName, String argumentsJson) {
+        return denyToolInvocation(toolName, argumentsJson, false);
+    }
+
+    @Override
+    public String denyRewrittenToolInvocation(String toolName, String argumentsJson) {
+        // Hook rewriting changes the effective invocation. Re-run the complete
+        // scoped parameter contract, but do not reserve the node budget twice.
+        return denyToolInvocation(toolName, argumentsJson, true);
+    }
+
+    private String denyToolInvocation(String toolName, String argumentsJson, boolean rewritten) {
         String surfaceDeny = hardGate ? denyTool(toolName) : null;
         if (surfaceDeny != null) return surfaceDeny;
-        if (scopedDagPolicy) {
+        if (argumentsJson == null) {
+            return err("Planner 硬闸门：工具参数不能为空，拒绝执行");
+        }
+        if (scopedDagPolicy && !rewritten) {
             String budgetDeny = progressGuard.reserveToolInvocation();
             if (!budgetDeny.isBlank()) return err(budgetDeny);
         }
@@ -112,11 +126,14 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
         } catch (Exception invalid) {
             return err("Planner 硬闸门：工具参数无法解析，拒绝执行");
         }
+        if (args == null || !args.isObject()) {
+            return err("Planner 硬闸门：工具参数必须为 JSON 对象，拒绝执行");
+        }
         if ("write_file".equals(tool) || "edit_file".equals(tool)) {
             String path = invocationWorkspacePath(args.path("path").asText(""));
             if (path.isBlank() || !declaredFilePaths.contains(path)) {
                 return err("Planner 硬闸门：本节点只能写入已声明的交付路径 "
-                        + declaredFilePaths + "；不得创建其他文件或整理/移动工作区文件");
+                        + declaredFilePaths + "；不得创建其他文件或整理/移动工作区文件，拒绝执行");
             }
         }
         if ("undo_last_file_change".equals(tool)) {
@@ -129,7 +146,7 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
                         + "请使用本节点专用工具，或新增独立验收节点");
             }
             if (!requiredCommand.equals(normalizeCommand(command))) {
-                return err("Planner 硬闸门：只允许运行本节点声明的验收命令：" + requiredCommand);
+                return err("Planner 硬闸门：只允许运行本节点声明的验收命令：" + requiredCommand + "，拒绝执行");
             }
         }
         return null;

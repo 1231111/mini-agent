@@ -308,8 +308,76 @@ class RecoveryExecutionGuardTest {
                 .isFalse();
     }
 
+    @Test
+    void legacyNonArtifactExternalSideEffectKeepsTheGuard() {
+        TaskNode original = node("post", TaskNodeStatus.FAILED).withCapability("http_post")
+                .withDoneWhen(DoneWhen.note()).withOutput("posted")
+                .withToolStatus(com.miniagent.agent.tool.ToolStatus.SUCCESS);
+        StateSnapshot source = snapshot(original);
+        TaskNode replacement = node("replacement", TaskNodeStatus.PENDING);
+        TaskGraph graph = new TaskGraph(List.of(replacement));
+        StateSnapshot recovery = RecoveryExecutionGuard.register(
+                source.revisePlan(graph, source.goal(), "recovery"), source, graph);
+
+        assertThat(RecoveryExecutionGuard.requiresVerification(recovery, replacement)).isTrue();
+    }
+
+    @Test
+    void partialReadCannotAuthorizeWriteButContiguousPagesThroughEofCan() {
+        TaskNode node = node("repair", TaskNodeStatus.PENDING);
+        StateSnapshot recovery = register(snapshot(node), node);
+        String first = page(1, 2, "partial=true reason=line_limit next_line_offset=3");
+        String last = page(3, 2, "partial=true");
+
+        assertThat(check(recovery, node, pages(first)).allowed()).isFalse();
+        assertThat(check(recovery, node, pages(first, last)).allowed()).isTrue();
+        assertThat(check(recovery, node, pages(first, page(4, 1, "partial=true"))).allowed()).isFalse();
+        assertThat(check(recovery, node, pages(first, page(2, 2, "partial=true"))).allowed()).isFalse();
+    }
+
+    @Test
+    void responseCapAndUnfinishedLongLineAreNotWholeFileProof() {
+        TaskNode node = node("repair", TaskNodeStatus.PENDING);
+        StateSnapshot recovery = register(snapshot(node), node);
+
+        assertThat(check(recovery, node, pages(page(1, 2,
+                "partial=true reason=response_char_limit next_line_offset=3"))).allowed()).isFalse();
+        String truncatedLine = "[read_file path=" + PATH
+                + " line_offset=1 char_offset=0 char_limit=3 lines_returned=1 partial=true truncated_lines=1:0:3]\n"
+                + "1|abc [read_file 行内截断：char_offset=0，已返回=3，total_chars=unknown，next_char_offset=3]\n";
+        assertThat(check(recovery, node, pages(truncatedLine)).allowed()).isFalse();
+    }
+
+    private static RecoveryExecutionGuard.Check check(StateSnapshot snapshot, TaskNode node,
+                                                       ExecutionEvidence evidence) {
+        return RecoveryExecutionGuard.check(snapshot, node, write(node, PATH),
+                RecoveryExecutionGuard.Verification.of(snapshot, node.id(), evidence));
+    }
+
+    private static String page(int offset, int lines, String flags) {
+        StringBuilder result = new StringBuilder("[read_file path=" + PATH + " line_offset=" + offset
+                + " char_offset=0 char_limit=4000 lines_returned=" + lines + " " + flags + "]\n");
+        for (int line = offset; line < offset + lines; line++) result.append(line).append("|line\n");
+        return result.toString();
+    }
+
+    private static ExecutionEvidence pages(String... receipts) {
+        List<ChatMessage> messages = new java.util.ArrayList<>();
+        for (int i = 0; i < receipts.length; i++) {
+            String id = "page" + i;
+            messages.add(AiMessage.from(ToolExecutionRequest.builder().id(id).name("read_file")
+                    .arguments("{\"path\":\"" + PATH + "\"}").build()));
+            messages.add(ToolExecutionResultMessage.from(id, "read_file", receipts[i]));
+        }
+        return ExecutionEvidence.fromEnvelope(ExecutionEvidence.build("", messages));
+    }
+
     private static ExecutionEvidence evidence(String tool, String arguments, boolean success) {
-        return evidence(tool, arguments, success ? ToolResult.success("read ok").legacyText()
+        String path = PATH;
+        try { path = new com.fasterxml.jackson.databind.ObjectMapper().readTree(arguments).path("path").asText(PATH); }
+        catch (Exception ignored) { }
+        return evidence(tool, arguments, success ? ToolResult.success("[read_file path=" + path
+                + " line_offset=1 char_offset=0 char_limit=4000 lines_returned=1 partial=false]\n1|read ok\n").legacyText()
                 : com.miniagent.agent.tool.ToolResult.failure(
                         com.miniagent.agent.tool.ToolErrorCode.NOT_FOUND, "missing", false).legacyText());
     }

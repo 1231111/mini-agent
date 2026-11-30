@@ -13,6 +13,11 @@ import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Admission check for side effects in a recovery plan.
@@ -33,6 +38,13 @@ public final class RecoveryExecutionGuard {
     private static final Set<String> READ_TOOLS = Set.of(
             "read_file", "search_code", "list_files", "read_package", "image_inspect",
             "browser_snapshot", "browser_extract_text", "browser_form_inspect", "desktop_observe");
+    private static final Pattern READ_HEADER = Pattern.compile(
+            "^\\[read_file\\s+path=(.*?)\\s+line_offset=(\\d+)\\s+char_offset=(\\d+)"
+                    + "\\s+char_limit=(\\d+)\\s+lines_returned=(\\d+)\\s+partial=(true|false)(.*?)\\]",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern NEXT_LINE = Pattern.compile("\\bnext_line_offset=(\\d+)");
+    private static final Pattern TRUNCATED_LINE = Pattern.compile("(\\d+):(\\d+):(\\d+)");
+    private static final Pattern LINE_TOTAL = Pattern.compile("total_chars=(\\d+)[^\\]\\r\\n]*next_char_offset=(\\d+)");
 
     private RecoveryExecutionGuard() { }
 
@@ -131,14 +143,13 @@ public final class RecoveryExecutionGuard {
             }
             if (pairedEffect) continue;
             ActionBinder.Bound bound = ActionBinder.bind(node, source.graph());
-            boolean hasPairedReads = !evidence.observations().isEmpty() && evidence.completeness().complete();
-            boolean legacyWrite = !hasPairedReads && !node.output().isBlank()
+            boolean legacyWrite = !node.output().isBlank()
                     && CapabilityRegistry.persistsArtifacts(node.capability());
-            boolean toolAttemptedWrite = !hasPairedReads && node.toolStatus() != null
-                    && !ToolConcurrencyPolicy.isReadOnly(bound.tool(), argumentsJson(bound.arguments()))
-                    && !CapabilityRegistry.FALLBACK_TOOL.equals(bound.tool())
-                    && (!bound.tool().equals(node.capability())
-                        || CapabilityRegistry.persistsArtifacts(node.capability()));
+            boolean boundReadOnly = ToolConcurrencyPolicy.isReadOnly(bound.tool(), argumentsJson(bound.arguments()))
+                    || "file_read".equalsIgnoreCase(node.capability());
+            boolean toolAttemptedWrite = node.toolStatus() != null
+                    && !boundReadOnly
+                    && !CapabilityRegistry.FALLBACK_TOOL.equals(bound.tool());
             if (legacyWrite || toolAttemptedWrite) {
                 effects.add(Map.of("nodeId", node.id(), "tool", bound.tool(),
                         "target", targetPath(bound.arguments()),
@@ -191,20 +202,21 @@ public final class RecoveryExecutionGuard {
                     "只读核验不属于当前 executionId/planVersion/node，禁止重放副作用");
         }
         ExecutionEvidence evidence = verification.evidence();
-        if (evidence == null || !evidence.completeness().complete()
+        if (evidence == null
+                || (!evidence.completeness().complete()
+                    && (!evidence.completeness().truncated()
+                        || evidence.observations().stream().noneMatch(ExecutionEvidence.Observation::truncated)))
                 || evidence.completeness().unpairedCallCount() != 0
                 || evidence.completeness().unpairedResultCount() != 0
                 || evidence.completeness().omittedObservationCount() != 0
-                || evidence.completeness().truncated()) {
+                || evidence.observations().isEmpty()) {
             return Check.deny("RECOVERY_READBACK_INCOMPLETE",
                     "恢复前只读回执不完整、未配对或被截断，不能证明既有副作用状态");
         }
         String target = targetPath(action.arguments());
         if (target.isBlank()) return Check.deny("RECOVERY_TARGET_UNVERIFIABLE",
                 "恢复副作用缺少可绑定的目标，必须先规划明确目标和独立只读核验，不能用任意读取代替");
-        boolean matched = evidence.observations().stream()
-                .filter(RecoveryExecutionGuard::successfulRead)
-                .anyMatch(observation -> observationMatches(observation, target));
+        boolean matched = readCoverage(evidence, target);
         return matched ? Check.allow() : Check.deny("RECOVERY_READBACK_MISSING",
                 target.isBlank() ? "恢复副作用前缺少成功的只读回执" :
                         "恢复副作用前缺少目标路径的成功只读回执: " + target);
@@ -270,13 +282,145 @@ public final class RecoveryExecutionGuard {
 
     private static boolean successfulRead(ExecutionEvidence.Observation observation) {
         return observation != null && observation.success()
-                && !observation.truncated()
                 && observation.callMessageIndex() >= 0
                 && observation.resultMessageIndex() > observation.callMessageIndex()
                 && observation.sequence() >= 0 && observation.batch() >= 0
                 && "SUCCESS".equals(observation.status())
                 && observation.resultSha256().matches("[0-9a-f]{64}")
                 && READ_TOOLS.contains(observation.toolName());
+    }
+
+    /**
+     * A single partial read is never a state proof. For large files, contiguous
+     * read_file pages are accepted once they begin at line 1, have no gaps or
+     * overlaps, and the final page explicitly reaches EOF (no continuation or
+     * truncation marker). A truncated line must be resumed with char_offset
+     * before the next line can count as covered.
+     */
+    private static boolean readCoverage(ExecutionEvidence evidence, String target) {
+        List<ReadSegment> segments = new ArrayList<>();
+        for (ExecutionEvidence.Observation observation : evidence.observations()) {
+            if (!successfulRead(observation) || !"read_file".equals(observation.toolName())) continue;
+            ReadSegment segment = parseReadSegment(observation);
+            if (segment != null && normalize(segment.path()).equals(normalize(target))) segments.add(segment);
+        }
+        if (segments.isEmpty()) return false;
+        segments.sort(Comparator.comparingInt(ReadSegment::lineOffset)
+                .thenComparingInt(ReadSegment::charOffset));
+        int expectedLine = 1;
+        boolean eof = false;
+        Map<Integer, Integer> truncatedNextChar = new HashMap<>();
+        Set<String> seen = new HashSet<>();
+        for (ReadSegment segment : segments) {
+            if (!seen.add(segment.identity())) return false;
+            if (eof) return false;
+            Integer resume = truncatedNextChar.get(segment.lineOffset());
+            if (resume != null) {
+                if (segment.lineOffset() != expectedLine || segment.charOffset() != resume
+                        || segment.linesReturned() != 1) return false;
+                truncatedNextChar.remove(segment.lineOffset());
+            } else if (segment.lineOffset() != expectedLine || segment.charOffset() != 0) {
+                return false;
+            }
+            if (segment.lineOffset() < expectedLine && resume == null) return false;
+            int lastLine = segment.lineOffset() + segment.linesReturned() - 1;
+            if (segment.linesReturned() < 1 || lastLine < segment.lineOffset()) return false;
+            for (int line = segment.lineOffset(); line <= lastLine; line++) {
+                Integer nextChar = segment.truncatedLines().get(line);
+                if (nextChar != null) {
+                    if (line != lastLine || nextChar <= segment.charOffset()
+                            || truncatedNextChar.put(line, nextChar) != null) return false;
+                } else if (truncatedNextChar.containsKey(line)) {
+                    return false;
+                }
+            }
+            if (!truncatedNextChar.isEmpty()) {
+                expectedLine = truncatedNextChar.keySet().stream().min(Integer::compareTo).orElse(expectedLine);
+                continue;
+            }
+            expectedLine = lastLine + 1;
+            if (!segment.hasNextLine() && !segment.responseLimited() && !segment.lineLimited()
+                    && segment.truncatedLines().isEmpty()) eof = true;
+            else if (segment.hasNextLine() && segment.nextLine() != expectedLine) return false;
+        }
+        return eof;
+    }
+
+    private static ReadSegment parseReadSegment(ExecutionEvidence.Observation observation) {
+        String receipt = observation.receipt() == null ? "" : observation.receipt();
+        Matcher header = READ_HEADER.matcher(receipt);
+        if (!header.find()) return null;
+        try {
+            if (!observationMatches(observation, header.group(1).trim())) return null;
+            String tail = header.group(7);
+            Matcher next = NEXT_LINE.matcher(tail);
+            int nextLine = next.find() ? Integer.parseInt(next.group(1)) : 0;
+            boolean truncated = tail.contains("truncated_lines=");
+            Map<Integer, Integer> truncatedLines = new HashMap<>();
+            if (truncated) {
+                int start = tail.indexOf("truncated_lines=") + "truncated_lines=".length();
+                String value = tail.substring(start).trim();
+                for (String item : value.split(",")) {
+                    Matcher range = TRUNCATED_LINE.matcher(item);
+                    if (range.find()) truncatedLines.put(Integer.parseInt(range.group(1)),
+                            Integer.parseInt(range.group(3)));
+                }
+            }
+            Matcher total = LINE_TOTAL.matcher(receipt.substring(header.end()));
+            while (total.find()) {
+                int totalChars = Integer.parseInt(total.group(1));
+                int nextChar = Integer.parseInt(total.group(2));
+                if (totalChars == nextChar) truncatedLines.entrySet().removeIf(e -> e.getValue() == nextChar);
+            }
+            int lineOffset = Integer.parseInt(header.group(2));
+            int charOffset = Integer.parseInt(header.group(3));
+            boolean partial = "true".equalsIgnoreCase(header.group(6));
+            String body = receipt.substring(header.end());
+            if (observation.truncated()) {
+                // A serializer/context cap can cut in the middle of the last
+                // line. Only whole lines preceding the explicit cap marker
+                // count. They can be completed by a later read_file page.
+                int marker = body.indexOf("[execution evidence truncated;");
+                if (marker < 0) return null;
+                body = body.substring(0, marker);
+            }
+            String[] lines = body.replaceFirst("^\\r?\\n", "").split("\\r?\\n", -1);
+            int actualLines = 0;
+            for (int i = 0; i < lines.length - 1; i++) {
+                String line = lines[i];
+                int bar = line.indexOf('|');
+                if (bar <= 0 || !line.substring(0, bar).equals(Integer.toString(lineOffset + actualLines))) break;
+                actualLines++;
+            }
+            int declaredLines = Integer.parseInt(header.group(5));
+            if (actualLines < 1 || (!observation.truncated() && actualLines != declaredLines)) return null;
+            int returnedLines = Math.min(actualLines, declaredLines);
+            if (observation.truncated()) {
+                nextLine = lineOffset + returnedLines;
+                partial = true;
+                // Long-line metadata may be outside the retained subset; a
+                // cut current line is never counted as a whole-line receipt.
+                int coveredEnd = lineOffset + returnedLines - 1;
+                truncatedLines.entrySet().removeIf(entry -> entry.getKey() > coveredEnd);
+            }
+            if (partial && lineOffset == 1 && charOffset == 0 && nextLine == 0
+                    && !tail.contains("response_char_limit") && !tail.contains("reason=line_limit")
+                    && truncatedLines.isEmpty()) return null;
+            if (truncated && truncatedLines.isEmpty() && charOffset == 0) return null;
+            return new ReadSegment(header.group(1).trim(), lineOffset,
+                    charOffset, returnedLines, partial, nextLine,
+                    tail.contains("response_char_limit"), tail.contains("reason=line_limit"),
+                    Map.copyOf(truncatedLines));
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private record ReadSegment(String path, int lineOffset, int charOffset, int linesReturned,
+                               boolean partial, int nextLine, boolean responseLimited,
+                               boolean lineLimited, Map<Integer, Integer> truncatedLines) {
+        boolean hasNextLine() { return nextLine > 0; }
+        String identity() { return lineOffset + ":" + charOffset + ":" + linesReturned; }
     }
 
     private static boolean observationMatches(ExecutionEvidence.Observation observation, String target) {
