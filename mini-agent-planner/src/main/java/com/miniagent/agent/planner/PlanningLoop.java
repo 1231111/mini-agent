@@ -386,6 +386,16 @@ public class PlanningLoop {
             String reason = route == null ? "ROUTER_MISSING_DECISION" : route.reason();
             return RunOutcome.failed(RoutingModelFailure.userMessage(reason), reason);
         }
+        var existing = stateStore.get(sessionId);
+        if (existing.isPresent() && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW
+                && hasUnverifiedLegacyOutcomeReviews(existing.get())) {
+            return RunOutcome.failed("任务包含旧版人工处理的未知执行结果；无法证明原执行已停止且副作用已权威核验，"
+                    + "已保留进度并停止继续，请由运维核对原执行记录。", "OUTCOME_UNKNOWN");
+        }
+        if (existing.isPresent() && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW) {
+            TaskNode unresolved = unknownOutcomeNode(existing.get().graph());
+            if (unresolved != null) return stopUnknownOutcome(sessionId, existing.get(), unresolved);
+        }
         if (!route.useDag()) {
             // 直跑路径：结局由 AgentLoop 自己判定，规划器不替它宣称完成
             if (multimodalUser != null) {
@@ -408,7 +418,6 @@ public class PlanningLoop {
         }
         GoalCompiler.CompileResult compiled;
         StateSnapshot snap;
-        var existing = stateStore.get(sessionId);
         boolean incompleteGraph = existing.isPresent()
                 && !existing.get().graph().isEmpty()
                 && !existing.get().graph().allTerminalSuccess();
@@ -835,6 +844,33 @@ public class PlanningLoop {
                     // Re-enter the normal graph-evaluation recovery path with its
                     // exact failing node and frozen acceptance contract.
                     continue;
+                }
+                // A different node's judge, code review or lease renewal may
+                // have taken time after this file passed its own check. Bind
+                // final acceptance to the same file bytes and identity.
+                StepEvaluator.GraphEval currentArtifacts = stepEvaluator.revalidateArtifacts(snap.graph(), acc);
+                if (!currentArtifacts.ok()) {
+                    acceptedAnswer = null;
+                    acceptedCodeReviewHash = "";
+                    continue;
+                }
+                // Artifact hashing may outlast the prior lease renewal.
+                if (!sessionLock.renewSessionLock(sessionId, fencingToken)) {
+                    return RunOutcome.failed("任务执行租约已失效，已停止确认完成。", "SESSION_LOCK_LOST");
+                }
+                try {
+                    if (modelCallControl != null) {
+                        modelCallControl.checkpoint(sessionId);
+                    } else if (executionControl != null) {
+                        ExecutionControl.StopReason stop = executionControl.checkpoint(sessionId);
+                        if (stop != ExecutionControl.StopReason.NONE)
+                            throw new com.miniagent.agent.core.ModelCallControl.StoppedException(stop);
+                    } else if (Thread.currentThread().isInterrupted()) {
+                        throw new com.miniagent.agent.core.ModelCallControl.StoppedException(
+                                ExecutionControl.StopReason.CANCELLED);
+                    }
+                } catch (com.miniagent.agent.core.ModelCallControl.StoppedException stopped) {
+                    return RunOutcome.failed("任务已停止，尚未确认完成。", stopped.reason().name());
                 }
                 // Acceptance can run a slow model or read external state. Fence
                 // its result with an actual CAS before returning task success.
@@ -1520,15 +1556,21 @@ public class PlanningLoop {
 
     private static boolean isExecutionStop(String reason) {
         return AgentLoop.CANCELLED.equals(reason) || RunStatus.CANCELED.name().equals(reason)
-                || AgentLoop.DEADLINE_EXCEEDED.equals(reason) || isResourceQuotaAbort(reason);
+                || AgentLoop.DEADLINE_EXCEEDED.equals(reason) || AgentLoop.FENCE_REJECTED.equals(reason)
+                || isResourceQuotaAbort(reason);
     }
 
     /** A control stop outranks old successful tool evidence and must never enter acceptance or recovery. */
     private RunOutcome stopExecution(String sessionId, StateSnapshot snapshot, ActionProposal proposal,
                                      StepExec step, String userMessage) {
         TaskGraph graph = snapshot.graph();
-        boolean unknown = hasUnknownToolOutcome(step.structuredResult(), step.toolAttempted(),
-                step.controlStopReason(), step.unknownOutcome());
+        // Fence rejection itself proves this invocation was not dispatched;
+        // a concurrent/earlier UNKNOWN result still takes precedence.
+        boolean unknown = AgentLoop.FENCE_REJECTED.equals(step.endReason())
+                ? step.unknownOutcome() || step.structuredResult() != null
+                    && step.structuredResult().status() == com.miniagent.agent.tool.ToolStatus.UNKNOWN
+                : hasUnknownToolOutcome(step.structuredResult(), step.toolAttempted(),
+                    step.controlStopReason(), step.unknownOutcome());
         for (ActionSpec action : proposal.actions()) {
             TaskNode node = graph.byId(action.taskId());
             if (node == null) continue;
@@ -1618,7 +1660,14 @@ public class PlanningLoop {
         }
         todoProjector.project(sessionId, snapshot);
         return RunOutcome.failed("节点「" + unknown.name()
-                + "」执行结果未知，已停止自动重试，请先核验实际状态。", "OUTCOME_UNKNOWN");
+                + "」执行结果未知，已停止自动重试；需核对原执行是否停止和实际副作用，"
+                + "当前无法仅凭人工说明重新执行或标记完成。", "OUTCOME_UNKNOWN");
+    }
+
+    private static boolean hasUnverifiedLegacyOutcomeReviews(StateSnapshot snapshot) {
+        Object reviews = snapshot.execution().get("outcomeReconciliations");
+        // Older review records had no verifiable termination or effect evidence.
+        return reviews != null && (!(reviews instanceof List<?> entries) || !entries.isEmpty());
     }
 
     static TaskNodeStatus statusAfterChunk(boolean evalOk, boolean quotaAbort) {
@@ -1842,7 +1891,8 @@ public class PlanningLoop {
                                 + ",\"focusTodoIds\":" + focusTodos
                                 + ",\"tools\":" + toJsonArray(allowed) + "}",
                         RunStatus.SUCCESS.name(), 0);
-            if (!evidenceRepair && !guardedRecovery && ActionBinder.canDirect(proposal)) {
+            if (!evidenceRepair && !guardedRecovery && ActionBinder.canDirect(proposal)
+                    && allowed.contains(proposal.actions().get(0).tool())) {
                 StepExec bound = executeBoundAction(proposal.actions().get(0));
                 if (bound != null) {
                     return bound;
@@ -1951,6 +2001,10 @@ public class PlanningLoop {
                 case USER_QUESTION -> {
                     end = AgentLoop.USER_QUESTION;
                     text = StringUtils.defaultIfBlank(invocation.loopSignal(), text);
+                    ok = false;
+                }
+                case FENCE_REJECTED -> {
+                    end = AgentLoop.FENCE_REJECTED;
                     ok = false;
                 }
                 default -> { }

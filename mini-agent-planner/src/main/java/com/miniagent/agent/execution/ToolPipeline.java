@@ -36,6 +36,8 @@ import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.impl.ExecCommandParams;
 import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
 import com.miniagent.agent.todo.TaskTodoStore;
+import com.miniagent.agent.todo.TodoTool;
+import com.miniagent.agent.todo.TodoSubmissionContext;
 import com.miniagent.agent.trace.AgentStepNode;
 import com.miniagent.agent.trace.TraceRecorder;
 import com.miniagent.common.MessageConstants;
@@ -104,6 +106,7 @@ public class ToolPipeline {
     private DiagnosticCollector diagnosticCollector;
     private DesktopInteractionService desktopInteractionService;
     private TaskTodoStore taskTodoStore;
+    private TodoTool todoTool;
     private ContainerSandboxExecutor sandboxExecutor;
     private EffectObserver localFileEffectObserver;
     @Value("${agent.effects.file-verification-required:false}")
@@ -158,6 +161,8 @@ public class ToolPipeline {
     public void setTaskTodoStore(TaskTodoStore taskTodoStore) {
         this.taskTodoStore = taskTodoStore;
     }
+    @Autowired(required = false)
+    public void setTodoTool(TodoTool todoTool) { this.todoTool = todoTool; }
 
     @Autowired(required = false)
     public void setSandboxExecutor(ContainerSandboxExecutor sandboxExecutor) {
@@ -634,6 +639,10 @@ public class ToolPipeline {
         // 写类命令重跑可能重复副作用）。按名字取到的永远是注册期那份保守契约。
         ToolDescriptor descriptor = registration == null ? toolExecutionGuards.descriptor(name, arguments)
                 : toolExecutionGuards.descriptor(registration.descriptor(), arguments);
+        if ("todo".equals(name) && (todoTool == null || !todoTool.ownsRegistration(registration))) {
+            return ToolInvocation.policyDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                    "todo 注册代次未经受信校验，已拒绝执行", false));
+        }
         ActionJournalKey key = journalKey(run, sessionId, name, arguments, turn, runId,
                 actionBinding);
         String argumentsHash = sha256(arguments);
@@ -643,6 +652,7 @@ public class ToolPipeline {
         ActionJournalKey effectKey = effectHash == null ? null
                 : effectKey(sessionId, effectScope, name, effectHash);
         int attempt;
+        ActionJournal.GoalAdmission goalAdmission = null;
         try {
             if (effectKey != null) {
                 Optional<ActionJournalEntry> pendingEffect = actionJournal.latest(effectKey);
@@ -690,7 +700,20 @@ public class ToolPipeline {
                                 ToolResult.unknown("旧操作仍有未确认执行记录，需先核验实际状态", null));
                 }
             }
-            ActionJournal.Claim claim = actionJournal.claim(key, name, argumentsHash, descriptor.idempotent());
+            ActionJournal.Claim claim;
+            if (run.goalContinuation() != null && run.goalContinuation().unattended()) {
+                ActionJournal.GoalClaim goalClaim = run.goalContinuation().goalClaim();
+                if (goalClaim == null || run.owner() == null || run.owner().userId() == null
+                        || goalClaim.userId() != run.owner().userId()
+                        || !goalClaim.tenantId().equals(run.owner().tenantId())
+                        || !goalClaim.sessionId().equals(run.subagent() ? run.operationRootSession() : run.sessionId()))
+                    throw new IllegalStateException("GOAL_ADMISSION_IDENTITY_MISMATCH");
+                goalAdmission = actionJournal.claimForGoal(goalClaim, key, name, argumentsHash,
+                        descriptor.idempotent(), effectKey, effectHash);
+                claim = goalAdmission.operation();
+            } else {
+                claim = actionJournal.claim(key, name, argumentsHash, descriptor.idempotent());
+            }
             ActionJournalEntry entry = claim.entry();
             if (!name.equals(entry.toolName()) || !argumentsHash.equals(entry.argumentsHash())) {
                 return ToolInvocation.executed(name, ToolResult.failure(ToolErrorCode.CONFLICT,
@@ -717,8 +740,15 @@ public class ToolPipeline {
             if (entry.status() != ActionExecutionStatus.RUNNING || entry.attempt() < 1)
                 throw new IllegalStateException("ACTION_JOURNAL_INVALID_PERMIT");
             attempt = entry.attempt();
+        } catch (ActionJournal.GoalClaimRevokedException revoked) {
+            return ToolInvocation.fenceRejected(name, ToolResult.failure(ToolErrorCode.CONFLICT,
+                    "自主任务租约已撤销，本次动作未派发", false));
         } catch (Exception e) {
             log.error("Action Journal 预写失败，拒绝工具 {}: {}", name, e.getMessage());
+            if (run.goalContinuation() != null && run.goalContinuation().unattended()) {
+                return ToolInvocation.executed(name, ToolResult.unknown(
+                        "无法确认自主任务的派发许可与历史状态，已停止自动执行", null));
+            }
             return ToolInvocation.executed(name, ToolResult.failure(
                     ToolErrorCode.INTERNAL_ERROR, "无法持久化工具执行计划", false));
         }
@@ -726,7 +756,8 @@ public class ToolPipeline {
         EffectPermit effect = null;
         if (effectKey != null) {
             try {
-                ActionJournal.Claim permit = actionJournal.claimEffect(effectKey, name, effectHash);
+                ActionJournal.Claim permit = goalAdmission == null
+                        ? actionJournal.claimEffect(effectKey, name, effectHash) : goalAdmission.effect();
                 ActionJournalEntry receipt = permit.entry();
                 if (!permit.acquired() || receipt.status() != ActionExecutionStatus.RUNNING
                         || receipt.attempt() < 1 || !name.equals(receipt.toolName())
@@ -757,18 +788,21 @@ public class ToolPipeline {
         ToolInvocation invocation = null;
         boolean interrupted = false;
         boolean handlerStarted = false;
+        boolean handlerStopped = false;
         ActionEffectEvidence completedEvidence = null;
         AtomicReference<ActionEffectEvidence> preparedEvidence = new AtomicReference<>();
         AtomicReference<ActionEffectEvidence> postEvidence = new AtomicReference<>();
         try {
             GuardedExecution execution = executeBounded(run, name, arguments, turn, allowedTools,
                     budget == null ? new ToolInvocationBudget(descriptor.timeoutSeconds()) : budget,
-                    descriptor, registration, admission, key, attempt, effect, preparedEvidence, postEvidence);
+                    descriptor, registration, admission, key, attempt, effect, preparedEvidence, postEvidence,
+                    goalAdmission);
             invocation = execution.invocation();
             result = invocation.result();
             journalResult = execution.journalResult();
             interrupted = execution.interrupted();
             handlerStarted = execution.handlerStarted();
+            handlerStopped = execution.handlerExitedOrNeverStarted();
             if (handlerStarted && invocation.outcome() == ToolInvocation.Outcome.EXECUTED
                     && journalResult.status() != ToolStatus.TIMEOUT && journalResult.status() != ToolStatus.CANCELLED)
                 completedEvidence = postEvidence.get();
@@ -793,7 +827,36 @@ public class ToolPipeline {
                 return ToolInvocation.executed(name, ToolResult.unknown(
                         "文件执行前观测已落库，但本次执行未完成原子收口；需人工核验", null));
             }
-            if (completedEvidence != null && effect != null) {
+            if (goalAdmission != null) {
+                ActionExecutionStatus operationStatus = handlerStopped ? terminalStatus(journalResult) : ActionExecutionStatus.UNKNOWN;
+                EffectOutcome effectOutcome = effect == null ? null : effectOutcome(run, name, arguments, journalResult, handlerStarted);
+                ActionExecutionStatus effectStatus = effect == null ? null
+                        : handlerStopped ? effectOutcome.status() : ActionExecutionStatus.UNKNOWN;
+                // A Java handler returning does not prove a remote async effect
+                // or child process stopped. Without an authoritative observation
+                // or verified isolated sandbox receipt it remains quarantined.
+                if (effect != null && handlerStarted && effectStatus == ActionExecutionStatus.SUCCEEDED
+                        && completedEvidence == null
+                        && !ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX.equals(effectOutcome.errorCode())) {
+                    effectStatus = ActionExecutionStatus.UNKNOWN;
+                }
+                if (effectStatus == ActionExecutionStatus.UNKNOWN) operationStatus = ActionExecutionStatus.UNKNOWN;
+                if (completedEvidence != null && effectStatus != ActionExecutionStatus.SUCCEEDED) {
+                    operationStatus = ActionExecutionStatus.UNKNOWN;
+                    effectStatus = ActionExecutionStatus.UNKNOWN;
+                }
+                ActionJournalEntry operationTerminal = new ActionJournalEntry(key, name, argumentsHash,
+                        operationStatus, attempt, System.currentTimeMillis(), journalResult.errorCode().name(),
+                        journalResult.message(), sha256(journalResult.legacyText()));
+                ActionJournalEntry effectTerminal = effect == null ? null : new ActionJournalEntry(effect.key(), name,
+                        effect.argumentsHash(), effectStatus, effect.attempt(), System.currentTimeMillis(),
+                        effectOutcome.errorCode(), journalResult.message(), sha256(journalResult.legacyText()));
+                actionJournal.finishGoal(goalAdmission, operationTerminal, effectTerminal, completedEvidence, handlerStopped);
+                if (operationStatus == ActionExecutionStatus.UNKNOWN || effectStatus == ActionExecutionStatus.UNKNOWN) {
+                    result = ToolResult.unknown("自主任务操作结果未确认，已隔离等待核验", null);
+                    invocation = ToolInvocation.executed(name, result);
+                }
+            } else if (completedEvidence != null && effect != null) {
                 ActionExecutionStatus status = terminalStatus(journalResult);
                 if (status != ActionExecutionStatus.SUCCEEDED) status = ActionExecutionStatus.UNKNOWN;
                 ActionJournalEntry operationTerminal = new ActionJournalEntry(key, name, argumentsHash,
@@ -873,9 +936,9 @@ public class ToolPipeline {
     }
 
     private record GuardedExecution(ToolInvocation invocation, ToolResult journalResult,
-                                    boolean interrupted, boolean handlerStarted) {
+                                    boolean interrupted, boolean handlerStarted, boolean handlerExitedOrNeverStarted) {
         private GuardedExecution(ToolInvocation invocation, ToolResult journalResult, boolean interrupted) {
-            this(invocation, journalResult, interrupted, false);
+            this(invocation, journalResult, interrupted, false, true);
         }
     }
 
@@ -1002,12 +1065,14 @@ public class ToolPipeline {
                                             ToolDescriptor descriptor, ToolRegistry.Registration registration, PermissionAdmission admission,
                                             ActionJournalKey operationKey, int operationAttempt, EffectPermit effect,
                                             AtomicReference<ActionEffectEvidence> preparedEvidence,
-                                            AtomicReference<ActionEffectEvidence> postEvidence) throws Exception {
+                                            AtomicReference<ActionEffectEvidence> postEvidence,
+                                            ActionJournal.GoalAdmission goalAdmission) throws Exception {
         Object gate = new Object();
         AtomicBoolean abandoned = new AtomicBoolean();
         AtomicBoolean handlerStarted = new AtomicBoolean();
         FutureTask<ToolInvocation> future = new FutureTask<>(() -> {
-            try (var ignored = run.bind(); var tools = ToolCallContext.bind(allowedTools)) {
+            try (var ignored = run.bind(); var tools = ToolCallContext.bind(allowedTools);
+                 var todoProof = todoSubmissionScope(run, name, arguments, registration, goalAdmission)) {
                 return toolExecutionGuards.executeGuarded(descriptor, arguments, run.sessionId(), null, () -> {
                     ToolInvocation rejection = executionBoundary(run, name, arguments, turn, admission, true);
                     if (rejection != null) return rejection;
@@ -1080,23 +1145,22 @@ public class ToolPipeline {
                             execution = toolRegistry.executePrepared(ready);
                             ActionEffectEvidence pre = preparedEvidence.get();
                             EffectObserver.EffectObservation observation = execution.observation();
+                            EffectObserver.Outcome verifiedOutcome = observation.authority() == EffectObserver.Authority.AUTHORITATIVE
+                                    ? observation.outcome() : EffectObserver.Outcome.INDETERMINATE;
                             ActionEffectEvidence post = new ActionEffectEvidence(pre.operationKey(), pre.operationAttempt(),
                                     pre.effectKey(), pre.effectAttempt(), pre.scopeDigest(), pre.intentDigest(),
                                     pre.observationNonce(), pre.observerId(), observation.authority(),
-                                    pre.before(), execution.after(), observation.outcome(), observation.reasonCode(),
+                                    pre.before(), execution.after(), verifiedOutcome, observation.reasonCode(),
                                     pre.required(), true);
                             synchronized (gate) {
                                 if (!abandoned.get()) postEvidence.set(post);
                             }
                             ToolResult delivered = execution.result();
-                            if (fileVerificationRequired && (observation.authority() != EffectObserver.Authority.AUTHORITATIVE
-                                    || observation.outcome() != EffectObserver.Outcome.APPLIED)) {
+                            if (observation.authority() != EffectObserver.Authority.AUTHORITATIVE
+                                    || observation.outcome() != EffectObserver.Outcome.APPLIED) {
                                 delivered = ToolResult.unknown("文件已派发但后置状态未能权威核验，禁止自动重试", null);
                             } else if (!delivered.isSuccess()) {
                                 delivered = ToolResult.unknown("文件动作已进入派发边界，结果需人工核验", null);
-                            } else if (!fileVerificationRequired && delivered.isSuccess()) {
-                                delivered = ToolResult.success("{\"success\":true,\"verification\":\"UNVERIFIED\",\"detail\":"
-                                        + com.fasterxml.jackson.databind.node.TextNode.valueOf(delivered.legacyText()) + "}");
                             }
                             return ToolInvocation.executed(name, delivered);
                         }
@@ -1134,7 +1198,7 @@ public class ToolPipeline {
                     if (budget.expired()) {
                         return expiredExecution(name, descriptor, budget, invocation, handlerStarted.get());
                     }
-                    return new GuardedExecution(invocation, invocation.result(), false, handlerStarted.get());
+                    return new GuardedExecution(invocation, invocation.result(), false, handlerStarted.get(), true);
                 } catch (TimeoutException waiting) {
                     // Observe stop/deadline without entering a pause checkpoint while a
                     // handler is running. The handler reaches its next safe boundary itself.
@@ -1149,20 +1213,39 @@ public class ToolPipeline {
             if (budget.expired()) {
                 ToolResult timedOut = budget.timeoutResult(descriptor);
                 return new GuardedExecution(ToolInvocation.executed(name, timedOut), timedOut, false,
-                        handlerStarted.get());
+                        handlerStarted.get(), true);
             }
             if (handlerStarted.get() && descriptor.sideEffect() != ToolSideEffect.READ_ONLY) {
                 ToolResult unknown = ToolResult.unknown("工具已开始执行但处理或后置观测异常，结果需人工核验", null);
-                return new GuardedExecution(ToolInvocation.executed(name, unknown), unknown, false, true);
+                return new GuardedExecution(ToolInvocation.executed(name, unknown), unknown, false, true, true);
             }
             Throwable cause = e.getCause();
-            if (cause instanceof Exception exception) throw exception;
-            throw new IllegalStateException("工具执行异常", cause);
+            if (cause instanceof ToolLockTimeoutException lockTimeout) {
+                ToolResult busy = ToolResult.failure(ToolErrorCode.RESOURCE_BUSY, lockTimeout.getMessage(), true);
+                return new GuardedExecution(ToolInvocation.executed(name, busy), busy, false, false, true);
+            }
+            ToolResult failed = ToolResult.failure(ToolErrorCode.EXECUTION_FAILED,
+                    "工具执行异常: " + (cause == null ? "unknown" : cause.getClass().getSimpleName()), false);
+            return new GuardedExecution(ToolInvocation.executed(name, failed), failed, false, handlerStarted.get(), true);
         } catch (RuntimeException e) {
             return abandonExecution(name, descriptor, gate, abandoned, handlerStarted, worker,
                     ToolInvocation.executed(name, ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
                             "无法确认执行控制状态: " + Objects.requireNonNullElse(e.getMessage(), "unknown"), false)), false);
         }
+    }
+
+    private TodoSubmissionContext.Scope todoSubmissionScope(RunScope run, String name, String arguments,
+                                                             ToolRegistry.Registration registration,
+                                                             ActionJournal.GoalAdmission admission) {
+        if (!"todo".equals(name) || todoTool == null || !todoTool.ownsRegistration(registration)
+                || admission == null || run.goalContinuation() == null || run.goalContinuation().goalClaim() == null)
+            return () -> { };
+        try {
+            JsonNode args = ARGS_JSON.readTree(arguments == null ? "{}" : arguments);
+            if (!args.path("action").asText("").trim().equalsIgnoreCase("submit")) return () -> { };
+            return new TodoSubmissionContext(run.goalContinuation().goalClaim(), admission.admissionId(),
+                    registration.identity(), arguments).bind();
+        } catch (Exception invalid) { throw new IllegalArgumentException("TODO_SUBMISSION_ARGUMENTS_INVALID", invalid); }
     }
 
     private static GuardedExecution expiredExecution(String name, ToolDescriptor descriptor,
@@ -1173,7 +1256,7 @@ public class ToolPipeline {
         // that evidence with a weaker retryable timeout or a late success.
         ToolResult terminal = completed.result().status() == ToolStatus.UNKNOWN
                 ? completed.result() : budget.timeoutResult(descriptor);
-        return new GuardedExecution(ToolInvocation.executed(name, terminal), terminal, false, handlerStarted);
+        return new GuardedExecution(ToolInvocation.executed(name, terminal), terminal, false, handlerStarted, true);
     }
 
     private static GuardedExecution abandonExecution(String name, ToolDescriptor descriptor,
@@ -1196,7 +1279,7 @@ public class ToolPipeline {
             invocation = new ToolInvocation(invocation.outcome(), name, terminal,
                     invocation.loopSignal());
         }
-        return new GuardedExecution(invocation, terminal, interrupted, started);
+        return new GuardedExecution(invocation, terminal, interrupted, started, !started);
     }
 
     private ActionJournalKey journalKey(

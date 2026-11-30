@@ -157,6 +157,7 @@ public class AgentLoop {
     public static final String PERM_ASK = "PERM_ASK";
     public static final String USER_QUESTION = "USER_QUESTION";
     public static final String OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN";
+    public static final String FENCE_REJECTED = "FENCE_REJECTED";
     public static final String NO_PROGRESS = "NO_PROGRESS";
     public static final String CANCELLED = "CANCELLED";
     public static final String DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED";
@@ -639,6 +640,8 @@ public class AgentLoop {
         volatile ExecutionControl.StopReason controlStopReason = ExecutionControl.StopReason.NONE;
         volatile boolean unknownOutcome = false;
         volatile String unknownOutcomeMessage = "";
+        volatile boolean fenceRejected = false;
+        volatile String fenceRejectionMessage = "";
         volatile String noProgressReason = "";
         volatile Set<String> allowedToolsForTurn = Set.of();
         String sessionId;
@@ -1928,6 +1931,11 @@ public class AgentLoop {
                             + " 请先核验实际状态，再决定是否重试或补偿。",
                             state, messages);
                 }
+                if (state.fenceRejected) {
+                    state.loopEndReason = FENCE_REJECTED;
+                    return finish(StringUtils.defaultIfBlank(state.fenceRejectionMessage,
+                            "执行授权已失效，当前动作未派发。"), state, messages);
+                }
                 if (state.observationProjectionFailed) {
                     state.loopEndReason = RunStatus.FAILURE.name();
                     return finish(state.lastToolResult.message(), state, messages);
@@ -2409,10 +2417,15 @@ public class AgentLoop {
         state.noteStructuredResult(invocation.toolName(), invocation.result());
         switch (invocation.outcome()) {
             case GATE_DENIED -> state.noteGateDenied(invocation.toolName());
-            case POLICY_DENIED, PERMISSION_DENIED, FENCE_REJECTED -> {
+            case POLICY_DENIED, PERMISSION_DENIED -> {
                 if (!countsTowardRepeatedExecutionFailure(invocation.outcome())) {
                     state.noteNonExecuted(invocation.toolName(), arguments);
                 }
+            }
+            case FENCE_REJECTED -> {
+                state.noteNonExecuted(invocation.toolName(), arguments);
+                state.fenceRejectionMessage = invocation.result().message();
+                state.fenceRejected = true;
             }
             case PERMISSION_ASK -> state.permissionAskTool = invocation.toolName();
             case USER_QUESTION -> state.userQuestionText = invocation.loopSignal();
@@ -2958,7 +2971,8 @@ public class AgentLoop {
         } else {
             for (var tc : toolCalls) {
                 executeToolCallSingle(tc, messages, state, bindings.get(toolIdOf(tc)));
-                if (state.unknownOutcome || state.controlStopReason != ExecutionControl.StopReason.NONE) break;
+                if (state.unknownOutcome || state.fenceRejected
+                        || state.controlStopReason != ExecutionControl.StopReason.NONE) break;
             }
         }
         if (state.shellMutationBaselineCaptured && !state.codeChangeTask) {

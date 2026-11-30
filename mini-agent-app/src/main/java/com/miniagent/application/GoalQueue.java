@@ -3,6 +3,11 @@ package com.miniagent.application;
 import org.springframework.context.annotation.DependsOn;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.miniagent.config.service.SubjectErasureGate;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
@@ -19,7 +24,14 @@ public class GoalQueue {
                        State state, String reason, long nextWakeup, long deadline, int attempts,
                        int noProgress, String progressHash, String leaseToken, long leaseUntil, long version) { }
     private final JdbcTemplate jdbc;
-    public GoalQueue(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    private final TransactionTemplate tx;
+    public GoalQueue(JdbcTemplate jdbc) {
+        this(jdbc, new DataSourceTransactionManager(java.util.Objects.requireNonNull(jdbc.getDataSource())));
+    }
+    @Autowired public GoalQueue(JdbcTemplate jdbc, PlatformTransactionManager transactions) {
+        this.jdbc = jdbc;
+        this.tx = new TransactionTemplate(transactions);
+    }
     private static final org.springframework.jdbc.core.RowMapper<Goal> ROW = (r, n) -> new Goal(
             r.getString("goal_id"), r.getLong("user_id"), r.getString("tenant_id"), r.getString("session_id"),
             r.getLong("task_id"), r.getString("execution_id"), r.getString("recovery_round_id"),
@@ -34,6 +46,15 @@ public class GoalQueue {
     }
     /** Called after a user-owned run. A new explicit round can rearm a suspended goal. */
     public void register(Goal goal, long now) {
+        tx.executeWithoutResult(status -> {
+            SubjectErasureGate.State owner = SubjectErasureGate.lock(jdbc, goal.tenantId(), goal.userId());
+            if (!"ACTIVE".equals(owner.status()) || !owner.enabled())
+                throw new IllegalStateException("GOAL_OWNER_UNAVAILABLE");
+            registerLocked(goal, now);
+        });
+    }
+
+    private void registerLocked(Goal goal, long now) {
         Optional<Goal> existing = get(goal.id());
         if (existing.isEmpty()) {
             try {
@@ -69,6 +90,25 @@ public class GoalQueue {
             """, ROW, now, now, Math.max(1, Math.min(32, limit)));
     }
     public Optional<Goal> claim(Goal expected, long now, long leaseMillis, int maximumAttempts) {
+        return java.util.Objects.requireNonNull(tx.execute(status -> claimLocked(expected, now, leaseMillis, maximumAttempts)));
+    }
+
+    private Optional<Goal> claimLocked(Goal expected, long now, long leaseMillis, int maximumAttempts) {
+        List<Goal> locked = jdbc.query("SELECT * FROM agent_pending_goals WHERE goal_id=? FOR UPDATE", ROW, expected.id());
+        if (locked.size() != 1 || locked.get(0).version() != expected.version()) return Optional.empty();
+        Goal actual = locked.get(0);
+        boolean eligible = actual.state() == State.QUEUED && actual.nextWakeup() <= now
+                || actual.state() == State.CLAIMED && actual.leaseUntil() <= now;
+        if (!eligible) return Optional.empty();
+        List<String> pending = jdbc.query("SELECT admission_id FROM agent_goal_dispatch_admission"
+                        + " WHERE goal_id=? AND admission_state IN ('OPEN','UNKNOWN') FOR UPDATE",
+                (row, index) -> row.getString(1), expected.id());
+        if (!pending.isEmpty()) {
+            jdbc.update("UPDATE agent_pending_goals SET goal_state='WAITING_HUMAN',wakeup_reason='OUTCOME_UNKNOWN',"
+                            + "lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=? WHERE goal_id=? AND row_version=?",
+                    now, expected.id(), expected.version());
+            return Optional.empty();
+        }
         String token = UUID.randomUUID().toString();
         if (expected.deadline() <= now || expected.attempts() >= maximumAttempts) {
             jdbc.update("UPDATE agent_pending_goals SET goal_state='WAITING_HUMAN',wakeup_reason='AUTONOMY_WINDOW_EXHAUSTED',row_version=row_version+1,updated_ms=? WHERE goal_id=? AND row_version=?",
@@ -98,13 +138,34 @@ public class GoalQueue {
             """, state.name(), reason, hash, noProgress, nextWake, now, claim.id(), claim.leaseToken(), now) == 1;
     }
     public void suspendForUser(long owner, String session, long now) {
-        jdbc.update("UPDATE agent_pending_goals SET goal_state='SUPERSEDED',wakeup_reason='USER_REQUEST',lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=? WHERE user_id=? AND session_id=? AND goal_state IN ('QUEUED','CLAIMED','WAITING_HUMAN')", now, owner, session);
+        Boolean blocked = tx.execute(status -> {
+            // This is the same row lock used by goal dispatch admission.
+            jdbc.query("SELECT goal_id FROM agent_pending_goals WHERE user_id=? AND session_id=? ORDER BY goal_id FOR UPDATE",
+                    (row, index) -> row.getString(1), owner, session);
+            jdbc.update("UPDATE agent_pending_goals SET goal_state='SUPERSEDED',wakeup_reason='USER_REQUEST',lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=? WHERE user_id=? AND session_id=? AND goal_state IN ('QUEUED','CLAIMED','WAITING_HUMAN')", now, owner, session);
+            List<String> pending = jdbc.query("SELECT admission_id FROM agent_goal_dispatch_admission"
+                            + " WHERE user_id=? AND session_id=? AND admission_state IN ('OPEN','UNKNOWN') FOR UPDATE",
+                    (row, index) -> row.getString(1), owner, session);
+            return !pending.isEmpty();
+        });
+        if (!Boolean.FALSE.equals(blocked)) throw new IllegalStateException("GOAL_DISPATCH_STILL_IN_FLIGHT_OR_UNKNOWN");
     }
     public void cancel(long owner, String session, long now) {
         jdbc.update("UPDATE agent_pending_goals SET goal_state='CANCELLED',wakeup_reason='USER_CANCELLED',lease_token=NULL,lease_until_ms=0,row_version=row_version+1,updated_ms=? WHERE user_id=? AND session_id=? AND goal_state NOT IN ('COMPLETED','CANCELLED','SUPERSEDED')", now, owner, session);
     }
     /** Delete every durable continuation for an erased subject. */
     public void eraseOwner(long owner, String tenant, long now) {
-        jdbc.update("DELETE FROM agent_pending_goals WHERE user_id=? AND tenant_id=?", owner, tenant);
+        tx.executeWithoutResult(status -> {
+            // New registrations acquire this same gate before inserting a goal.
+            SubjectErasureGate.lock(jdbc, tenant, owner);
+            jdbc.query("SELECT goal_id FROM agent_pending_goals WHERE user_id=? AND tenant_id=? ORDER BY goal_id FOR UPDATE",
+                    (row, index) -> row.getString(1), owner, tenant);
+            List<String> unresolved = jdbc.query("SELECT admission_id FROM agent_goal_dispatch_admission"
+                            + " WHERE user_id=? AND tenant_id=? AND admission_state IN ('OPEN','UNKNOWN') FOR UPDATE",
+                    (row, index) -> row.getString(1), owner, tenant);
+            if (!unresolved.isEmpty()) throw new IllegalStateException("GOAL_ERASURE_BLOCKED_BY_UNRESOLVED_ADMISSION");
+            jdbc.update("DELETE FROM agent_goal_dispatch_admission WHERE user_id=? AND tenant_id=?", owner, tenant);
+            jdbc.update("DELETE FROM agent_pending_goals WHERE user_id=? AND tenant_id=?", owner, tenant);
+        });
     }
 }

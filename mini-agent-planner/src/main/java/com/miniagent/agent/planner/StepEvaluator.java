@@ -1,6 +1,8 @@
 package com.miniagent.agent.planner;
 
 import com.miniagent.agent.core.AgentLoop;
+import com.miniagent.agent.core.ExecutionControl;
+import com.miniagent.agent.core.ModelCallControl;
 import com.miniagent.agent.todo.LlmJudgeTodoValidator;
 import com.miniagent.agent.todo.AcceptanceEvidenceFiles;
 import com.miniagent.agent.todo.AcceptanceFeedback;
@@ -19,11 +21,19 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,9 +63,20 @@ public class StepEvaluator {
      * 只认文件名或与节点 doneWhen.criteria 对齐的评判句。
      * ponytail: 其余开放文本要隔离评判模型，现在拒绝而不是跳过。
      */
-    public record GraphEval(boolean ok, String nodeId, String reason) {
+    public record GraphEval(boolean ok, String nodeId, String reason,
+                            Map<String, ArtifactSnapshot> artifacts) {
+        public GraphEval {
+            artifacts = artifacts == null ? Map.of() : Map.copyOf(artifacts);
+        }
+        public GraphEval(boolean ok, String nodeId, String reason) {
+            this(ok, nodeId, reason, Map.of());
+        }
         public static GraphEval pass() {
             return new GraphEval(true, "", "");
+        }
+
+        static GraphEval pass(Map<String, ArtifactSnapshot> artifacts) {
+            return new GraphEval(true, "", "", artifacts);
         }
 
         public static GraphEval fail(String nodeId, String reason) {
@@ -64,11 +85,18 @@ public class StepEvaluator {
         }
     }
 
+    /** Process-local proof of the exact file examined during this graph evaluation. */
+    record ArtifactSnapshot(String declaredPath, Path realPath, Object fileKey,
+                            java.nio.file.attribute.FileTime created,
+                            java.nio.file.attribute.FileTime modified, long size, String sha256) { }
+
     private final PlannerMetrics metrics;
     private final LlmJudgeTodoValidator llmJudge;
     private final boolean sourceEvidenceRequired;
     @Autowired(required = false)
     private ContainerSandboxExecutor sandboxExecutor;
+    @Autowired(required = false)
+    private ModelCallControl modelCallControl;
 
     /** PlannerProperties remains in the constructor for compatibility with existing callers. */
     public StepEvaluator(PlannerProperties ignoredProperties,
@@ -268,6 +296,7 @@ public class StepEvaluator {
         if (graph == null || graph.isEmpty()) {
             return GraphEval.fail("", "eval: empty graph");
         }
+        Map<String, ArtifactSnapshot> artifacts = new LinkedHashMap<>();
         for (TaskNode n : graph.nodes()) {
             if (n.status() != TaskNodeStatus.SUCCESS) {
                 return GraphEval.fail(n.id(), "eval: unfinished node " + n.id());
@@ -278,6 +307,10 @@ public class StepEvaluator {
             if (!NodeOutputBinder.ofNode(n).complete(n)) {
                 return GraphEval.fail(n.id(), "eval: outputs 未绑定");
             }
+            ArtifactSnapshot before = n.doneWhen() != null && n.doneWhen().isFile()
+                    ? snapshotArtifact(n.doneWhen().path()) : null;
+            if (n.doneWhen() != null && n.doneWhen().isFile() && before == null)
+                return GraphEval.fail(n.id(), "eval: 无法稳定读取声明的文件产物");
             EvalResult ev;
             if (n.doneWhen() != null && n.doneWhen().isCommand()) {
                 CommandReceipt receipt = recordedCommandReceipt(n);
@@ -291,9 +324,14 @@ public class StepEvaluator {
             if (!ev.ok()) {
                 return GraphEval.fail(n.id(), ev.reason());
             }
+            if (before != null) {
+                if (!before.equals(snapshotArtifact(n.doneWhen().path())))
+                    return GraphEval.fail(n.id(), "eval: 文件在验收期间发生变化");
+                artifacts.put(n.id(), before);
+            }
         }
         if (goal == null || goal.successCriteria() == null) {
-            return GraphEval.pass();
+            return GraphEval.pass(artifacts);
         }
         for (String c : goal.successCriteria()) {
             if (Goal.isPlaceholderCriterion(c)) {
@@ -308,7 +346,77 @@ public class StepEvaluator {
                 return GraphEval.fail("", "eval: successCriteria 缺少产物 " + path);
             }
         }
-        return GraphEval.pass();
+        return GraphEval.pass(artifacts);
+    }
+
+    /** Recheck every file after slow gates and before committing graph acceptance. */
+    GraphEval revalidateArtifacts(TaskGraph graph, GraphEval evaluated) {
+        if (graph == null || evaluated == null || !evaluated.ok())
+            return GraphEval.fail("", "eval: 缺少已通过的文件验收快照");
+        int checked = 0;
+        for (TaskNode node : graph.nodes()) {
+            if (node.doneWhen() == null || !node.doneWhen().isFile()) continue;
+            ArtifactSnapshot previous = evaluated.artifacts().get(node.id());
+            if (previous == null || !previous.equals(snapshotArtifact(node.doneWhen().path())))
+                return GraphEval.fail(node.id(), "eval: 文件在最终验收期间发生变化或不可读取");
+            checked++;
+        }
+        return checked == evaluated.artifacts().size() ? GraphEval.pass()
+                : GraphEval.fail("", "eval: 文件验收快照与任务图不一致");
+    }
+
+    /** Stream a bounded-to-observed-size digest; no document content is retained. */
+    private ArtifactSnapshot snapshotArtifact(String declaredPath) {
+        try {
+            artifactCheckpoint();
+            Path candidate = AcceptanceEvidenceFiles.resolveDeclaredFile(declaredPath);
+            if (candidate == null) return null;
+            Path real = candidate.toRealPath();
+            PathGuard.assertAllowed(real, "artifact acceptance snapshot");
+            BasicFileAttributes before = Files.readAttributes(real, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (!before.isRegularFile()) return null;
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            long count = 0;
+            long nextCheckpoint = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200);
+            try (InputStream input = Files.newInputStream(real, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] buffer = new byte[16 * 1024];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    if (Thread.currentThread().isInterrupted())
+                        throw new ModelCallControl.StoppedException(ExecutionControl.StopReason.CANCELLED);
+                    if (System.nanoTime() - nextCheckpoint >= 0) {
+                        artifactCheckpoint();
+                        nextCheckpoint = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200);
+                    }
+                    count = Math.addExact(count, read);
+                    if (count > before.size()) return null;
+                    digest.update(buffer, 0, read);
+                }
+            }
+            artifactCheckpoint();
+            BasicFileAttributes after = Files.readAttributes(real, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (!after.isRegularFile() || count != before.size() || before.size() != after.size()
+                    || !Objects.equals(before.fileKey(), after.fileKey())
+                    || !before.creationTime().equals(after.creationTime())
+                    || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                    || !real.equals(candidate.toRealPath())) return null;
+            PathGuard.assertAllowed(real, "artifact acceptance snapshot");
+            return new ArtifactSnapshot(declaredPath, real, after.fileKey(), after.creationTime(),
+                    after.lastModifiedTime(), count, HexFormat.of().formatHex(digest.digest()));
+        } catch (Exception failure) {
+            com.miniagent.agent.core.ModelCallControl.rethrowIfStopped(failure);
+            return null;
+        }
+    }
+
+    private void artifactCheckpoint() {
+        if (Thread.currentThread().isInterrupted())
+            throw new ModelCallControl.StoppedException(ExecutionControl.StopReason.CANCELLED);
+        String session = AgentLoop.getCurrentSession();
+        if (modelCallControl != null && session != null && !session.isBlank())
+            modelCallControl.checkpoint(session);
     }
 
     /** Final mechanical fence after slow review: never reuse a command proof for changed source. */

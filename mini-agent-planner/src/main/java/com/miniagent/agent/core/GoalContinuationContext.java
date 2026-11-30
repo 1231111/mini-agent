@@ -7,7 +7,15 @@ public final class GoalContinuationContext {
     public record Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
                                boolean unattended, String workspaceRoot,
                                com.miniagent.agent.planner.WorkspaceRepairAuthority.Grant repairAuthority,
-                               java.util.function.BooleanSupplier repairStillAuthorized) {
+                               java.util.function.BooleanSupplier repairStillAuthorized,
+                               com.miniagent.agent.execution.ActionJournal.GoalClaim goalClaim) {
+        public Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
+                            boolean unattended, String workspaceRoot,
+                            com.miniagent.agent.planner.WorkspaceRepairAuthority.Grant repairAuthority,
+                            java.util.function.BooleanSupplier repairStillAuthorized) {
+            this(executionId, taskId, recoveryRoundId, wakeupReason, unattended, workspaceRoot,
+                    repairAuthority, repairStillAuthorized, null);
+        }
         public Continuation(String executionId, long taskId, String recoveryRoundId, String wakeupReason,
                             boolean unattended, String workspaceRoot) {
             this(executionId, taskId, recoveryRoundId, wakeupReason, unattended, workspaceRoot, null, null);

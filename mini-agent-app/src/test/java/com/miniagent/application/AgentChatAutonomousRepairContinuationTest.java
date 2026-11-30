@@ -18,6 +18,7 @@ import com.miniagent.agent.planner.ActionSpec;
 import com.miniagent.agent.planner.DoneWhen;
 import com.miniagent.agent.planner.Goal;
 import com.miniagent.agent.planner.PlannerStateStore;
+import com.miniagent.agent.planner.PlannerStateJson;
 import com.miniagent.agent.planner.PlanningLoop;
 import com.miniagent.agent.planner.PlanningRoute;
 import com.miniagent.agent.planner.RecoveryBudget;
@@ -34,11 +35,15 @@ import com.miniagent.agent.todo.TaskTodoStore;
 import com.miniagent.agent.tool.BuiltinTools;
 import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.WorkspaceContext;
+import com.miniagent.common.context.OwnerContext;
 import com.miniagent.config.entity.User;
+import com.miniagent.config.entity.AgentSessionPlanner;
 import com.miniagent.config.model.EffectiveModelSettings;
 import com.miniagent.config.model.ModelClientFactory;
 import com.miniagent.config.repository.ChatTaskRepository;
 import com.miniagent.config.repository.UserRepository;
+import com.miniagent.config.repository.AgentSessionPlannerRepository;
+import com.miniagent.config.service.DbPlannerStatePersistence;
 import com.miniagent.config.service.DatabaseConversationStore;
 import com.miniagent.config.service.TaskRunService;
 import com.miniagent.memory.MemoryService;
@@ -51,6 +56,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.flywaydb.core.api.migration.Context;
+import com.miniagent.migration.V44__DurableGoalContinuation;
+import com.miniagent.migration.V57__GoalDispatchAdmissions;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -59,6 +69,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.time.Clock;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -78,10 +90,11 @@ class AgentChatAutonomousRepairContinuationTest {
     private User owner;
     private long taskId;
     private GoalQueue.Goal queued;
+    private TaskScopeRegistry scopes;
 
     @BeforeEach void setUp() throws Exception {
         chats = new AgentChatApplicationService();
-        TaskScopeRegistry scopes = new TaskScopeRegistry();
+        scopes = new TaskScopeRegistry();
         taskId = scopes.resolve(SID, TaskBoundary.NEW, "user-owned task").taskId();
         states = new PlannerStateStore(scopes);
         WorkspaceContext.setRootOverride(workspace);
@@ -112,6 +125,7 @@ class AgentChatAutonomousRepairContinuationTest {
         planner = mock(PlanningLoop.class);
         permissions = mock(SessionPermissionStore.class);
         when(permissions.get(SID)).thenReturn(permission(PermissionMode.ACCEPT_EDITS));
+        when(permissions.get(eq(SID), any(OwnerContext.class))).thenReturn(permission(PermissionMode.ACCEPT_EDITS));
         when(permissions.getMode(SID)).thenReturn(PermissionMode.ACCEPT_EDITS);
         when(permissions.getConfirmPolicy(SID)).thenReturn(ConfirmPolicy.AUTO);
         PermissionContext.bindStore(permissions);
@@ -164,10 +178,75 @@ class AgentChatAutonomousRepairContinuationTest {
 
     @Test void restartWithoutTheOwningDispatchCannotAdoptAnUnknownOutcome() {
         markRunning("repair");
-        resume(continuation -> {
-            assertThat(continuation.repairAuthority()).isNull();
-            assertThat(GoalContinuationContext.repairLive(continuation)).isFalse();
+        var outcome = chats.resumeGoal(queued);
+        assertThat(outcome.reason()).isEqualTo("OUTCOME_UNKNOWN");
+        verifyNoInteractions(planner);
+    }
+
+    @Test void expiredClaimReloadsPersistedUnknownAndStopsWithoutDispatch() throws Exception {
+        var source = new DriverManagerDataSource("jdbc:h2:mem:restart-" + UUID.randomUUID()
+                + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
+        try (var connection = source.getConnection()) {
+            Context context = mock(Context.class); when(context.getConnection()).thenReturn(connection);
+            new V44__DurableGoalContinuation().migrate(context);
+            new V57__GoalDispatchAdmissions().migrate(context);
+        }
+        var jdbc = new JdbcTemplate(source);
+        jdbc.execute("CREATE TABLE tenants(id BIGINT PRIMARY KEY, enabled BOOLEAN NOT NULL)");
+        jdbc.execute("CREATE TABLE users(id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, enabled BOOLEAN NOT NULL)");
+        jdbc.execute("CREATE TABLE memory_subject_erasure(tenant_id VARCHAR(64),user_id BIGINT,subject_hash VARCHAR(64),"
+                + "status VARCHAR(24),updated_at TIMESTAMP(6),next_attempt_at TIMESTAMP(6),attempts INT,PRIMARY KEY(tenant_id,user_id))");
+        jdbc.update("INSERT INTO tenants VALUES(3,TRUE)");
+        jdbc.update("INSERT INTO users VALUES(7,3,TRUE)");
+        jdbc.execute("CREATE TABLE persisted_planner(session_id VARCHAR(128) PRIMARY KEY, state_json CLOB NOT NULL)");
+        GoalQueue queue = new GoalQueue(jdbc);
+        long now = System.currentTimeMillis();
+        var initial = new GoalQueue.Goal(queued.id(), queued.userId(), queued.tenantId(), queued.sessionId(),
+                queued.taskId(), queued.executionId(), queued.roundId(), queued.objective(), queued.workspaceRoot(),
+                GoalQueue.State.QUEUED, queued.reason(), now - 10_000, now + 60_000, 0, 0, "",
+                null, 0, 0);
+        queue.register(initial, now - 10_000);
+        assertThat(queue.claim(queue.get(initial.id()).orElseThrow(), now - 9_000, 1_000, 4)).isPresent();
+        markRunning("repair");
+        StateSnapshot beforeRestart = snapshot();
+        jdbc.update("INSERT INTO persisted_planner VALUES(?,?)", beforeRestart.sessionId(),
+                PlannerStateJson.snapshotToJson(beforeRestart));
+
+        // Exercise the production snapshot deserializer on a new store instance;
+        // the repository double reads the actual committed H2 row each time.
+        AgentSessionPlannerRepository repository = mock(AgentSessionPlannerRepository.class);
+        when(repository.findById(anyString())).thenAnswer(call -> {
+            String key = call.getArgument(0, String.class);
+            return jdbc.query("SELECT state_json FROM persisted_planner WHERE session_id=?", rows -> {
+                    if (!rows.next()) return Optional.empty();
+                    AgentSessionPlanner row = new AgentSessionPlanner();
+                    row.setSessionId(key);
+                    row.setExecutionId(beforeRestart.executionId());
+                    row.setPlannerVersion(beforeRestart.version());
+                    row.setStateJson(rows.getString(1)); row.setEventsJson("[]");
+                    return Optional.of(row);
+                }, key);
         });
+        var persistence = new DbPlannerStatePersistence();
+        ReflectionTestUtils.setField(persistence, "repo", repository);
+        put("plannerStates", new PlannerStateStore(persistence, scopes));
+
+        var restarted = new AutonomousGoalService(queue, chats::resumeGoal, Runnable::run, Clock.systemUTC());
+        restarted.tick();
+        GoalQueue.Goal recovered = queue.get(initial.id()).orElseThrow();
+        assertThat(recovered.state()).isEqualTo(GoalQueue.State.WAITING_HUMAN);
+        assertThat(recovered.reason()).isEqualTo("OUTCOME_UNKNOWN");
+        assertThat(recovered.attempts()).isEqualTo(2);
+        verifyNoInteractions(planner);
+    }
+
+    @Test void aKnownReadOnlyFailureStillReachesNormalRecovery() {
+        StateSnapshot current = snapshot();
+        var failed = new TaskNode("repair", "Read sources", "research", List.of(), List.of(), List.of(),
+                TaskNodeStatus.FAILED, 1, DoneWhen.note(), "", "", 0, "");
+        states.commit(SID, current.version(), current.revisePlan(current.graph().replace(failed), current.goal(),
+                "replace repair with a failed read-only recovery node"));
+        resume(continuation -> assertThat(continuation.unattended()).isTrue());
     }
 
     @Test void syntheticInvocationAndAnotherNodeDoNotEstablishPlannerOwnership() {
@@ -248,8 +327,10 @@ class AgentChatAutonomousRepairContinuationTest {
             withDispatch(proposal, () -> states.dispatchFenceValid(SID, proposal), () -> {
                 assertThat(GoalContinuationContext.repairLive(continuation)).isTrue();
                 when(permissions.get(SID)).thenReturn(permission(PermissionMode.READ_ONLY));
+                when(permissions.get(eq(SID), any(OwnerContext.class))).thenReturn(permission(PermissionMode.READ_ONLY));
                 assertThat(GoalContinuationContext.repairLive(continuation)).isFalse();
                 when(permissions.get(SID)).thenReturn(permission(PermissionMode.ACCEPT_EDITS));
+                when(permissions.get(eq(SID), any(OwnerContext.class))).thenReturn(permission(PermissionMode.ACCEPT_EDITS));
                 assertThat(GoalContinuationContext.repairLive(continuation)).isTrue();
                 owner.setEnabled(false);
                 assertThat(GoalContinuationContext.repairLive(continuation)).isFalse();

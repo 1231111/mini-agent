@@ -1,6 +1,7 @@
 package com.miniagent.application;
 
 import com.miniagent.migration.V44__DurableGoalContinuation;
+import com.miniagent.migration.V57__GoalDispatchAdmissions;
 import org.flywaydb.core.api.migration.Context;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,10 +19,17 @@ class GoalQueueLeaseTest {
         try (var connection = source.getConnection()) {
             var context = mock(Context.class); when(context.getConnection()).thenReturn(connection);
             new V44__DurableGoalContinuation().migrate(context);
+            new V57__GoalDispatchAdmissions().migrate(context);
         }
         jdbc = new JdbcTemplate(source);
+        jdbc.execute("CREATE TABLE tenants(id BIGINT PRIMARY KEY, enabled BOOLEAN NOT NULL)");
+        jdbc.execute("CREATE TABLE users(id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL, enabled BOOLEAN NOT NULL)");
+        jdbc.execute("CREATE TABLE memory_subject_erasure(tenant_id VARCHAR(64),user_id BIGINT,subject_hash VARCHAR(64),"
+                + "status VARCHAR(24),updated_at TIMESTAMP(6),next_attempt_at TIMESTAMP(6),attempts INT,PRIMARY KEY(tenant_id,user_id))");
+        jdbc.update("INSERT INTO tenants VALUES(1,TRUE)");
+        jdbc.update("INSERT INTO users VALUES(1,1,TRUE)");
         queue = new GoalQueue(jdbc);
-        queue.register(new GoalQueue.Goal("g", 1, "t", "s", 1, "e", "r", "Read sources", "workspace",
+        queue.register(new GoalQueue.Goal("g", 1, "1", "s", 1, "e", "r", "Read sources", "workspace",
                 GoalQueue.State.QUEUED, "UNFINISHED", 1000, 100_000, 0, 0, "hash", null, 0, 0), 1000);
     }
     @Test void expiredWorkerCannotFinishEvenBeforeReplacementClaims() {

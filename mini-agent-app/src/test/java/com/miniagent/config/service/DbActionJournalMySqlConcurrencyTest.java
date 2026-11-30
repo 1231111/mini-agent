@@ -8,6 +8,7 @@ import com.miniagent.agent.execution.ActionJournalEvent;
 import com.miniagent.agent.execution.ActionJournalKey;
 import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.common.io.AgentDataPaths;
+import com.miniagent.application.GoalQueue;
 import com.miniagent.migration.V53__DurableOutboxSchemaAudit;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
@@ -26,6 +27,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.DefaultTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
@@ -205,6 +207,157 @@ class DbActionJournalMySqlConcurrencyTest {
                         + " (tenant_id, procedure_id, procedure_version)");
             }
         }
+    }
+
+    @Test
+    void cancellationWinsBeforeAtomicGoalAdmissionWithoutLeavingReceipts() throws Exception {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournal.GoalClaim identity = goalIdentity(goal);
+        ActionJournalKey operation = key("goal-cancel-operation"), effect = key("goal-cancel-effect");
+        try (Connection blocker = firstDataSource.getConnection(); Statement statement = blocker.createStatement()) {
+            blocker.setAutoCommit(false);
+            long blockerId = connectionId(blocker);
+            statement.executeQuery("SELECT goal_id FROM agent_pending_goals WHERE goal_id='" + goal.id() + "' FOR UPDATE").close();
+            try (ExecutorService workers = Executors.newSingleThreadExecutor()) {
+                Future<ActionJournal.GoalAdmission> waiting = workers.submit(() -> second.claimForGoal(identity,
+                        operation, "write_file", digest("goal-op"), false, effect, digest("goal-effect")));
+                awaitBlockedTransaction(blockerId);
+                statement.executeUpdate("UPDATE agent_pending_goals SET goal_state='CANCELLED',lease_token=NULL"
+                        + " WHERE goal_id='" + goal.id() + "'");
+                blocker.commit();
+                assertThatThrownBy(() -> waiting.get(20, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(ActionJournal.GoalClaimRevokedException.class).hasRootCauseMessage("GOAL_CLAIM_REVOKED");
+            }
+        }
+        assertThat(first.latest(operation)).isEmpty();
+        assertThat(first.latest(effect)).isEmpty();
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject("SELECT COUNT(*) FROM agent_goal_dispatch_admission"
+                + " WHERE goal_id=?", Integer.class, goal.id())).isZero();
+    }
+
+    @Test
+    void admittedWorkerSurvivesCancellationOnlyAsQuarantinedInflightWork() {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournalKey operation = key("goal-admit-operation"), effect = key("goal-admit-effect");
+        String opHash = digest("goal-admit-op"), effectHash = digest("goal-admit-effect");
+        ActionJournal.GoalAdmission admission = first.claimForGoal(goalIdentity(goal), operation,
+                "write_file", opHash, false, effect, effectHash);
+        assertThat(admission.operation().acquired()).isTrue();
+        assertThat(admission.effect().acquired()).isTrue();
+        queue.cancel(goal.userId(), goal.sessionId(), System.currentTimeMillis());
+        assertThatThrownBy(() -> queue.suspendForUser(goal.userId(), goal.sessionId(), System.currentTimeMillis()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("STILL_IN_FLIGHT_OR_UNKNOWN");
+        ActionJournalEntry opUnknown = new ActionJournalEntry(operation, "write_file", opHash, ActionExecutionStatus.UNKNOWN,
+                admission.operation().entry().attempt(), System.currentTimeMillis(), "OUTCOME_UNKNOWN", "", "");
+        ActionJournalEntry effectUnknown = new ActionJournalEntry(effect, "write_file", effectHash, ActionExecutionStatus.UNKNOWN,
+                admission.effect().entry().attempt(), System.currentTimeMillis(), "OUTCOME_UNKNOWN", "", "");
+        first.finishGoal(admission, opUnknown, effectUnknown, null, false);
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject("SELECT admission_state FROM agent_goal_dispatch_admission"
+                + " WHERE admission_id=?", String.class, admission.admissionId())).isEqualTo("UNKNOWN");
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+        assertThat(first.latest(effect).orElseThrow().status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+        assertThatThrownBy(() -> queue.suspendForUser(goal.userId(), goal.sessionId(), System.currentTimeMillis()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("STILL_IN_FLIGHT_OR_UNKNOWN");
+    }
+
+    @Test
+    void knownExitedReadOnlyFailureClosesAdmissionAndPreservesRetryOutcome() {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournalKey operation = key("goal-known-failure");
+        String hash = digest("goal-known-read");
+        ActionJournal.GoalAdmission admission = first.claimForGoal(goalIdentity(goal), operation,
+                "read_file", hash, true, null, null);
+        ActionJournalEntry failed = new ActionJournalEntry(operation, "read_file", hash, ActionExecutionStatus.FAILED,
+                admission.operation().entry().attempt(), System.currentTimeMillis(), "EXECUTION_FAILED", "known failure", "");
+        first.finishGoal(admission, failed, null, null, true);
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject("SELECT admission_state FROM agent_goal_dispatch_admission"
+                + " WHERE admission_id=?", String.class, admission.admissionId())).isEqualTo("CLOSED");
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.FAILED);
+        queue.suspendForUser(goal.userId(), goal.sessionId(), System.currentTimeMillis());
+    }
+
+    @Test
+    void nonIdempotentActionRetriesOnlyAfterPairedNoDispatchEvidence() {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournalKey operation = key("goal-busy-operation"), effect = key("goal-busy-effect");
+        String opHash = digest("busy-op"), effectHash = digest("busy-effect");
+        ActionJournal.GoalAdmission initial = first.claimForGoal(goalIdentity(goal), operation,
+                "write_file", opHash, false, effect, effectHash);
+        var opFailure = new ActionJournalEntry(operation, "write_file", opHash, ActionExecutionStatus.FAILED,
+                initial.operation().entry().attempt(), System.currentTimeMillis(), "RESOURCE_BUSY", "", "");
+        var effectFailure = new ActionJournalEntry(effect, "write_file", effectHash, ActionExecutionStatus.FAILED,
+                initial.effect().entry().attempt(), System.currentTimeMillis(), ActionJournal.EFFECT_RETRY_NO_DISPATCH, "", "");
+        first.finishGoal(initial, opFailure, effectFailure, null, true);
+        ActionJournal.GoalAdmission retried = second.claimForGoal(goalIdentity(goal), operation,
+                "write_file", opHash, false, effect, effectHash);
+        assertThat(retried.operation().entry().attempt()).isEqualTo(2);
+        assertThat(retried.effect().entry().attempt()).isEqualTo(2);
+    }
+
+    @Test
+    void subjectErasurePreservesInflightAdmissionUntilKnownWorkerExit() {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournalKey operation = key("goal-erase-operation");
+        String hash = digest("goal-erase-read");
+        ActionJournal.GoalAdmission admission = first.claimForGoal(goalIdentity(goal), operation,
+                "read_file", hash, true, null, null);
+        assertThatThrownBy(() -> queue.eraseOwner(goal.userId(), goal.tenantId(), System.currentTimeMillis()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("UNRESOLVED_ADMISSION");
+        assertThat(queue.get(goal.id())).isPresent();
+        var failure = new ActionJournalEntry(operation, "read_file", hash, ActionExecutionStatus.FAILED,
+                admission.operation().entry().attempt(), System.currentTimeMillis(), "EXECUTION_FAILED", "", "");
+        first.finishGoal(admission, failure, null, null, true);
+        queue.eraseOwner(goal.userId(), goal.tenantId(), System.currentTimeMillis());
+        assertThat(queue.get(goal.id())).isEmpty();
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject("SELECT COUNT(*) FROM agent_goal_dispatch_admission"
+                + " WHERE admission_id=?", Integer.class, admission.admissionId())).isZero();
+    }
+
+    @Test
+    void sessionSupersessionUsesCurrentReadAfterRepeatableReadSnapshot() throws Exception {
+        GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
+        GoalQueue.Goal goal = newClaim(queue);
+        ActionJournalKey operation = key("snapshot-admission");
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(firstDataSource));
+        tx.executeWithoutResult(status -> {
+            JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_goal_dispatch_admission WHERE goal_id=?",
+                    Integer.class, goal.id())).isZero();
+            try (ExecutorService workers = Executors.newSingleThreadExecutor()) {
+                ActionJournal.GoalAdmission admitted = workers.submit(() -> second.claimForGoal(goalIdentity(goal),
+                        operation, "read_file", digest("snapshot-read"), false, null, null)).get(20, TimeUnit.SECONDS);
+                assertThat(admitted.operation().acquired()).isTrue();
+                assertThatThrownBy(() -> queue.suspendForUser(goal.userId(), goal.sessionId(), System.currentTimeMillis()))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("STILL_IN_FLIGHT_OR_UNKNOWN");
+            } catch (Exception e) { throw new IllegalStateException(e); }
+        });
+        assertThat(queue.get(goal.id()).orElseThrow().state()).isEqualTo(GoalQueue.State.SUPERSEDED);
+    }
+
+    private GoalQueue.Goal newClaim(GoalQueue queue) {
+        long now = System.currentTimeMillis();
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        String username = "goal-it-" + UUID.randomUUID();
+        jdbc.update("INSERT INTO users(username,password_hash,tenant_id,role,enabled) VALUES(?,'fixture-hash',1,'USER',TRUE)", username);
+        Long userId = jdbc.queryForObject("SELECT id FROM users WHERE username=?", Long.class, username);
+        if (userId == null) throw new IllegalStateException("Cannot resolve the owned test user");
+        String session = "goal-it-" + UUID.randomUUID();
+        GoalQueue.Goal initial = new GoalQueue.Goal(UUID.randomUUID().toString(), userId, "1", session, 1L,
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), "Verify a goal", "workspace",
+                GoalQueue.State.QUEUED, "test", now - 1, now + TimeUnit.MINUTES.toMillis(2),
+                0, 0, "", null, 0, 0);
+        queue.register(initial, now);
+        return queue.claim(queue.get(initial.id()).orElseThrow(), now, TimeUnit.MINUTES.toMillis(1), 4).orElseThrow();
+    }
+
+    private static ActionJournal.GoalClaim goalIdentity(GoalQueue.Goal goal) {
+        return new ActionJournal.GoalClaim(goal.id(), goal.leaseToken(), goal.sessionId(), goal.userId(),
+                goal.tenantId(), goal.taskId(), goal.executionId(), goal.roundId());
     }
 
     @Test

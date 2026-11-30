@@ -174,7 +174,14 @@ public final class DbActionJournal implements ActionJournal {
                         boolean allowRetry, boolean confirmedEffect) {
         requireLegacyReady();
         try {
-            return committed.execute(tx -> {
+            return committed.execute(tx -> claimInTransaction(key, toolName, argumentsHash, allowRetry, confirmedEffect));
+        } catch (DuplicateKeyException lostInitialClaim) {
+            return new Claim(false, latest(key).orElseThrow());
+        }
+    }
+
+    private Claim claimInTransaction(ActionJournalKey key, String toolName, String argumentsHash,
+                                     boolean allowRetry, boolean confirmedEffect) {
                 Optional<ActionJournalEntry> existing = find(key);
                 if (existing.isEmpty()) {
                     ActionJournalEntry running = running(key, toolName, argumentsHash, 1);
@@ -200,16 +207,81 @@ public final class DbActionJournal implements ActionJournal {
                     return new Claim(true, running);
                 }
                 return new Claim(false, find(key).orElseThrow());
-            });
-        } catch (DuplicateKeyException lostInitialClaim) {
-            return new Claim(false, latest(key).orElseThrow());
-        }
+    }
+
+    @Override
+    public GoalAdmission claimForGoal(GoalClaim goal, ActionJournalKey operation, String tool,
+                                      String argumentsHash, boolean allowRetry,
+                                      ActionJournalKey effect, String effectHash) {
+        requireLegacyReady();
+        Objects.requireNonNull(goal, "goal"); Objects.requireNonNull(operation, "operation");
+        if ((effect == null) != (effectHash == null) || effect != null && keyDigest(operation).equals(keyDigest(effect)))
+            throw new IllegalArgumentException("GOAL_ADMISSION_EFFECT_BINDING_INVALID");
+        return Objects.requireNonNull(committed.execute(tx -> {
+            var rows = jdbc.query("SELECT user_id,tenant_id,session_id,task_id,execution_id,recovery_round_id,"
+                            + "goal_state,lease_token,lease_until_ms,deadline_ms FROM agent_pending_goals"
+                            + " WHERE goal_id=? FOR UPDATE", (row, n) -> new GoalClaimRow(row.getLong(1),
+                            row.getString(2), row.getString(3), row.getLong(4), row.getString(5), row.getString(6),
+                            row.getString(7), row.getString(8), row.getLong(9), row.getLong(10)), goal.goalId());
+            java.sql.Timestamp databaseTime = jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", java.sql.Timestamp.class);
+            if (rows.isEmpty()) throw new GoalClaimRevokedException();
+            if (rows.size() != 1 || databaseTime == null) throw new IllegalStateException("GOAL_CLAIM_UNAVAILABLE");
+            GoalClaimRow row = rows.get(0);
+            long now = databaseTime.toInstant().toEpochMilli();
+            if (row.userId() != goal.userId() || !Objects.equals(row.tenant(), goal.tenantId())
+                    || !Objects.equals(row.session(), goal.sessionId()) || row.task() != goal.taskId()
+                    || !Objects.equals(row.execution(), goal.executionId()) || !Objects.equals(row.round(), goal.roundId())
+                    || !"CLAIMED".equals(row.state()) || !Objects.equals(row.token(), goal.leaseToken())
+                    || row.leaseUntil() <= now || row.deadline() <= now)
+                throw new GoalClaimRevokedException();
+            List<String> unknown = jdbc.query("SELECT admission_id FROM agent_goal_dispatch_admission"
+                            + " WHERE goal_id=? AND admission_state='UNKNOWN' FOR UPDATE",
+                    (result, index) -> result.getString(1), goal.goalId());
+            if (!unknown.isEmpty()) throw new IllegalStateException("GOAL_PRIOR_OUTCOME_UNKNOWN");
+            boolean safeRetry = allowRetry || goalNoDispatchRetry(operation, tool, argumentsHash, effect, effectHash);
+            Claim operationClaim = claimInTransaction(operation, tool, argumentsHash, safeRetry, false);
+            if (!operationClaim.acquired()) throw new IllegalStateException("GOAL_OPERATION_NOT_ACQUIRED");
+            Claim effectClaim = effect == null ? null : claimInTransaction(effect, tool, effectHash, true, true);
+            if (effectClaim != null && !effectClaim.acquired()) throw new IllegalStateException("GOAL_EFFECT_NOT_ACQUIRED");
+            String id = java.util.UUID.randomUUID().toString();
+            jdbc.update("INSERT INTO agent_goal_dispatch_admission (admission_id,goal_id,session_id,user_id,tenant_id,"
+                            + "claim_token,operation_digest,operation_attempt,effect_digest,effect_attempt,admission_state,created_ms,updated_ms)"
+                            + " VALUES(?,?,?,?,?,?,?,?,?,?,'OPEN',?,?)", id, goal.goalId(), goal.sessionId(), goal.userId(),
+                    goal.tenantId(), goal.leaseToken(), keyDigest(operation), operationClaim.entry().attempt(),
+                    effect == null ? null : keyDigest(effect), effectClaim == null ? null : effectClaim.entry().attempt(), now, now);
+            return new GoalAdmission(operationClaim, effectClaim, id);
+        }));
+    }
+
+    private record GoalClaimRow(long userId, String tenant, String session, long task, String execution,
+                                String round, String state, String token, long leaseUntil, long deadline) { }
+
+    /** A non-idempotent operation may retry only when its paired attempt proves no dispatch. */
+    private boolean goalNoDispatchRetry(ActionJournalKey operation, String tool, String argumentsHash,
+                                        ActionJournalKey effect, String effectHash) {
+        if (effect == null) return false;
+        ActionJournalEntry previousOperation = find(operation).orElse(null);
+        ActionJournalEntry previousEffect = find(effect).orElse(null);
+        if (previousOperation == null || previousEffect == null
+                || previousOperation.status() != ActionExecutionStatus.FAILED
+                || previousEffect.status() != ActionExecutionStatus.FAILED
+                || !ActionJournal.EFFECT_RETRY_NO_DISPATCH.equals(previousEffect.errorCode())
+                || !sameAction(previousOperation, tool, argumentsHash) || !sameAction(previousEffect, tool, effectHash))
+            return false;
+        List<String> paired = jdbc.query("SELECT admission_id FROM agent_goal_dispatch_admission"
+                        + " WHERE operation_digest=? AND operation_attempt=? AND effect_digest=? AND effect_attempt=?"
+                        + " AND admission_state='CLOSED' FOR UPDATE", (row, index) -> row.getString(1),
+                keyDigest(operation), previousOperation.attempt(), keyDigest(effect), previousEffect.attempt());
+        return paired.size() == 1;
     }
 
     @Override
     public void append(ActionJournalEntry entry) {
         requireLegacyReady();
-        committed.executeWithoutResult(tx -> {
+        committed.executeWithoutResult(tx -> appendInTransaction(entry));
+    }
+
+    private void appendInTransaction(ActionJournalEntry entry) {
             ActionJournalEntry previous = jdbc.query("SELECT " + COLUMNS
                             + " FROM agent_action_receipt WHERE key_digest=? FOR UPDATE",
                     (row, index) -> read(entry.key(), row), keyDigest(entry.key())).stream().findFirst()
@@ -229,7 +301,6 @@ public final class DbActionJournal implements ActionJournal {
             if (replace(previous, entry) != 1) throw new IllegalStateException("ACTION_JOURNAL_STALE_OUTCOME");
             appendEvent(entry, previous.status(), entry.status(),
                     ActionJournalEvent.Source.TERMINAL_APPEND, entry.errorCode(), entry.resultDigest());
-        });
     }
 
     @Override
@@ -274,6 +345,12 @@ public final class DbActionJournal implements ActionJournal {
     public void appendWithEffectEvidence(ActionJournalEntry operationEntry, ActionJournalEntry effectEntry,
                                          ActionEffectEvidence evidence) {
         requireLegacyReady();
+        validateEffectTerminal(operationEntry, effectEntry, evidence);
+        committed.executeWithoutResult(tx -> pairedTerminalInTransaction(operationEntry, effectEntry, evidence));
+    }
+
+    private void validateEffectTerminal(ActionJournalEntry operationEntry, ActionJournalEntry effectEntry,
+                                        ActionEffectEvidence evidence) {
         Objects.requireNonNull(operationEntry, "operationEntry");
         Objects.requireNonNull(effectEntry, "effectEntry");
         Objects.requireNonNull(evidence, "evidence");
@@ -299,7 +376,10 @@ public final class DbActionJournal implements ActionJournal {
                     || effectEntry.status() != ActionExecutionStatus.UNKNOWN)) {
             throw new IllegalArgumentException("ACTION_JOURNAL_REQUIRED_EFFECT_UNKNOWN_REQUIRES_QUARANTINE");
         }
-        committed.executeWithoutResult(tx -> {
+    }
+
+    private void pairedTerminalInTransaction(ActionJournalEntry operationEntry, ActionJournalEntry effectEntry,
+                                             ActionEffectEvidence evidence) {
             // Match pre-observation and retention's digest order to avoid a
             // reverse-order lock cycle across operation/effect identities.
             if (keyDigest(operationEntry.key()).compareTo(keyDigest(effectEntry.key())) < 0) {
@@ -338,8 +418,65 @@ public final class DbActionJournal implements ActionJournal {
                     evidence.scopeDigest(), evidence.intentDigest(), hashText(evidence.observationNonce()), hashText(evidence.observerId()),
                     evidence.required(), hashText(encodeSnapshot(evidence.before())));
             if (updated != 1) throw new IllegalStateException("ACTION_JOURNAL_EFFECT_PRE_EVIDENCE_MISSING_OR_STALE");
+    }
+
+    @Override
+    public void finishGoal(GoalAdmission admission, ActionJournalEntry operation, ActionJournalEntry effect,
+                           ActionEffectEvidence evidence, boolean handlerExitedOrNeverStarted) {
+        requireLegacyReady();
+        Objects.requireNonNull(admission, "admission"); Objects.requireNonNull(operation, "operation");
+        if (!admission.operation().acquired() || !admission.operation().entry().key().equals(operation.key())
+                || admission.operation().entry().attempt() != operation.attempt()
+                || (admission.effect() == null) != (effect == null)
+                || effect != null && (!admission.effect().acquired()
+                    || !admission.effect().entry().key().equals(effect.key())
+                    || admission.effect().entry().attempt() != effect.attempt()))
+            throw new IllegalArgumentException("GOAL_ADMISSION_RECEIPT_MISMATCH");
+        if (evidence != null) validateEffectTerminal(operation, effect, evidence);
+        if (!handlerExitedOrNeverStarted && (operation.status() != ActionExecutionStatus.UNKNOWN
+                || effect != null && effect.status() != ActionExecutionStatus.UNKNOWN))
+            throw new IllegalArgumentException("GOAL_HANDLER_LIVENESS_UNKNOWN");
+        committed.executeWithoutResult(tx -> {
+            List<String> goals = jdbc.query("SELECT goal_id FROM agent_goal_dispatch_admission WHERE admission_id=?",
+                    (row, n) -> row.getString(1), admission.admissionId());
+            if (goals.size() != 1) throw new IllegalStateException("GOAL_ADMISSION_NOT_FOUND");
+            // All writers lock goal before admission. The UNKNOWN transition and
+            // a later admission are therefore ordered by the same database row.
+            List<String> lockedGoals = jdbc.query("SELECT goal_id FROM agent_pending_goals WHERE goal_id=? FOR UPDATE",
+                    (row, n) -> row.getString(1), goals.get(0));
+            if (lockedGoals.size() != 1) throw new IllegalStateException("GOAL_ADMISSION_GOAL_MISSING");
+            var rows = jdbc.query("SELECT operation_digest,operation_attempt,effect_digest,effect_attempt,admission_state"
+                            + " FROM agent_goal_dispatch_admission WHERE admission_id=? FOR UPDATE",
+                    (row, n) -> new AdmissionRow(row.getString(1), row.getInt(2), row.getString(3),
+                            row.getObject(4) == null ? null : row.getInt(4), row.getString(5)), admission.admissionId());
+            if (rows.size() != 1) throw new IllegalStateException("GOAL_ADMISSION_NOT_FOUND");
+            AdmissionRow row = rows.get(0);
+            if (!"OPEN".equals(row.state()) || !row.operation().equals(keyDigest(operation.key()))
+                    || row.operationAttempt() != operation.attempt()
+                    || !Objects.equals(row.effect(), effect == null ? null : keyDigest(effect.key()))
+                    || !Objects.equals(row.effectAttempt(), effect == null ? null : effect.attempt()))
+                throw new IllegalStateException("GOAL_ADMISSION_STALE");
+            if (evidence != null) {
+                pairedTerminalInTransaction(operation, effect, evidence);
+            } else {
+                // All receipt transitions and the admission status commit together.
+                // Lock both receipts in digest order, the same order as evidence writes.
+                if (effect != null && keyDigest(effect.key()).compareTo(keyDigest(operation.key())) < 0) {
+                    appendInTransaction(effect); appendInTransaction(operation);
+                } else {
+                    appendInTransaction(operation); if (effect != null) appendInTransaction(effect);
+                }
+            }
+            boolean unknown = !handlerExitedOrNeverStarted || operation.status() == ActionExecutionStatus.UNKNOWN
+                    || effect != null && effect.status() == ActionExecutionStatus.UNKNOWN;
+            if (jdbc.update("UPDATE agent_goal_dispatch_admission SET admission_state=?,updated_ms=?"
+                            + " WHERE admission_id=? AND admission_state='OPEN'",
+                    unknown ? "UNKNOWN" : "CLOSED", System.currentTimeMillis(), admission.admissionId()) != 1)
+                throw new IllegalStateException("GOAL_ADMISSION_STALE");
         });
     }
+
+    private record AdmissionRow(String operation, int operationAttempt, String effect, Integer effectAttempt, String state) { }
 
     private void transitionTerminal(ActionJournalEntry entry) {
         ActionJournalEntry previous = find(entry.key())

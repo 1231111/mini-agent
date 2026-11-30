@@ -226,6 +226,11 @@ public class TaskTodoStore {
         return persistence != null;
     }
 
+    /** A successful read must be backed by a committed authoritative store. */
+    public boolean hasAuthoritativeReadback() {
+        return persistence != null && persistence.authoritativeReadback();
+    }
+
     public synchronized List<TodoItem> get(String sessionId) {
         String key = safeKey(sessionId);
         ensureLoaded(key);
@@ -2159,8 +2164,14 @@ public class TaskTodoStore {
         String payload = partitionsToJson(sessionId);
         try {
             if (useDb()) {
-                persistence.saveTaskPartition(
-                        sessionId, taskIdOf(key, sessionId), partitionToJson(key), payload);
+                TodoSubmissionContext proofContext = TodoSubmissionContext.current();
+                SessionTodoPersistence.SubmissionProof proof = proofContext == null ? null : proofContext.proof();
+                if (proof != null) {
+                    persistence.saveTaskPartitionWithProof(sessionId, taskIdOf(key, sessionId),
+                            partitionToJson(key), payload, proof);
+                } else {
+                    persistence.saveTaskPartition(sessionId, taskIdOf(key, sessionId), partitionToJson(key), payload);
+                }
             } else {
                 Files.createDirectories(persistDir);
                 Path file = persistFile(sessionId);

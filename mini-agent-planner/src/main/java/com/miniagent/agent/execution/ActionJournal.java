@@ -16,6 +16,42 @@ public interface ActionJournal {
         }
     }
 
+    /** Exact durable queue ownership to validate in the same transaction as admission. */
+    record GoalClaim(String goalId, String leaseToken, String sessionId, long userId, String tenantId,
+                     long taskId, String executionId, String roundId) {
+        public GoalClaim {
+            if (goalId == null || goalId.isBlank() || leaseToken == null || leaseToken.isBlank()
+                    || sessionId == null || sessionId.isBlank() || userId <= 0 || tenantId == null || tenantId.isBlank()
+                    || taskId < 0 || executionId == null || executionId.isBlank() || roundId == null || roundId.isBlank())
+                throw new IllegalArgumentException("GOAL_DISPATCH_IDENTITY_REQUIRED");
+        }
+    }
+
+    record GoalAdmission(Claim operation, Claim effect, String admissionId) {
+        public GoalAdmission {
+            java.util.Objects.requireNonNull(operation, "operation");
+            if (admissionId == null || admissionId.isBlank()) throw new IllegalArgumentException("GOAL_ADMISSION_ID_REQUIRED");
+        }
+    }
+
+    /** The claim was checked under lock and no receipt or handler was admitted. */
+    final class GoalClaimRevokedException extends RuntimeException {
+        public GoalClaimRevokedException() { super("GOAL_CLAIM_REVOKED"); }
+    }
+
+    /** Atomically verify the queue claim and commit the operation/effect receipts and admission. */
+    default GoalAdmission claimForGoal(GoalClaim goal, ActionJournalKey operation, String tool,
+                                       String argumentsHash, boolean allowRetry,
+                                       ActionJournalKey effect, String effectHash) {
+        throw new UnsupportedOperationException("ATOMIC_GOAL_ADMISSION_REQUIRED");
+    }
+
+    /** Commit all receipts and admission status together; uncertain or live workers stay quarantined. */
+    default void finishGoal(GoalAdmission admission, ActionJournalEntry operation, ActionJournalEntry effect,
+                            ActionEffectEvidence evidence, boolean handlerExitedOrNeverStarted) {
+        throw new UnsupportedOperationException("ATOMIC_GOAL_COMPLETION_REQUIRED");
+    }
+
     /**
      * Atomically owns a new action or one explicitly retryable FAILED/TIMEOUT attempt.
      * Implementations without atomic ownership must fail closed, never emulate this

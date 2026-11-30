@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.miniagent.agent.todo.SessionTodoPersistence;
 import com.miniagent.agent.scope.TaskScopePersistence;
+import com.miniagent.common.context.OwnerContext;
 import com.miniagent.config.entity.AgentSessionTodo;
 import com.miniagent.config.repository.AgentSessionTodoRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +14,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -24,12 +27,45 @@ import java.util.List;
 public class DbSessionTodoPersistence
         implements SessionTodoPersistence, TaskScopePersistence {
 
+    @Override public boolean authoritativeReadback() { return true; }
+
     private static final int MAX_CREATE_ATTEMPTS = 3;
     private static final int MAX_TASK_PARTITIONS = 24;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Autowired
     private AgentSessionTodoRepository repo;
+    @Autowired
+    private JdbcTemplate jdbc;
+
+    @Override
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
+    public AuthoritativeSnapshot loadAuthoritative(String sessionId, OwnerContext owner) {
+        if (sessionId == null || sessionId.isBlank() || owner == null || owner.userId() == null
+                || owner.userId() <= 0 || owner.tenantId() == null || owner.tenantId().isBlank())
+            throw new IllegalArgumentException("TODO_READBACK_OWNER_REQUIRED");
+        var rows = jdbc.query("SELECT t.session_id,t.current_task_id,t.version,t.active_json"
+                        + " FROM agent_session_todos t JOIN chat_conversations c ON c.id=t.session_id"
+                        + " JOIN users u ON u.id=c.user_id JOIN tenants n ON n.id=u.tenant_id"
+                        + " WHERE t.session_id=? AND c.user_id=? AND c.deleted=FALSE AND u.enabled=TRUE AND n.enabled=TRUE",
+                (row, index) -> {
+                    String session = row.getString(1);
+                    long task = row.getLong(2); boolean nullTask = row.wasNull();
+                    long version = row.getLong(3); boolean nullVersion = row.wasNull();
+                    if (nullTask || nullVersion || task < 0 || version < 0)
+                        throw new java.sql.SQLException("TODO_READBACK_VERSION_UNAVAILABLE");
+                    return new AuthoritativeSnapshot(session, task, version, row.getString(4));
+                }, sessionId, owner.userId());
+        Long tenant;
+        try { tenant = Long.valueOf(owner.tenantId()); }
+        catch (NumberFormatException invalid) { throw new IllegalArgumentException("TODO_READBACK_OWNER_REQUIRED", invalid); }
+        if (tenant <= 0 || !Long.toString(tenant).equals(owner.tenantId()))
+            throw new IllegalArgumentException("TODO_READBACK_OWNER_REQUIRED");
+        // Verify tenant within the same independent transaction and query.
+        Integer matches = jdbc.queryForObject("SELECT COUNT(*) FROM users WHERE id=? AND tenant_id=?", Integer.class, owner.userId(), tenant);
+        if (rows.size() != 1 || matches == null || matches != 1) throw new IllegalStateException("TODO_READBACK_OWNER_MISMATCH");
+        return rows.get(0);
+    }
 
     @Override
     @Transactional(readOnly = true)

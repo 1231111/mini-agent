@@ -32,10 +32,11 @@ public class TodoTool {
     @Autowired(required = false)
     private TraceRecorder traceRecorder;
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private volatile ToolRegistry.Registration registration;
 
     @PostConstruct
     public void register() {
-        toolRegistry.register(Tool.builder()
+        registration = toolRegistry.register(Tool.builder()
                 .name("todo")
                 .description("""
                         管理当前任务的执行计划（子任务列表）。
@@ -55,6 +56,11 @@ public class TodoTool {
                 .parameters(buildSchema())
                 .handler(this::handle)
                 .build());
+    }
+
+    /** Bound to this exact implementation and registration generation. */
+    public boolean ownsRegistration(ToolRegistry.Registration candidate) {
+        return candidate != null && candidate == registration;
     }
 
     private Map<String, Object> buildSchema() {
@@ -254,6 +260,10 @@ public class TodoTool {
 
     private String submitEvidence(String sid, int id, String note, String evidence,
                                   String requestedAction, boolean legacyCompletion) throws Exception {
+        TodoSubmissionContext context = TodoSubmissionContext.current();
+        if (context != null && "submit".equals(requestedAction)) {
+            context.bindSubmission(sid, com.miniagent.agent.core.TaskExecutionContext.currentTaskId(), id, evidence);
+        }
         TaskTodoStore.EvidenceSubmission submission = todoStore.submitDagEvidence(sid, id, note, evidence);
         if (!submission.accepted()) return error(submission.error());
         Map<String, Object> response = new LinkedHashMap<>();

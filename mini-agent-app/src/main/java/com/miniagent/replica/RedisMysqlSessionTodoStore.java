@@ -1,6 +1,7 @@
 package com.miniagent.replica;
 
 import com.miniagent.agent.todo.SessionTodoPersistence;
+import com.miniagent.common.context.OwnerContext;
 import com.miniagent.config.service.DbSessionTodoPersistence;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Primary;
@@ -17,6 +18,11 @@ import java.util.Map;
 @ConditionalOnProperty(name = "agent.replica.mode", havingValue = "redis")
 public class RedisMysqlSessionTodoStore extends RedisAsideStore<String, SessionTodoPersistence.State>
         implements SessionTodoPersistence {
+
+    @Override public boolean authoritativeReadback() { return mysql.authoritativeReadback(); }
+    @Override public AuthoritativeSnapshot loadAuthoritative(String sessionId, OwnerContext owner) {
+        return mysql.loadAuthoritative(sessionId, owner);
+    }
 
     private final DbSessionTodoPersistence mysql;
 

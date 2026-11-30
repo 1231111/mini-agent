@@ -259,6 +259,11 @@ public class AgentChatApplicationService {
                 || !goal.roundId().equals(Objects.toString(current.execution().get(RecoveryBudget.ROUND_ID), ""))) {
             return new AutonomousGoalService.Outcome(RunStatus.FAILURE, "STALE_GOAL_CONTINUATION", current);
         }
+        // A queued claim may outlive the process that created it. Its last
+        // persisted graph can have changed after registration, including an
+        // in-flight effect whose outcome was never recorded.
+        String blocked = unsafeContinuationReason(current);
+        if (!blocked.isEmpty()) return new AutonomousGoalService.Outcome(RunStatus.FAILURE, blocked, current);
         try {
             conversationWorkspaceService.requirePinnedRoot(goal.sessionId(), goal.userId(), goal.workspaceRoot());
         } catch (RuntimeException changed) {
@@ -269,7 +274,9 @@ public class AgentChatApplicationService {
         final var acceptedRepairGrant = repairGrant;
         try (var ignored = GoalContinuationContext.bind(new GoalContinuationContext.Continuation(
                 goal.executionId(), goal.taskId(), goal.roundId(), goal.reason(), true, goal.workspaceRoot(),
-                acceptedRepairGrant, acceptedRepairGrant == null ? null : () -> repairAuthorityCurrent(goal, acceptedRepairGrant)))) {
+                acceptedRepairGrant, acceptedRepairGrant == null ? null : () -> repairAuthorityCurrent(goal, acceptedRepairGrant),
+                new com.miniagent.agent.execution.ActionJournal.GoalClaim(goal.id(), goal.leaseToken(), goal.sessionId(),
+                        goal.userId(), goal.tenantId(), goal.taskId(), goal.executionId(), goal.roundId())))) {
             AgentResult result = executeAgentWithProgress(
                     goal.userId(), goal.sessionId(), goal.objective(), goal.objective(),
                     null, List.of(), List.of(), List.of(), null, null);
@@ -277,6 +284,17 @@ public class AgentChatApplicationService {
                     ? null : plannerStates.get(goal.sessionId()).orElse(null);
             return new AutonomousGoalService.Outcome(result.status(), result.reason(), snapshot);
         }
+    }
+
+    private static String unsafeContinuationReason(StateSnapshot snapshot) {
+        if (snapshot.graph().nodes().stream().anyMatch(node ->
+                node.status() == com.miniagent.agent.planner.TaskNodeStatus.OUTCOME_UNKNOWN
+                        || node.status() == com.miniagent.agent.planner.TaskNodeStatus.RUNNING
+                        || node.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN)) return "OUTCOME_UNKNOWN";
+        String reason = com.miniagent.agent.planner.GoalContinuationPolicy.blockReason(snapshot);
+        // Other classifications such as NEEDS_AUTHORIZED_ACTION must remain
+        // available to the planner's normal read-only recovery decision.
+        return "AWAITING_HUMAN".equals(reason) ? reason : "";
     }
 
     /** This live verifier runs again at each repair dispatch, including after hook rewrites. */
@@ -430,17 +448,9 @@ public class AgentChatApplicationService {
                      displayMessage, prepared.requestedAt(), SearchDateContext.resolveZone(searchTimeZone)));
              var ignoredRecoveryRound = RecoveryBudget.bindRound(recoveryRoundId, !backgroundContinuation)) {
             if (!backgroundContinuation && autonomousGoalService != null) {
-                try {
-                    // A fresh user request supersedes a stale queued/claimed wake;
-                    // the result of this run will register the new fenced round.
-                    autonomousGoalService.userRequest(userId, sessionId);
-                } catch (RuntimeException coordinationFailure) {
-                    // Queue availability must not turn an otherwise valid user
-                    // request into a failed task.  The run remains observable and
-                    // can be explicitly continued after the queue recovers.
-                    log.warn("无法挂起旧的自动续跑目标，继续执行用户请求: session={}", sessionId,
-                            coordinationFailure);
-                }
+                // Failure to revoke old claims or a still unresolved admission
+                // blocks this turn before the first tool can be dispatched.
+                autonomousGoalService.userRequest(userId, sessionId);
             }
             leaseRenewal = taskRunLeaseRenewer == null
                     ? null : taskRunLeaseRenewer.start(run);
@@ -922,6 +932,12 @@ public class AgentChatApplicationService {
                         || continuation.unattended() && !continuation.recoveryRoundId().equals(
                                 Objects.toString(active.execution().get(RecoveryBudget.ROUND_ID), "")))
                     throw new IllegalStateException("原任务身份已变化，拒绝继续其他任务。 ");
+                if (continuation.unattended()) {
+                    String blocked = unsafeContinuationReason(active);
+                    if (!blocked.isEmpty()) {
+                        throw new IllegalStateException("GOAL_CONTINUATION_BLOCKED: " + blocked);
+                    }
+                }
                 planningRoute = com.miniagent.agent.planner.PlanningRoute.resume("control", continuation.wakeupReason());
             } else {
                 planningRoute = planningLoop.selectRoute(
