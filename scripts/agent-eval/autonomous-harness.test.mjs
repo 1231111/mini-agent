@@ -108,6 +108,15 @@ test('live paid opt-in is required before reading any model configuration', () =
     assert.throws(() => parseAutonomousArguments(['--fixture', '--allow-paid']), /PAID_FLAG_REQUIRES_LIVE/);
     assert.equal(parseAutonomousArguments(['--mechanical']).mechanical, true);
 });
+test('retired live diagnostic CLI rejects the stale model identity option', () => {
+    const options = parseAutonomousArguments(['--live', '--allow-paid', '--ids', 'syntax-repair',
+        '--output', path.join(root, 'live-diagnostic')]);
+    assert.equal(options.live, true);
+    assert.equal(options['allow-paid'], true);
+    assert.equal(options.ids, 'syntax-repair');
+    assert.throws(() => parseAutonomousArguments(['--live', '--allow-paid', '--model-identity',
+        path.join(root, 'model-identity.json')]), /INVALID_ARGUMENTS/);
+});
 test('retired Docker acceptance cannot resolve or use a sandbox endpoint', () => {
     assert.equal(defaultSandboxEndpoint(), '');
     assert.equal(isLocalSandboxEndpoint('npipe:////./pipe/docker_engine'), false);

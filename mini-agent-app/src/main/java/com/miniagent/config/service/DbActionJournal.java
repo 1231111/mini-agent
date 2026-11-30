@@ -10,6 +10,7 @@ import com.miniagent.agent.execution.ActionJournalKey;
 import com.miniagent.agent.execution.ActionEffectEvidence;
 import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.common.io.AgentDataPaths;
+import com.miniagent.migration.V58__FileTargetClaims;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +52,8 @@ import java.util.Optional;
 public final class DbActionJournal implements ActionJournal {
     private static final Logger log = LoggerFactory.getLogger(DbActionJournal.class);
     private static final String LEGACY_REVIEW_REQUIRED = "ACTION_JOURNAL_LEGACY_REVIEW_REQUIRED";
+    private static final String FILE_TARGET_BUSY = "ACTION_JOURNAL_FILE_TARGET_BUSY";
+    private static final String FILE_TARGET_GLOBAL_QUARANTINE = "ACTION_JOURNAL_FILE_TARGET_GLOBAL_QUARANTINE";
     private static final int TERMINAL_RETENTION_BATCH_SIZE = 500;
     private static final int TERMINAL_RETENTION_MAX_CANDIDATES = 100;
     private static final int TERMINAL_RETENTION_MAX_QUERIES = 1_000;
@@ -313,7 +316,9 @@ public final class DbActionJournal implements ActionJournal {
         if (operationDigest.equals(effectDigest)) {
             throw new IllegalArgumentException("ACTION_JOURNAL_EFFECT_DISTINCT_RECEIPTS_REQUIRED");
         }
-        committed.executeWithoutResult(tx -> {
+        try {
+        Boolean admitted = committed.execute(tx -> {
+            if (targetGuardQuarantined()) return false;
             // Retention locks all linked receipt rows in this same digest order.
             // Pre-observation cannot race retention past a stale unlocked RUNNING read.
             if (operationDigest.compareTo(effectDigest) < 0) {
@@ -323,6 +328,13 @@ public final class DbActionJournal implements ActionJournal {
                 requireRunningAttempt(evidence.effectKey(), evidence.effectAttempt());
                 requireRunningAttempt(evidence.operationKey(), evidence.operationAttempt());
             }
+            String target = evidence.before().targetIdentity();
+            if (!isSha256(target) || V58__FileTargetClaims.GLOBAL_QUARANTINE_TARGET.equals(target)) {
+                installGlobalTargetQuarantine();
+                // Commit the quarantine before reporting the rejection. Throwing
+                // inside this transaction would silently roll back the barrier.
+                return false;
+            }
             for (String identity : List.of(operationDigest, effectDigest)) {
                 List<RetentionEvidence> existing = retentionEvidence(identity);
                 if (existing.size() > TERMINAL_RETENTION_BATCH_SIZE
@@ -330,6 +342,7 @@ public final class DbActionJournal implements ActionJournal {
                     throw new IllegalStateException("ACTION_JOURNAL_UNCLOSED_EFFECT_REQUIRES_PAIRED_CLOSURE");
                 }
             }
+            acquireFileTarget(evidence, operationDigest, effectDigest);
             long now = System.currentTimeMillis();
             String before = encodeSnapshot(evidence.before());
             jdbc.update("INSERT INTO agent_action_effect_observation (" + EFFECT_EVIDENCE_COLUMNS
@@ -338,7 +351,12 @@ public final class DbActionJournal implements ActionJournal {
                     evidence.effectAttempt(), evidence.scopeDigest(), evidence.intentDigest(), hashText(evidence.observationNonce()),
                     hashText(evidence.observerId()), evidence.authority().name(), evidence.outcome().name(), safeObservationFailure(evidence.reasonCode()),
                     evidence.required(), false, before, null, now, now, hashText(before));
+            return true;
         });
+        if (!Boolean.TRUE.equals(admitted)) throw new IllegalStateException(FILE_TARGET_GLOBAL_QUARANTINE);
+        } catch (DuplicateKeyException concurrentTargetClaim) {
+            throw new IllegalStateException(FILE_TARGET_BUSY, concurrentTargetClaim);
+        }
     }
 
     @Override
@@ -380,6 +398,10 @@ public final class DbActionJournal implements ActionJournal {
 
     private void pairedTerminalInTransaction(ActionJournalEntry operationEntry, ActionJournalEntry effectEntry,
                                              ActionEffectEvidence evidence) {
+            // Same guard-first ordering as pre-observation admission. A global
+            // quarantine may block new work while still allowing this exact
+            // active attempt to report its authoritative terminal observation.
+            targetGuardQuarantined();
             // Match pre-observation and retention's digest order to avoid a
             // reverse-order lock cycle across operation/effect identities.
             if (keyDigest(operationEntry.key()).compareTo(keyDigest(effectEntry.key())) < 0) {
@@ -404,6 +426,7 @@ public final class DbActionJournal implements ActionJournal {
                     }
                 }
             }
+            FileTargetClaim targetClaim = lockMatchingFileTarget(evidence, operationDigest, effectDigest);
             transitionTerminal(operationEntry);
             transitionTerminal(effectEntry);
             int updated = jdbc.update("UPDATE agent_action_effect_observation SET authority=?,outcome=?,reason_code=?,"
@@ -418,7 +441,101 @@ public final class DbActionJournal implements ActionJournal {
                     evidence.scopeDigest(), evidence.intentDigest(), hashText(evidence.observationNonce()), hashText(evidence.observerId()),
                     evidence.required(), hashText(encodeSnapshot(evidence.before())));
             if (updated != 1) throw new IllegalStateException("ACTION_JOURNAL_EFFECT_PRE_EVIDENCE_MISSING_OR_STALE");
+            List<RetentionEvidence> paired = retentionEvidenceForAttempt(operationDigest, operationEntry.attempt(),
+                    effectDigest, effectEntry.attempt());
+            boolean verifiedSuccess = operationEntry.status() == ActionExecutionStatus.SUCCEEDED
+                    && effectEntry.status() == ActionExecutionStatus.SUCCEEDED
+                    && paired.size() == 1 && isClosedEvidence(paired.getFirst());
+            if (verifiedSuccess) {
+                int released = jdbc.update("DELETE FROM agent_file_target_claim WHERE target_digest=?"
+                                + " AND claim_state='ACTIVE' AND operation_digest=? AND operation_attempt=?"
+                                + " AND effect_digest=? AND effect_attempt=? AND intent_digest=?",
+                        targetClaim.targetDigest(), operationDigest, operationEntry.attempt(), effectDigest,
+                        effectEntry.attempt(), evidence.intentDigest());
+                if (released != 1) throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_CLAIM_STALE");
+            } else {
+                int quarantined = jdbc.update("UPDATE agent_file_target_claim SET claim_state='QUARANTINED',updated_ms=?"
+                                + " WHERE target_digest=? AND claim_state='ACTIVE' AND operation_digest=?"
+                                + " AND operation_attempt=? AND effect_digest=? AND effect_attempt=? AND intent_digest=?",
+                        System.currentTimeMillis(), targetClaim.targetDigest(), operationDigest, operationEntry.attempt(),
+                        effectDigest, effectEntry.attempt(), evidence.intentDigest());
+                if (quarantined != 1) throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_CLAIM_STALE");
+            }
     }
+
+    /** The target is a stable workspace-root + relative-path identity, independent of tool and execution. */
+    private void acquireFileTarget(ActionEffectEvidence evidence, String operationDigest, String effectDigest) {
+        String target = evidence.before().targetIdentity();
+        List<FileTargetClaim> existing = jdbc.query("SELECT target_digest,claim_state,operation_digest,operation_attempt,"
+                        + "effect_digest,effect_attempt,intent_digest FROM agent_file_target_claim WHERE target_digest=? FOR UPDATE",
+                (row, index) -> new FileTargetClaim(row.getString(1), row.getString(2), row.getString(3), row.getInt(4),
+                        row.getString(5), row.getInt(6), row.getString(7)), target);
+        if (!existing.isEmpty()) throw new IllegalStateException(FILE_TARGET_BUSY);
+        long now = System.currentTimeMillis();
+        try {
+            jdbc.update("INSERT INTO agent_file_target_claim (target_digest,claim_state,operation_digest,operation_attempt,"
+                            + "effect_digest,effect_attempt,intent_digest,created_ms,updated_ms) VALUES (?,'ACTIVE',?,?,?,?,?,?,?)",
+                    target, operationDigest, evidence.operationAttempt(), effectDigest, evidence.effectAttempt(),
+                    evidence.intentDigest(), now, now);
+        } catch (DuplicateKeyException conflict) {
+            throw new IllegalStateException(FILE_TARGET_BUSY, conflict);
+        }
+    }
+
+    private boolean targetGuardQuarantined() {
+        List<Boolean> rows = jdbc.query("SELECT quarantined FROM agent_file_target_claim_guard WHERE guard_id=1 FOR UPDATE",
+                (row, index) -> row.getBoolean(1));
+        if (rows.size() != 1) throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_GUARD_UNAVAILABLE");
+        return rows.getFirst();
+    }
+
+    private void installGlobalTargetQuarantine() {
+        String sentinel = V58__FileTargetClaims.GLOBAL_QUARANTINE_TARGET;
+        try {
+            jdbc.update("INSERT INTO agent_file_target_claim (target_digest,claim_state,operation_digest,operation_attempt,"
+                            + "effect_digest,effect_attempt,intent_digest,created_ms,updated_ms)"
+                            + " VALUES (?,'QUARANTINED',?,0,?,0,?,?,?)",
+                    sentinel, sentinel, sentinel, sentinel, System.currentTimeMillis(), System.currentTimeMillis());
+        } catch (DuplicateKeyException alreadyQuarantined) {
+            // Existing sentinel is already a permanent deny condition.
+        }
+        if (jdbc.update("UPDATE agent_file_target_claim_guard SET quarantined=TRUE WHERE guard_id=1") != 1)
+            throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_GUARD_UNAVAILABLE");
+    }
+
+    /** Only an exact active claim can be finalized; quarantined claims need operator resolution. */
+    private FileTargetClaim lockMatchingFileTarget(ActionEffectEvidence evidence,
+                                                    String operationDigest, String effectDigest) {
+        String target = evidence.before().targetIdentity();
+        List<FileTargetClaim> rows = jdbc.query("SELECT target_digest,claim_state,operation_digest,operation_attempt,"
+                        + "effect_digest,effect_attempt,intent_digest FROM agent_file_target_claim WHERE target_digest=? FOR UPDATE",
+                (row, index) -> new FileTargetClaim(row.getString(1), row.getString(2), row.getString(3), row.getInt(4),
+                        row.getString(5), row.getInt(6), row.getString(7)), target);
+        if (rows.size() != 1) throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_CLAIM_MISSING_OR_AMBIGUOUS");
+        FileTargetClaim claim = rows.getFirst();
+        if (!"ACTIVE".equals(claim.state()) || !claim.operationDigest().equals(operationDigest)
+                || claim.operationAttempt() != evidence.operationAttempt() || !claim.effectDigest().equals(effectDigest)
+                || claim.effectAttempt() != evidence.effectAttempt() || !claim.intentDigest().equals(evidence.intentDigest()))
+            throw new IllegalStateException("ACTION_JOURNAL_FILE_TARGET_CLAIM_MISMATCH");
+        return claim;
+    }
+
+    private List<RetentionEvidence> retentionEvidenceForAttempt(String operation, int operationAttempt,
+                                                                 String effect, int effectAttempt) {
+        return jdbc.query("SELECT receipt_key_digest,operation_attempt,effect_key_digest,effect_attempt,scope_digest,"
+                        + "intent_digest,observation_nonce,observer_id,authority,outcome,reason_code,dispatched_flag,"
+                        + "pre_snapshot_json,pre_snapshot_digest,post_snapshot_json,created_ms,updated_ms"
+                        + " FROM agent_action_effect_observation WHERE receipt_key_digest=? AND operation_attempt=?"
+                        + " AND effect_key_digest=? AND effect_attempt=? FOR UPDATE",
+                (row, index) -> new RetentionEvidence(row.getString(1), row.getInt(2), row.getString(3), row.getInt(4),
+                        row.getString(5), row.getString(6), row.getString(7), row.getString(8), row.getString(9),
+                        row.getString(10), row.getString(11), row.getBoolean(12), row.getString(13), row.getString(14),
+                        row.getString(15), row.getLong(16), row.getLong(17)),
+                operation, operationAttempt, effect, effectAttempt);
+    }
+
+    private record FileTargetClaim(String targetDigest, String state, String operationDigest, int operationAttempt,
+                                   String effectDigest, int effectAttempt, String intentDigest) { }
 
     @Override
     public void finishGoal(GoalAdmission admission, ActionJournalEntry operation, ActionJournalEntry effect,

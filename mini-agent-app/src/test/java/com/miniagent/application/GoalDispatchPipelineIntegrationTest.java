@@ -56,6 +56,7 @@ class GoalDispatchPipelineIntegrationTest {
             new V51__ActionReceiptEventHistory().migrate(context);
             new V52__ActionEffectObservationEvidence().migrate(context);
             new V57__GoalDispatchAdmissions().migrate(context);
+            new V58__FileTargetClaims().migrate(context);
         }
         jdbc = new JdbcTemplate(source);
         jdbc.execute("CREATE TABLE tenants(id BIGINT PRIMARY KEY, enabled BOOLEAN NOT NULL)");

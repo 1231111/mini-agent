@@ -516,6 +516,97 @@ class DbActionJournalMySqlConcurrencyTest {
     }
 
     @Test
+    void distinctToolsAndExecutionsCompeteForOneDurableFileTargetAcrossTwoJournals() throws Exception {
+        ActionJournalKey firstOperation = key("target-race-write-operation"), firstEffect = key("target-race-write-effect");
+        ActionJournalKey secondOperation = key("target-race-edit-operation"), secondEffect = key("target-race-edit-effect");
+        String target = digest("target-race-" + UUID.randomUUID());
+        var firstOp = first.claim(firstOperation, "write_file", digest("first-op"), false);
+        var firstEff = first.claimEffect(firstEffect, "write_file", digest("first-effect"));
+        var secondOp = second.claim(secondOperation, "edit_file", digest("second-op"), false);
+        var secondEff = second.claimEffect(secondEffect, "edit_file", digest("second-effect"));
+        ActionEffectEvidence firstPre = evidenceForTarget(firstOperation, firstOp.entry().attempt(), firstEffect,
+                firstEff.entry().attempt(), false, target);
+        ActionEffectEvidence secondPre = evidenceForTarget(secondOperation, secondOp.entry().attempt(), secondEffect,
+                secondEff.entry().attempt(), false, target);
+        CountDownLatch ready = new CountDownLatch(2), start = new CountDownLatch(1);
+        try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+            Future<Boolean> firstPrepared = workers.submit(() -> prepareWhenReleased(first, firstPre, ready, start));
+            Future<Boolean> secondPrepared = workers.submit(() -> prepareWhenReleased(second, secondPre, ready, start));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(List.of(firstPrepared.get(30, TimeUnit.SECONDS), secondPrepared.get(30, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_file_target_claim WHERE target_digest=?",
+                Integer.class, target)).isOne();
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, target)).isEqualTo("ACTIVE");
+        assertThat(countEvidence(firstOperation, firstEffect) + countEvidence(secondOperation, secondEffect)).isOne();
+    }
+
+    @Test
+    void unknownTargetRemainsQuarantinedAfterRestartAndRejectsLateWorkerSuccess() {
+        ActionJournalKey operation = key("target-unknown-operation"), effect = key("target-unknown-effect");
+        String operationHash = digest("target-unknown-op"), effectHash = digest("target-unknown-effect");
+        String target = digest("target-unknown-" + UUID.randomUUID());
+        var op = first.claim(operation, "write_file", operationHash, false);
+        var eff = first.claimEffect(effect, "write_file", effectHash);
+        first.recordEffectPre(evidenceForTarget(operation, op.entry().attempt(), effect, eff.entry().attempt(), false, target));
+        ActionEffectEvidence complete = evidenceForTarget(operation, op.entry().attempt(), effect, eff.entry().attempt(), true, target);
+        ActionEffectEvidence unknown = new ActionEffectEvidence(operation, op.entry().attempt(), effect, eff.entry().attempt(),
+                complete.scopeDigest(), complete.intentDigest(), complete.observationNonce(), complete.observerId(),
+                complete.authority(), complete.before(), complete.after(), EffectObserver.Outcome.INDETERMINATE,
+                "POSTCONDITION_NOT_MET", true, true);
+        first.appendWithEffectEvidence(fileResult(operation, "write_file", operationHash, op.entry().attempt(), ActionExecutionStatus.UNKNOWN),
+                fileResult(effect, "write_file", effectHash, eff.entry().attempt(), ActionExecutionStatus.UNKNOWN), unknown);
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        jdbc.update("UPDATE agent_file_target_claim SET created_ms=0,updated_ms=0 WHERE target_digest=?", target);
+        DbActionJournal restarted = newJournal(secondDataSource, tempRoot.resolve("journal-target-unknown-restart"));
+        restarted.initialize();
+        ActionJournalKey nextOperation = key("target-unknown-next-operation"), nextEffect = key("target-unknown-next-effect");
+        var nextOp = restarted.claim(nextOperation, "edit_file", digest("next-operation"), false);
+        var nextEff = restarted.claimEffect(nextEffect, "edit_file", digest("next-effect"));
+        assertThatThrownBy(() -> restarted.recordEffectPre(evidenceForTarget(nextOperation, nextOp.entry().attempt(),
+                nextEffect, nextEff.entry().attempt(), false, target)))
+                .isInstanceOf(IllegalStateException.class).hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+        assertThatThrownBy(() -> restarted.appendWithEffectEvidence(fileTerminal(operation, operationHash, op.entry().attempt()),
+                fileTerminal(effect, effectHash, eff.entry().attempt()), complete)).isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, target)).isEqualTo("QUARANTINED");
+        assertThat(first.latest(operation).orElseThrow().status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+    }
+
+    @Test
+    void verifiedPairedSuccessReleasesOnlyItsExactTargetClaimForTheNextExecution() {
+        ActionJournalKey operation = key("target-reuse-operation"), effect = key("target-reuse-effect");
+        ActionJournalKey nextOperation = key("target-reuse-next-operation"), nextEffect = key("target-reuse-next-effect");
+        String opHash = digest("target-reuse-op"), effectHash = digest("target-reuse-effect");
+        String nextOpHash = digest("target-reuse-next-op"), nextEffectHash = digest("target-reuse-next-effect");
+        String target = digest("target-reuse-" + UUID.randomUUID());
+        var op = first.claim(operation, "write_file", opHash, false);
+        var eff = first.claimEffect(effect, "write_file", effectHash);
+        first.recordEffectPre(evidenceForTarget(operation, op.entry().attempt(), effect, eff.entry().attempt(), false, target));
+        var nextOp = second.claim(nextOperation, "edit_file", nextOpHash, false);
+        var nextEff = second.claimEffect(nextEffect, "edit_file", nextEffectHash);
+        ActionEffectEvidence nextPre = evidenceForTarget(nextOperation, nextOp.entry().attempt(), nextEffect,
+                nextEff.entry().attempt(), false, target);
+        assertThatThrownBy(() -> second.recordEffectPre(nextPre))
+                .isInstanceOf(IllegalStateException.class).hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+        ActionEffectEvidence post = evidenceForTarget(operation, op.entry().attempt(), effect, eff.entry().attempt(), true, target);
+        first.appendWithEffectEvidence(fileTerminal(operation, opHash, op.entry().attempt()),
+                fileTerminal(effect, effectHash, eff.entry().attempt()), post);
+        second.recordEffectPre(nextPre);
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        assertThat(jdbc.queryForObject("SELECT operation_digest FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, target)).isEqualTo(receiptId(nextOperation));
+        assertThatThrownBy(() -> first.appendWithEffectEvidence(fileTerminal(operation, opHash, op.entry().attempt()),
+                fileTerminal(effect, effectHash, eff.entry().attempt()), post)).isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("SELECT operation_digest FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, target)).isEqualTo(receiptId(nextOperation));
+    }
+
+    @Test
     void retentionRechecksLockedReceiptsBeforeConcurrentPreIsCreated() throws Exception {
         ActionJournalKey operation = key("purge-lock-operation"), effect = key("purge-lock-effect");
         String opHash = digest("purge-op"), effectHash = digest("purge-effect");
@@ -608,6 +699,9 @@ class DbActionJournalMySqlConcurrencyTest {
                 "SELECT post_snapshot_json IS NULL FROM agent_action_effect_observation"
                         + " WHERE receipt_key_digest=? AND effect_key_digest=?", Boolean.class,
                 receiptId(operation), receiptId(effect))).isTrue();
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?", String.class,
+                digest("mysql-target-" + receiptId(operation)))).isEqualTo("ACTIVE");
         // Prove the same contract can commit once the injected fault is removed.
         second.appendWithEffectEvidence(fileTerminal(operation, opHash, opClaim.entry().attempt()),
                 fileTerminal(effect, effectHash, effectClaim.entry().attempt()),
@@ -618,6 +712,9 @@ class DbActionJournalMySqlConcurrencyTest {
                 "SELECT post_snapshot_json IS NOT NULL FROM agent_action_effect_observation"
                         + " WHERE receipt_key_digest=? AND effect_key_digest=?", Boolean.class,
                 receiptId(operation), receiptId(effect))).isTrue();
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT COUNT(*) FROM agent_file_target_claim WHERE target_digest=?", Integer.class,
+                digest("mysql-target-" + receiptId(operation)))).isZero();
     }
 
     private void dropOwnedSchema() throws SQLException {
@@ -824,25 +921,51 @@ class DbActionJournalMySqlConcurrencyTest {
     }
 
     private static ActionJournalEntry fileTerminal(ActionJournalKey key, String hash, int attempt) {
-        return new ActionJournalEntry(key, "write_file", hash, ActionExecutionStatus.SUCCEEDED,
-                attempt, System.currentTimeMillis(), "", "", digest("file-result"));
+        return fileResult(key, "write_file", hash, attempt, ActionExecutionStatus.SUCCEEDED);
+    }
+
+    private static ActionJournalEntry fileResult(ActionJournalKey key, String tool, String hash, int attempt,
+                                                  ActionExecutionStatus status) {
+        return new ActionJournalEntry(key, tool, hash, status,
+                attempt, System.currentTimeMillis(), status == ActionExecutionStatus.UNKNOWN ? "OUTCOME_UNKNOWN" : "",
+                "", digest("file-result"));
     }
 
     private static ActionEffectEvidence evidence(ActionJournalKey operation, int operationAttempt,
                                                   ActionJournalKey effect, int effectAttempt, boolean post) {
+        return evidenceForTarget(operation, operationAttempt, effect, effectAttempt, post,
+                digest("mysql-target-" + receiptId(operation)));
+    }
+
+    private static ActionEffectEvidence evidenceForTarget(ActionJournalKey operation, int operationAttempt,
+                                                            ActionJournalKey effect, int effectAttempt,
+                                                            boolean post, String target) {
         String intent = digest("mysql-intent"), nonce = "mysql_observation_nonce_123456", observer = "mysql_observer";
-        EffectObserver.Snapshot before = observation(intent, nonce, observer, 1);
-        EffectObserver.Snapshot after = post ? observation(intent, nonce, observer, 2) : null;
+        EffectObserver.Snapshot before = observation(intent, nonce, observer, target, 1);
+        EffectObserver.Snapshot after = post ? observation(intent, nonce, observer, target, 2) : null;
         return new ActionEffectEvidence(operation, operationAttempt, effect, effectAttempt,
                 digest("mysql-scope"), intent, nonce, observer, EffectObserver.Authority.AUTHORITATIVE,
                 before, after, post ? EffectObserver.Outcome.APPLIED : EffectObserver.Outcome.INDETERMINATE,
                 post ? "EXPECTED_POSTCONDITION_OBSERVED" : "PREPARED", true, post);
     }
 
-    private static EffectObserver.Snapshot observation(String intent, String nonce, String observer, long time) {
+    private static EffectObserver.Snapshot observation(String intent, String nonce, String observer, String target, long time) {
         return new EffectObserver.Snapshot(observer, "mysql-owner", intent, nonce, digest("mysql-workspace"),
-                digest("mysql-target"), digest("mysql-path"), true, true, "mysql-inode", 17, time,
+                target, digest("mysql-path-" + target), true, true, "mysql-inode", 17, time,
                 digest("mysql-content-" + time), "", time);
+    }
+
+    private static boolean prepareWhenReleased(DbActionJournal journal, ActionEffectEvidence evidence,
+                                                 CountDownLatch ready, CountDownLatch start) throws Exception {
+        ready.countDown();
+        if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("target prepare start timed out");
+        try {
+            journal.recordEffectPre(evidence);
+            return true;
+        } catch (IllegalStateException occupied) {
+            if (!"ACTION_JOURNAL_FILE_TARGET_BUSY".equals(occupied.getMessage())) throw occupied;
+            return false;
+        }
     }
 
     private int countReceiptRows(ActionJournalKey key) {
@@ -860,7 +983,7 @@ class DbActionJournalMySqlConcurrencyTest {
 
     private ActionJournalKey key(String purpose) {
         return new ActionJournalKey("mysql-it-session-" + UUID.randomUUID(),
-                "mysql-it-plan", "node-" + purpose, "effect-" + UUID.randomUUID());
+                "mysql-it-execution-" + UUID.randomUUID(), "node-" + purpose, "effect-" + UUID.randomUUID());
     }
 
     private static String receiptId(ActionJournalKey key) {

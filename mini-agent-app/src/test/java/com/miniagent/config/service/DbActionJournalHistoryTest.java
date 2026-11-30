@@ -13,6 +13,7 @@ import com.miniagent.migration.V28__DurableActionClaims;
 import com.miniagent.migration.V31__ActionReceiptSessionScopeHash;
 import com.miniagent.migration.V51__ActionReceiptEventHistory;
 import com.miniagent.migration.V52__ActionEffectObservationEvidence;
+import com.miniagent.migration.V58__FileTargetClaims;
 import org.flywaydb.core.api.migration.Context;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -170,6 +171,8 @@ class DbActionJournalHistoryTest {
         assertThat(persistedPost).doesNotContain(owner, "private-inode-marker");
         assertThat(jdbc.queryForObject("SELECT outcome FROM agent_action_effect_observation"
                 + " WHERE receipt_key_digest=?", String.class, receiptId(operation))).isEqualTo("APPLIED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_file_target_claim WHERE target_digest=?",
+                Integer.class, targetIdentity(operation))).isZero();
         assertThat(journal.claimEffect(effect, "write_file", effectHash).acquired()).isFalse();
     }
 
@@ -200,6 +203,128 @@ class DbActionJournalHistoryTest {
         assertThat(journal.history(receiptId(operation), 20, 0)).hasSize(1);
         assertThat(jdbc.queryForObject("SELECT post_snapshot_json FROM agent_action_effect_observation"
                 + " WHERE receipt_key_digest=?", String.class, receiptId(operation))).isNull();
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, targetIdentity(operation))).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    void unknownOutcomeQuarantinesTargetAcrossJournalRestartAndRejectsLateWorkerSuccess() {
+        ActionJournalKey operation = key("target-unknown-operation"), effect = key("target-unknown-effect");
+        String operationHash = digest("target-unknown-operation-hash"), effectHash = digest("target-unknown-effect-hash");
+        var operationClaim = journal.claim(operation, "write_file", operationHash, false);
+        var effectClaim = journal.claimEffect(effect, "write_file", effectHash);
+        journal.recordEffectPre(evidenceForTarget(operation, operationClaim.entry().attempt(), effect,
+                effectClaim.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE, "PREPARED", false,
+                targetIdentity(operation)));
+        var after = snapshot("private-owner-fixture", "inode", 2);
+        var unknown = evidenceForTarget(operation, operationClaim.entry().attempt(), effect,
+                effectClaim.entry().attempt(), after, EffectObserver.Outcome.INDETERMINATE,
+                "POSTCONDITION_NOT_MET", true, targetIdentity(operation));
+        journal.appendWithEffectEvidence(entry(operation, "write_file", operationHash,
+                        ActionExecutionStatus.UNKNOWN, operationClaim.entry().attempt(), "OUTCOME_UNKNOWN", "", ""),
+                entry(effect, "write_file", effectHash, ActionExecutionStatus.UNKNOWN,
+                        effectClaim.entry().attempt(), "OUTCOME_UNKNOWN", "", ""), unknown);
+
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, targetIdentity(operation))).isEqualTo("QUARANTINED");
+        DbActionJournal restarted = newJournal(dataRoot.resolve("target-unknown-restart"));
+        restarted.initialize();
+        ActionJournalKey lateOperation = key("target-late-operation"), lateEffect = key("target-late-effect");
+        String lateOperationHash = digest("target-late-operation-hash"), lateEffectHash = digest("target-late-effect-hash");
+        var lateOperationClaim = restarted.claim(lateOperation, "edit_file", lateOperationHash, false);
+        var lateEffectClaim = restarted.claimEffect(lateEffect, "edit_file", lateEffectHash);
+        assertThatThrownBy(() -> restarted.recordEffectPre(evidenceForTarget(lateOperation,
+                lateOperationClaim.entry().attempt(), lateEffect, lateEffectClaim.entry().attempt(), null,
+                EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, targetIdentity(operation))))
+                .isInstanceOf(IllegalStateException.class).hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+        var lateSuccess = evidenceForTarget(operation, operationClaim.entry().attempt(), effect,
+                effectClaim.entry().attempt(), after, EffectObserver.Outcome.APPLIED,
+                "EXPECTED_POSTCONDITION_OBSERVED", true, targetIdentity(operation));
+        assertThatThrownBy(() -> restarted.appendWithEffectEvidence(
+                entry(operation, "write_file", operationHash, ActionExecutionStatus.SUCCEEDED,
+                        operationClaim.entry().attempt(), "", "", digest("late")),
+                entry(effect, "write_file", effectHash, ActionExecutionStatus.SUCCEEDED,
+                        effectClaim.entry().attempt(), "", "", digest("late")), lateSuccess))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, targetIdentity(operation))).isEqualTo("QUARANTINED");
+    }
+
+    @Test
+    void distinctOperationsAndToolsCannotClaimTheSameTargetAndAmbiguousLegacyBackfillQuarantinesIt() throws Exception {
+        ActionJournalKey firstOperation = key("target-race-first-operation"), firstEffect = key("target-race-first-effect");
+        ActionJournalKey secondOperation = key("target-race-second-operation"), secondEffect = key("target-race-second-effect");
+        String target = digest("shared-target-across-tools-executions");
+        String firstOperationHash = digest("first-operation"), firstEffectHash = digest("first-effect");
+        String secondOperationHash = digest("second-operation"), secondEffectHash = digest("second-effect");
+        var firstOp = journal.claim(firstOperation, "write_file", firstOperationHash, false);
+        var firstEff = journal.claimEffect(firstEffect, "write_file", firstEffectHash);
+        journal.recordEffectPre(evidenceForTarget(firstOperation, firstOp.entry().attempt(), firstEffect,
+                firstEff.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, target));
+        var secondOp = journal.claim(secondOperation, "edit_file", secondOperationHash, false);
+        var secondEff = journal.claimEffect(secondEffect, "edit_file", secondEffectHash);
+        assertThatThrownBy(() -> journal.recordEffectPre(evidenceForTarget(secondOperation, secondOp.entry().attempt(),
+                secondEffect, secondEff.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE,
+                "PREPARED", false, target))).isInstanceOf(IllegalStateException.class)
+                .hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+
+        // Simulate an upgrade from an old build which had no target-claim table.
+        jdbc.execute("DROP TABLE agent_file_target_claim");
+        var thirdOperation = key("target-race-third-operation");
+        var thirdEffect = key("target-race-third-effect");
+        String thirdOperationHash = digest("third-operation"), thirdEffectHash = digest("third-effect");
+        var thirdOp = journal.claim(thirdOperation, "write_file", thirdOperationHash, false);
+        var thirdEff = journal.claimEffect(thirdEffect, "write_file", thirdEffectHash);
+        // With the table removed, this emulates a legacy second unresolved write
+        // recorded by an older replica against the same physical path identity.
+        jdbc.update("INSERT INTO agent_action_effect_observation (receipt_key_digest,operation_attempt,effect_key_digest,"
+                        + "effect_attempt,scope_digest,intent_digest,observation_nonce,observer_id,authority,outcome,reason_code,"
+                        + "required_flag,dispatched_flag,pre_snapshot_json,pre_snapshot_digest,post_snapshot_json,created_ms,updated_ms)"
+                        + " SELECT ?,?,?,?,scope_digest,intent_digest,observation_nonce,observer_id,authority,outcome,reason_code,"
+                        + "required_flag,dispatched_flag,pre_snapshot_json,pre_snapshot_digest,post_snapshot_json,created_ms,updated_ms"
+                        + " FROM agent_action_effect_observation WHERE receipt_key_digest=?",
+                receiptId(thirdOperation), thirdOp.entry().attempt(), receiptId(thirdEffect), thirdEff.entry().attempt(),
+                receiptId(firstOperation));
+        try (var connection = dataSource.getConnection()) {
+            Context context = mock(Context.class); when(context.getConnection()).thenReturn(connection);
+            new V58__FileTargetClaims().migrate(context);
+        }
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, target)).isEqualTo("QUARANTINED");
+        var fourthOperation = key("target-race-fourth-operation");
+        var fourthEffect = key("target-race-fourth-effect");
+        var fourthOp = journal.claim(fourthOperation, "write_file", digest("fourth-operation"), false);
+        var fourthEff = journal.claimEffect(fourthEffect, "write_file", digest("fourth-effect"));
+        assertThatThrownBy(() -> journal.recordEffectPre(evidenceForTarget(fourthOperation,
+                fourthOp.entry().attempt(), fourthEffect, fourthEff.entry().attempt(), null,
+                EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, target)))
+                .isInstanceOf(IllegalStateException.class).hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+    }
+
+    @Test
+    void malformedLegacyTargetIdentityInstallsGlobalQuarantineSentinel() throws Exception {
+        ActionJournalKey operation = key("target-malformed-legacy-operation"), effect = key("target-malformed-legacy-effect");
+        var operationClaim = journal.claim(operation, "write_file", digest("malformed-op"), false);
+        var effectClaim = journal.claimEffect(effect, "write_file", digest("malformed-effect"));
+        journal.recordEffectPre(evidence(operation, operationClaim.entry().attempt(), effect,
+                effectClaim.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE, "PREPARED", false));
+        jdbc.execute("DROP TABLE agent_file_target_claim");
+        jdbc.update("UPDATE agent_action_effect_observation SET pre_snapshot_json='not-json' WHERE receipt_key_digest=?",
+                receiptId(operation));
+        try (var connection = dataSource.getConnection()) {
+            Context context = mock(Context.class); when(context.getConnection()).thenReturn(connection);
+            new V58__FileTargetClaims().migrate(context);
+        }
+        assertThat(jdbc.queryForObject("SELECT claim_state FROM agent_file_target_claim WHERE target_digest=?",
+                String.class, V58__FileTargetClaims.GLOBAL_QUARANTINE_TARGET)).isEqualTo("QUARANTINED");
+        ActionJournalKey nextOperation = key("target-malformed-next-operation"), nextEffect = key("target-malformed-next-effect");
+        var nextOp = journal.claim(nextOperation, "write_file", digest("next-op"), false);
+        var nextEff = journal.claimEffect(nextEffect, "write_file", digest("next-effect"));
+        assertThatThrownBy(() -> journal.recordEffectPre(evidenceForTarget(nextOperation, nextOp.entry().attempt(),
+                nextEffect, nextEff.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE,
+                "PREPARED", false, digest("any-target"))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("ACTION_JOURNAL_FILE_TARGET_GLOBAL_QUARANTINE");
     }
 
     @Test
@@ -694,6 +819,7 @@ class DbActionJournalHistoryTest {
             }
             new V51__ActionReceiptEventHistory().migrate(context);
             new V52__ActionEffectObservationEvidence().migrate(context);
+            new V58__FileTargetClaims().migrate(context);
             new V51__ActionReceiptEventHistory().migrate(context);
         }
         JdbcTemplate legacyJdbc = new JdbcTemplate(legacySource);
@@ -726,6 +852,7 @@ class DbActionJournalHistoryTest {
             new V31__ActionReceiptSessionScopeHash().migrate(context);
             new V51__ActionReceiptEventHistory().migrate(context);
             new V52__ActionEffectObservationEvidence().migrate(context);
+            new V58__FileTargetClaims().migrate(context);
         }
     }
 
@@ -748,13 +875,35 @@ class DbActionJournalHistoryTest {
                                                   ActionJournalKey effect, int effectAttempt,
                                                   EffectObserver.Snapshot after, EffectObserver.Outcome outcome,
                                                   String reason, boolean dispatched) {
+        return evidenceForTarget(operation, operationAttempt, effect, effectAttempt, after, outcome, reason,
+                dispatched, targetIdentity(operation));
+    }
+
+    private static ActionEffectEvidence evidenceForTarget(ActionJournalKey operation, int operationAttempt,
+                                                           ActionJournalKey effect, int effectAttempt,
+                                                           EffectObserver.Snapshot after,
+                                                           EffectObserver.Outcome outcome, String reason,
+                                                           boolean dispatched, String target) {
         String intent = digest("effect-intent");
         String nonce = "observation_nonce_1234567890";
         String observer = "test_observer";
+        String workspace = digest("workspace-" + receiptId(operation));
+        String path = digest("path-" + target);
+        EffectObserver.Snapshot before = new EffectObserver.Snapshot(observer, "private-owner-fixture", intent,
+                nonce, workspace, target, path, true, true, digest("inode-before"), 17, 1,
+                digest("content-before"), "", 1);
+        EffectObserver.Snapshot pairedAfter = after == null ? null : new EffectObserver.Snapshot(observer,
+                after.ownerId(), intent, nonce, workspace, target, path, after.authoritative(), after.exists(),
+                after.fileIdentity(), after.sizeBytes(), after.modifiedAtMillis(), after.contentSha256(),
+                after.failureCode(), after.capturedAtMonotonicNanos());
         return new ActionEffectEvidence(operation, operationAttempt, effect, effectAttempt,
                 digest("scope"), intent, nonce, observer, EffectObserver.Authority.AUTHORITATIVE,
-                snapshot("private-owner-fixture", "inode", 1, intent, nonce, observer), after, outcome, reason,
+                before, pairedAfter, outcome, reason,
                 true, dispatched);
+    }
+
+    private static String targetIdentity(ActionJournalKey operation) {
+        return digest("target-" + receiptId(operation));
     }
 
     private static EffectObserver.Snapshot snapshot(String owner, String fileIdentity, long capturedAt) {

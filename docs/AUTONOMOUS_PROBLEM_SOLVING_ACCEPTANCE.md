@@ -153,30 +153,19 @@ node --test scripts/agent-eval/autonomous-backend-smoke.test.mjs
 
 该测试只证明协议 fixture 的契约；它不运行任务代码，不证明真实模型、隔离后端或自主修复通过，也不能作为发布资格证据。历史 Docker 命令仅见早期记录，不再提供为可运行步骤。
 
-真实模型运行前设置专用环境：
+### 当前 live 入口状态
 
-| 变量/参数 | 要求 |
-| --- | --- |
-| `MINI_AGENT_EVAL_JAR` | 包含本轮 `sandbox_exec` 的实际可执行 app JAR 绝对路径 |
-| `MINI_AGENT_EVAL_MODEL_BASE_URL` | 显式模型服务地址，不含用户名、密码、查询串或 fragment |
-| `MINI_AGENT_EVAL_MODEL_API_KEY` | 专用测试密钥；仅由操作者设置，不能写进报告或 Git |
-| `MINI_AGENT_EVAL_CONTEXT_TOKENS` | 模型实际上下文容量 |
-| `MINI_AGENT_EVAL_MODEL_MODE` | `live` 或 `fixture`；fixture 永不获得真实模型发布资格 |
-| `MINI_AGENT_EVAL_DOCKER` 或 `--docker` | 运维持有的 Docker CLI 绝对路径 |
-| `MINI_AGENT_EVAL_DOCKER_ENDPOINT` 或 `--docker-endpoint` | 本机 Unix socket 或 Windows named pipe；禁止远程 daemon |
-| `MINI_AGENT_EVAL_SANDBOX_IMAGE` 或 `--image` | 已缓存在该 daemon 的固定摘要镜像 |
-| `--model-identity` | 非秘密 JSON，明确 `providerId`、`modelId`、`configurationRevision` |
+截至 2026-11-30，live 自主验收**不可执行**：当前没有受支持且已接入的生产沙箱 provider。runner 对 `--live --allow-paid` 只生成逐用例 `NOT_RUN` 报告和 `DOCKER_SANDBOX_RETIRED`，退出码为 2；不会启动 backend、读取模型配置或发起模型请求。`releaseEligible` 与 `productionGaCertified` 均保持 `false`。
+
+当前诊断命令仅用于确认上述失败关闭行为：
 
 ```powershell
 node scripts/agent-eval/run-autonomous-acceptance.mjs `
   --live --allow-paid `
-  --model-identity C:/explicit-test-config/model-identity.json `
   --output .verify/autonomous-live
 ```
 
-可用 `--ids syntax-repair,regression-repair` 先定位问题；子集运行不能获得完整发布资格。`--case-timeout-ms` 范围为 30000 至 900000，默认 240000。重启恢复受真实运行租约、扫描间隔和队列影响，需按目标部署设置足够观察窗口；超时应报告失败，不能猜测恢复成功。
-
-专用配置缺失时，runner 在创建 backend 前写出唯一任务列表及 `NOT_RUN`；不读取个人配置寻找替代密钥。退出码：0=当前模式通过，1=验收失败，2=未执行或参数错误。
+当前 parser 只接受 `--live`、`--allow-paid`、`--output`、`--ids` 等本地参数；`--model-identity`、旧 Docker 参数及旧的模型环境变量示例均不属于当前 CLI。不要按历史 Docker 示例配置或把 `NOT_RUN` 解释为验收通过。`--ids syntax-repair,regression-repair` 可缩小诊断报告中的任务范围，但不会运行任务，也不产生发布资格。退出码：0=当前模式通过，1=验收失败，2=未执行或参数错误。
 
 ## 报告与保留策略
 
