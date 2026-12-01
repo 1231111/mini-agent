@@ -384,6 +384,12 @@ agent:
     terminal-retention-days: 3650
     purge-cron: "0 20 3 * * *"
   tools:
+    wasmtime:
+      enabled: ${MINI_AGENT_WASMTIME_ENABLED:false}
+      library: ${MINI_AGENT_WASMTIME_LIBRARY:}
+      library-sha256: ${MINI_AGENT_WASMTIME_LIBRARY_SHA256:}
+      python-module: ${MINI_AGENT_WASI_PYTHON_MODULE:}
+      python-module-sha256: ${MINI_AGENT_WASI_PYTHON_SHA256:}
     local-vm:
       # Requires host-pinned helper/evidence/trust files and durable state;
       # enabling registration does not bypass production readiness.

@@ -8,6 +8,9 @@ import com.miniagent.agent.execution.ActionJournalEntry;
 import com.miniagent.agent.execution.ActionJournalEvent;
 import com.miniagent.agent.execution.ActionJournalKey;
 import com.miniagent.agent.execution.ActionEffectEvidence;
+import com.miniagent.agent.execution.SandboxOperationCorrelation;
+import com.miniagent.agent.execution.SandboxOperationResolution;
+import com.miniagent.agent.sandbox.spi.SandboxExecutionIdentity;
 import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.common.io.AgentDataPaths;
 import com.miniagent.migration.V58__FileTargetClaims;
@@ -612,6 +615,176 @@ public final class DbActionJournal implements ActionJournal {
     public Optional<ActionJournalEntry> latest(ActionJournalKey key) {
         requireLegacyReady();
         return committed.execute(tx -> find(key));
+    }
+
+    @Override
+    public void bindSandboxOperation(SandboxOperationCorrelation correlation) {
+        requireLegacyReady();
+        Objects.requireNonNull(correlation, "correlation");
+        correlation.requireDispatchInvocation();
+        String identityDigest = SandboxOperationCorrelation.identityDigest(correlation.identity());
+        String identityJson;
+        try { identityJson = JSON.writeValueAsString(correlation.identity()); }
+        catch (Exception invalid) { throw new IllegalStateException("SANDBOX_CORRELATION_IDENTITY_ENCODING_FAILED"); }
+        committed.executeWithoutResult(tx -> {
+            correlation.requireDispatchInvocation();
+            List<ActionJournalEntry> rows = jdbc.query("SELECT " + COLUMNS + " FROM agent_action_receipt"
+                            + " WHERE key_digest IN (?,?) ORDER BY key_digest FOR UPDATE",
+                    (row, index) -> readDigestRow(row), correlation.operationReceiptId(), correlation.effectReceiptId());
+            if (rows.size() != 2) throw new IllegalStateException("SANDBOX_CORRELATION_RECEIPT_MISSING");
+            ActionJournalEntry operation = rows.stream().filter(row -> row.receiptId().equals(correlation.operationReceiptId())).findFirst().orElseThrow();
+            ActionJournalEntry effect = rows.stream().filter(row -> row.receiptId().equals(correlation.effectReceiptId())).findFirst().orElseThrow();
+            if (operation.status() != ActionExecutionStatus.RUNNING || effect.status() != ActionExecutionStatus.RUNNING
+                    || !"sandbox_exec".equals(operation.toolName()) || !"sandbox_exec".equals(effect.toolName())
+                    || operation.attempt() != correlation.operationAttempt() || effect.attempt() != correlation.effectAttempt()
+                    || !hashText(correlation.identity().sessionId()).equals(operation.sessionIdHash())
+                    || !hashText(correlation.identity().sessionId()).equals(effect.sessionIdHash())
+                    || !operation.argumentsHash().equals(correlation.operationArgumentsHash())
+                    || !effect.argumentsHash().equals(correlation.effectArgumentsHash()))
+                throw new IllegalStateException("SANDBOX_CORRELATION_ATTEMPT_NOT_RUNNING");
+            List<CorrelationRow> existing = jdbc.query("SELECT operation_digest,operation_attempt,operation_arguments_hash,"
+                            + "effect_digest,effect_attempt,effect_arguments_hash,identity_digest,identity_json,request_digest,"
+                            + "command_sha256,plan_node_digest,resolution_status,resolution_proof_digest,created_ms,updated_ms"
+                            + " FROM agent_sandbox_action_correlation WHERE (operation_digest=? AND operation_attempt=?)"
+                            + " OR (effect_digest=? AND effect_attempt=?) OR identity_digest=? FOR UPDATE",
+                    (row, index) -> readCorrelation(row), correlation.operationReceiptId(), correlation.operationAttempt(),
+                    correlation.effectReceiptId(), correlation.effectAttempt(), identityDigest);
+            if (!existing.isEmpty()) {
+                if (existing.size() != 1 || !existing.get(0).matches(correlation))
+                    throw new IllegalStateException("SANDBOX_CORRELATION_CONFLICT");
+                return;
+            }
+            jdbc.update("INSERT INTO agent_sandbox_action_correlation (operation_digest,operation_attempt,operation_arguments_hash,"
+                            + "effect_digest,effect_attempt,effect_arguments_hash,identity_digest,identity_json,request_digest,"
+                            + "command_sha256,plan_node_digest,resolution_status,resolution_proof_digest,created_ms,updated_ms)"
+                            + " VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)", correlation.operationReceiptId(), correlation.operationAttempt(),
+                    correlation.operationArgumentsHash(), correlation.effectReceiptId(), correlation.effectAttempt(), correlation.effectArgumentsHash(),
+                    identityDigest, identityJson, correlation.requestDigest(), correlation.commandSha256(), correlation.planNodeDigest(),
+                    System.currentTimeMillis(), System.currentTimeMillis());
+        });
+    }
+
+    @Override
+    public Optional<SandboxOperationCorrelation> sandboxOperation(ActionJournalKey effect, int effectAttempt) {
+        return sandboxOperationByReceipt(keyDigest(effect), effectAttempt);
+    }
+
+    @Override
+    public Optional<SandboxOperationCorrelation> sandboxOperationByReceipt(String effectDigest, int effectAttempt) {
+        requireLegacyReady();
+        if (!isSha256(effectDigest) || effectAttempt < 1) throw new IllegalArgumentException("SANDBOX_CORRELATION_LOOKUP_INVALID");
+        return committed.execute(tx -> jdbc.query("SELECT operation_digest,operation_attempt,operation_arguments_hash,"
+                        + "effect_digest,effect_attempt,effect_arguments_hash,identity_digest,identity_json,request_digest,"
+                        + "command_sha256,plan_node_digest,resolution_status,resolution_proof_digest,created_ms,updated_ms"
+                        + " FROM agent_sandbox_action_correlation WHERE effect_digest=? AND effect_attempt=?",
+                (row, index) -> readCorrelation(row), effectDigest, effectAttempt).stream().findFirst().map(row -> {
+                    var correlation = row.correlation(); correlation.requireCurrentScope(); return correlation;
+                }));
+    }
+
+    @Override
+    public void resolveManagedSandboxOutcome(SandboxOperationResolution resolution) {
+        requireLegacyReady(); Objects.requireNonNull(resolution, "resolution"); resolution.requireCurrentScope();
+        SandboxOperationCorrelation correlation = resolution.correlation();
+        committed.executeWithoutResult(tx -> {
+            correlation.requireCurrentScope();
+            List<ActionJournalEntry> rows = jdbc.query("SELECT " + COLUMNS + " FROM agent_action_receipt"
+                            + " WHERE key_digest IN (?,?) ORDER BY key_digest FOR UPDATE",
+                    (row, index) -> readDigestRow(row), correlation.operationReceiptId(), correlation.effectReceiptId());
+            if (rows.size() != 2)
+                throw new IllegalStateException("SANDBOX_CORRELATION_OUTCOME_NOT_UNKNOWN");
+            ActionJournalEntry operation = rows.stream().filter(row -> row.receiptId().equals(correlation.operationReceiptId())).findFirst().orElseThrow();
+            ActionJournalEntry effect = rows.stream().filter(row -> row.receiptId().equals(correlation.effectReceiptId())).findFirst().orElseThrow();
+            List<CorrelationRow> correlations = jdbc.query("SELECT operation_digest,operation_attempt,operation_arguments_hash,"
+                            + "effect_digest,effect_attempt,effect_arguments_hash,identity_digest,identity_json,request_digest,"
+                            + "command_sha256,plan_node_digest,resolution_status,resolution_proof_digest,created_ms,updated_ms"
+                            + " FROM agent_sandbox_action_correlation WHERE operation_digest=? AND operation_attempt=? FOR UPDATE",
+                    (row, index) -> readCorrelation(row), correlation.operationReceiptId(), correlation.operationAttempt());
+            if (correlations.size() != 1 || !correlations.get(0).matches(correlation))
+                throw new IllegalStateException("SANDBOX_CORRELATION_NOT_FOUND");
+            CorrelationRow linked = correlations.get(0);
+            if (operation.attempt() != correlation.operationAttempt() || effect.attempt() != correlation.effectAttempt()
+                    || !operation.argumentsHash().equals(correlation.operationArgumentsHash())
+                    || !effect.argumentsHash().equals(correlation.effectArgumentsHash()))
+                throw new IllegalStateException("SANDBOX_CORRELATION_ATTEMPT_MISMATCH");
+            if (linked.resolutionStatus() != null) {
+                if (linked.resolutionStatus().equals(resolution.status().name()) && Objects.equals(linked.proofDigest(), resolution.proofDigest())
+                        && operation.status() == resolution.status() && effect.status() == resolution.status()
+                        && operation.resultDigest().equals(resolution.proofDigest()) && effect.resultDigest().equals(resolution.proofDigest())) return;
+                throw new IllegalStateException("SANDBOX_CORRELATION_ALREADY_RESOLVED");
+            }
+            if (operation.status() != ActionExecutionStatus.UNKNOWN || effect.status() != ActionExecutionStatus.UNKNOWN)
+                throw new IllegalStateException("SANDBOX_CORRELATION_OUTCOME_NOT_UNKNOWN");
+            if (!retentionEvidence(correlation.operationReceiptId()).isEmpty()
+                    || !retentionEvidence(correlation.effectReceiptId()).isEmpty())
+                throw new IllegalStateException("SANDBOX_CORRELATION_HAS_HOST_FILE_EFFECTS");
+            Integer admissions = jdbc.queryForObject("SELECT COUNT(*) FROM agent_goal_dispatch_admission"
+                            + " WHERE (operation_digest=? AND operation_attempt=?) OR (effect_digest=? AND effect_attempt=?)",
+                    Integer.class, correlation.operationReceiptId(), correlation.operationAttempt(),
+                    correlation.effectReceiptId(), correlation.effectAttempt());
+            if (admissions == null || admissions != 0)
+                throw new IllegalStateException("SANDBOX_GOAL_ADMISSION_RECOVERY_UNAVAILABLE");
+            String error = resolution.status() == ActionExecutionStatus.SUCCEEDED ? "" : ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX;
+            String proofDigest = resolution.proofDigest();
+            long now = System.currentTimeMillis();
+            updateManaged(rowDigest(operation), correlation.operationAttempt(), resolution.status(), error, proofDigest, now);
+            updateManaged(rowDigest(effect), correlation.effectAttempt(), resolution.status(), error, proofDigest, now);
+            appendEvent(correlation.operationReceiptId(), operation.attempt(), now, ActionExecutionStatus.UNKNOWN,
+                    resolution.status(), ActionJournalEvent.Source.MANAGED_SANDBOX_RECONCILE, error, proofDigest);
+            appendEvent(correlation.effectReceiptId(), effect.attempt(), now, ActionExecutionStatus.UNKNOWN,
+                    resolution.status(), ActionJournalEvent.Source.MANAGED_SANDBOX_RECONCILE, error, proofDigest);
+            jdbc.update("UPDATE agent_sandbox_action_correlation SET resolution_status=?,resolution_proof_digest=?,updated_ms=?"
+                            + " WHERE operation_digest=? AND operation_attempt=? AND resolution_status IS NULL", resolution.status().name(), proofDigest, now,
+                    correlation.operationReceiptId(), correlation.operationAttempt());
+        });
+    }
+
+    private void updateManaged(String digest, int attempt, ActionExecutionStatus status, String error, String proof, long now) {
+        if (jdbc.update("UPDATE agent_action_receipt SET execution_status=?,error_code=?,result_digest=?,timestamp_ms=?"
+                        + " WHERE key_digest=? AND attempt=? AND execution_status='UNKNOWN'", status.name(), safeCode(error), safeDigest(proof), now, digest, attempt) != 1)
+            throw new IllegalStateException("SANDBOX_CORRELATION_OUTCOME_CAS_FAILED");
+    }
+
+    private static String rowDigest(ActionJournalEntry entry) { return entry.receiptId(); }
+
+    private ActionJournalEntry readDigestRow(java.sql.ResultSet row) throws java.sql.SQLException {
+        String digest = row.getString("key_digest");
+        return read(reviewKeyFromDigest(digest), row);
+    }
+
+    private static ActionJournalKey reviewKeyFromDigest(String digest) {
+        return new ActionJournalKey("receipt:" + digest, "opaque", "opaque", "opaque");
+    }
+
+    private static CorrelationRow readCorrelation(java.sql.ResultSet row) throws java.sql.SQLException {
+        try {
+            CorrelationRow result = new CorrelationRow(row.getString(1), row.getInt(2), row.getString(3), row.getString(4), row.getInt(5),
+                    row.getString(6), row.getString(7), JSON.readerFor(SandboxExecutionIdentity.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .readValue(row.getString(8)), row.getString(9),
+                    row.getString(10), row.getString(11), row.getString(12), row.getString(13), row.getLong(14), row.getLong(15));
+            if (!SandboxOperationCorrelation.identityDigest(result.identity()).equals(result.identityDigest()))
+                throw new IllegalStateException("SANDBOX_CORRELATION_IDENTITY_DIGEST_MISMATCH");
+            return result;
+        } catch (Exception invalid) { throw new java.sql.SQLException("SANDBOX_CORRELATION_ROW_INVALID", invalid); }
+    }
+
+    private record CorrelationRow(String operationDigest, int operationAttempt, String operationArgumentsHash,
+                                  String effectDigest, int effectAttempt, String effectArgumentsHash, String identityDigest,
+                                  SandboxExecutionIdentity identity, String requestDigest, String commandSha256,
+                                  String planNodeDigest, String resolutionStatus, String proofDigest, long created, long updated) {
+        SandboxOperationCorrelation correlation() {
+            return new SandboxOperationCorrelation(1, operationDigest, operationAttempt, operationArgumentsHash,
+                    effectDigest, effectAttempt, effectArgumentsHash, identity, requestDigest, commandSha256, planNodeDigest);
+        }
+        boolean matches(SandboxOperationCorrelation correlation) {
+            return operationDigest.equals(correlation.operationReceiptId()) && operationAttempt == correlation.operationAttempt()
+                    && operationArgumentsHash.equals(correlation.operationArgumentsHash()) && effectDigest.equals(correlation.effectReceiptId())
+                    && effectAttempt == correlation.effectAttempt() && effectArgumentsHash.equals(correlation.effectArgumentsHash())
+                    && identity.equals(correlation.identity()) && requestDigest.equals(correlation.requestDigest())
+                    && commandSha256.equals(correlation.commandSha256()) && planNodeDigest.equals(correlation.planNodeDigest());
+        }
     }
 
     @Override

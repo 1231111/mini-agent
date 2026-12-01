@@ -18,6 +18,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.nio.charset.StandardCharsets;
+import java.nio.charset.CodingErrorAction;
 
 /**
  * Admission check for side effects in a recovery plan.
@@ -223,20 +225,23 @@ public final class RecoveryExecutionGuard {
     }
 
     /**
-     * The built-in sandbox runs a fresh, offline workspace copy and discards all
-     * changes. It has no host/remote target to reconcile, so a path readback is
-     * inapplicable. Admit only the exact frozen command on the current shell
+     * The WASI sandbox executes explicit inline Python without host mounts or
+     * network capabilities. It has no host/remote target to reconcile, so a path
+     * readback is inapplicable. Admit only the exact frozen command on the current shell or compute
      * verifier. This is dispatch admission, never proof of success: normal live
      * authority and the executor's cleanup/UNKNOWN journal still run, and the
-     * evaluator must verify the signed receipt and current source snapshot.
+     * evaluator must verify the signed receipt and immutable input snapshot.
+     * Optional candidate source may change independently of the frozen harness;
+     * the execution profile must support it and bind both sources in its receipt.
      */
     private static Check offlineSandboxCheck(StateSnapshot snapshot, TaskNode node, ActionSpec action) {
         if (!Objects.equals(snapshot.graph().byId(node.id()), node)
-                || !"shell".equals(node.capability()) || !"shell".equals(action.capability())
+                || !Set.of("shell", "compute").contains(node.capability())
+                || !Objects.equals(node.capability(), action.capability())
                 || node.doneWhen() == null || !node.doneWhen().isCommand()
                 || !Objects.equals(node.doneWhen(), action.acceptance())
                 || node.status() == TaskNodeStatus.SUCCESS || node.status() == TaskNodeStatus.CANCELLED) {
-            return Check.deny("RECOVERY_SANDBOX_SCOPE_INVALID", "离线恢复测试必须属于当前独立 shell 验收节点");
+            return Check.deny("RECOVERY_SANDBOX_SCOPE_INVALID", "离线恢复测试必须属于当前 shell 或 compute 冻结验收节点");
         }
         if (snapshot.graph().nodes().stream().anyMatch(current -> current.status() == TaskNodeStatus.OUTCOME_UNKNOWN
                 || (current.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN
@@ -247,10 +252,38 @@ public final class RecoveryExecutionGuard {
         Object command = action.arguments().get("command");
         if (!(command instanceof String text) || node.doneWhen().criteria().isBlank()
                 || !normalizeCommand(node.doneWhen().criteria()).equals(normalizeCommand(text))
-                || !Set.of("command", "timeout", "description").containsAll(action.arguments().keySet())) {
+                || !Set.of("command", "candidate", "timeout", "description").containsAll(action.arguments().keySet())) {
             return Check.deny("RECOVERY_SANDBOX_COMMAND_MISMATCH", "离线恢复测试只允许当前节点冻结的完整命令与沙箱参数");
         }
+        if (action.arguments().containsKey("candidate")) {
+            Object candidate = action.arguments().get("candidate");
+            if (!(candidate instanceof String source) || source.isBlank() || !boundedCandidate(text, source))
+                return Check.deny("RECOVERY_SANDBOX_CANDIDATE_INVALID", "候选源码必须为非空UTF-8文本，且与冻结验收程序合计不超过64 KiB");
+        }
+        // A recovery graph was admitted based on its declared candidate. The
+        // executor must not substitute a previously failed implementation after
+        // that check (including through a post-hook rewrite). The direct-inline
+        // legacy form is still admitted only when both sides omit candidate.
+        if ("compute".equals(node.capability())) {
+            boolean planned = node.toolArguments().containsKey("candidate");
+            boolean invoked = action.arguments().containsKey("candidate");
+            if (planned != invoked || (planned && (!(node.toolArguments().get("candidate") instanceof String)
+                    || !Objects.equals(node.toolArguments().get("candidate"), action.arguments().get("candidate"))))) {
+                return Check.deny("RECOVERY_SANDBOX_CANDIDATE_MISMATCH", "恢复执行的候选源码必须与已验收恢复图的候选源码逐字一致");
+            }
+        }
         return Check.allow();
+    }
+
+    private static boolean boundedCandidate(String command, String candidate) {
+        try {
+            var encoder = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+            if (command.length() > 65_536 || candidate.length() > 65_536) return false;
+            int commandBytes = encoder.encode(java.nio.CharBuffer.wrap(command)).remaining();
+            int candidateBytes = encoder.encode(java.nio.CharBuffer.wrap(candidate)).remaining();
+            return candidateBytes > 0 && candidateBytes <= 65_536 && commandBytes + candidateBytes <= 65_536;
+        } catch (java.nio.charset.CharacterCodingException invalidUtf8) { return false; }
     }
 
     private static boolean unresolvedUnknownEffect(StateSnapshot snapshot, TaskNode node) {

@@ -267,9 +267,26 @@ public class PlanValidator {
                         PlanValidationReport.ValidationError.Type.CAPABILITY_MISMATCH,
                         n.id(),
                         "未知、空或 general capability: " + n.capability(),
-                        "改成 file_read/file_write/web/code/image/browser/"
+                        "改成 file_read/file_write/web/code/compute/image/browser/"
                                 + "shell/research/deliver/plan，禁止 general"
                 ));
+            }
+
+            if ("compute".equals(cap)) {
+                boolean commandContract = n.doneWhen().isCommand() && n.doneWhen().valid();
+                boolean scopedHint = n.toolHint().isBlank() || "sandbox_exec".equals(n.toolHint());
+                boolean inputOnly = n.toolArguments().keySet().stream()
+                        .allMatch(key -> Set.of("command", "candidate", "timeout", "description").contains(key));
+                Object declaredCommand = n.toolArguments().get("command");
+                boolean matchingCommand = declaredCommand == null
+                        || declaredCommand instanceof String text && text.equals(n.doneWhen().criteria());
+                if (!commandContract || !scopedHint || !inputOnly || !matchingCommand) {
+                    errors.add(new PlanValidationReport.ValidationError(
+                            PlanValidationReport.ValidationError.Type.INVALID_DONE_WHEN, n.id(),
+                            "compute 需要固定 sandbox_exec command_success 契约及内联输入",
+                            "使用完整 Python command 作为 criteria，toolHint 仅 sandbox_exec；参数仅 command/candidate/timeout/description，"
+                                    + "不授予工作区文件或宿主命令能力，项目代码交付保持独立测试门禁"));
+                }
             }
 
             if (structured && persistAcceptance(n.doneWhen())) {
@@ -302,11 +319,12 @@ public class PlanValidator {
             }
 
             // 检查输入产出
-            if (!inputsProducedByDeps(g, n, externalInputs(intent, g))) {
+            List<String> missingInputs = unproducedInputs(g, n, externalInputs(intent, g));
+            if (!missingInputs.isEmpty()) {
                 errors.add(new PlanValidationReport.ValidationError(
                     PlanValidationReport.ValidationError.Type.UNPRODUCED_INPUTS,
                     n.id(),
-                    "节点输入未被前置节点产出: " + n.id(),
+                    "节点输入未被前置节点产出: " + n.id() + "; missingInputs=" + missingInputs,
                     "确保输入由依赖链上的前序节点产出；用户消息/附件须在 intent.inputs 声明为外部输入"
                 ));
             }
@@ -391,6 +409,8 @@ public class PlanValidator {
                     "代码改动计划缺少依赖改动节点的测试步骤",
                     "新增独立 shell 测试节点，doneWhen 使用 command_success 并写明实际测试命令；"
                             + "只接受不会跳过测试或掩盖失败的测试运行器命令及其 sandbox_exec 签名回执，且必须绑定当前源码快照。"
+                            + "当前 WASI 内联 profile 不读取工作区，也不能执行 Java/Node 项目测试；"
+                            + "内联 print/assert 不能替代项目测试，缺少相应可信执行 profile 时保持验收待完成。"
                             + "命令需授权时先等待授权，不得跳过验证"));
         }
     }
@@ -691,6 +711,10 @@ public class PlanValidator {
     }
 
     private static boolean inputsProducedByDeps(TaskGraph g, TaskNode n, Set<String> external) {
+        return unproducedInputs(g, n, external).isEmpty();
+    }
+
+    private static List<String> unproducedInputs(TaskGraph g, TaskNode n, Set<String> external) {
         Set<String> available = new HashSet<>(external);
         Set<String> visited = new HashSet<>();
         java.util.ArrayDeque<String> pending = new java.util.ArrayDeque<>(n.dependsOn());
@@ -702,9 +726,6 @@ public class PlanValidator {
             available.addAll(ancestor.outputs());
             pending.addAll(ancestor.dependsOn());
         }
-        for (String in : n.inputs()) {
-            if (!available.contains(in)) return false;
-        }
-        return true;
+        return n.inputs().stream().filter(in -> !available.contains(in)).distinct().sorted().toList();
     }
 }

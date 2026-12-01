@@ -30,6 +30,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -98,6 +99,12 @@ public class StepEvaluator {
     @Autowired(required = false)
     private ManagedSandboxValidationVerifier managedSandboxValidationVerifier;
     @Autowired(required = false)
+    private com.miniagent.agent.execution.ActionJournal actionJournal;
+    @Autowired(required = false)
+    private com.miniagent.agent.sandbox.managed.ManagedSandboxExecutionCoordinator sandboxCoordinator;
+    @Autowired(required = false)
+    private com.miniagent.agent.sandbox.managed.ManagedSandboxRequestFactory sandboxRequestFactory;
+    @Autowired(required = false)
     private ModelCallControl modelCallControl;
 
     /** PlannerProperties remains in the constructor for compatibility with existing callers. */
@@ -127,14 +134,20 @@ public class StepEvaluator {
 
     public EvalResult evaluate(TaskNode node, ToolResult structuredResult, String evidence,
                                List<CommandReceipt> commandReceipts) {
+        return evaluate(node, structuredResult, evidence, commandReceipts, null);
+    }
+
+    /** Snapshot is runtime-owned: it binds user-input provenance to the same task and plan. */
+    EvalResult evaluate(TaskNode node, ToolResult structuredResult, String evidence,
+                        List<CommandReceipt> commandReceipts, StateSnapshot snapshot) {
         if (structuredResult == null) {
-            return evaluate(node, "", evidence, false, null, commandReceipts);
+            return evaluate(node, "", evidence, false, snapshot, commandReceipts);
         }
         if (!structuredResult.isSuccess()) {
             return reject("tool error: " + abbreviate(
                     StringUtils.defaultIfBlank(structuredResult.message(), structuredResult.legacyText()), 400));
         }
-        return evaluate(node, structuredResult.legacyText(), evidence, true, null,
+        return evaluate(node, structuredResult.legacyText(), evidence, true, snapshot,
                 commandReceipts);
     }
 
@@ -219,6 +232,19 @@ public class StepEvaluator {
         }
         if (!structural.ok() || dw.semanticChecks().isEmpty()) return structural;
         String semanticEvidence = ev;
+        CommandReceipt managedCommand = null;
+        if (dw.isCommand()) {
+            CommandReceipt receipt = matchingCommandReceipt(commandReceipts, dw.criteria());
+            if (receipt != null && "sandbox_exec".equals(receipt.toolName())) {
+                // The command/receipt pair comes from the runtime, not the model's
+                // evidence claim. checkCommandEvidence above already verified its
+                // managed proof against the current execution and frozen command.
+                semanticEvidence = managedCommandSemanticEvidence(node, receipt, acceptedSnapshot);
+                if (semanticEvidence == null) return EvalResult.feedback(AcceptanceFeedback.unavailable(
+                        dw.criteria(), "沙箱命令的完整输出或输入回执无法与已验证凭据核对，尚不能进行语义验收"));
+                managedCommand = receipt;
+            }
+        }
         if (dw.isFile()) {
             semanticEvidence = fileContentForSemanticCheck(dw.path(), artifactHash);
             if (semanticEvidence == null) return reject("文件结构验收通过，但内容尚未验证：无法读取完整文本；请提供独立验证节点");
@@ -227,22 +253,90 @@ public class StepEvaluator {
                 if (semanticEvidence == null) return reject("文件与来源证据无法组成可信验收材料");
             }
         }
-        // Only stable file content is reusable. Browser/desktop/command and other external state
-        // still run their original semantic checks. Structural checks above always execute.
-        SemanticAcceptanceReceipts.Proof proof = fileAcceptanceProof(node, semanticEvidence);
+        // Reuse a command verdict only after reconstructing the same complete,
+        // revalidated managed evidence in the same execution and plan. The
+        // terminal CAS persists this proof alongside node success.
+        SemanticAcceptanceReceipts.Proof proof = managedCommand == null
+                ? fileAcceptanceProof(node, semanticEvidence)
+                : commandAcceptanceProof(acceptedSnapshot, node, managedCommand, semanticEvidence);
         if (SemanticAcceptanceReceipts.matches(acceptedSnapshot, node, proof)) {
-            return stableFileProof(node, semanticEvidence, artifactHash, proof) ? EvalResult.pass()
-                    : reject("复用语义验收期间文件或评判模型发生变化，请重新验证");
+            boolean stable = managedCommand == null ? stableFileProof(node, semanticEvidence, artifactHash, proof)
+                    : stableCommandProof(acceptedSnapshot, node, managedCommand, semanticEvidence, proof);
+            return stable ? new EvalResult(true, "", proof)
+                    : reject("复用语义验收期间输入、回执或评判模型发生变化，请重新验证");
         }
-        for (String criterion : dw.semanticChecks()) {
+        // A command's output and its complete frozen checks describe one
+        // acceptance decision. Review their conjunction once per acceptance
+        // pass, rather than spending a separate model call for each item.
+        // A graph final without a matching durable proof enters this path too.
+        List<String> reviewCriteria = dw.isCommand()
+                ? List.of(commandSemanticCriterion(dw)) : dw.semanticChecks();
+        for (String criterion : reviewCriteria) {
             EvalResult checked = judge(node, criterion, semanticEvidence);
             if (!checked.ok()) return checked;
         }
-        if (proof != null && !stableFileProof(node, semanticEvidence, artifactHash, proof)) {
+        if (proof != null && !(managedCommand == null
+                ? stableFileProof(node, semanticEvidence, artifactHash, proof)
+                : stableCommandProof(acceptedSnapshot, node, managedCommand, semanticEvidence, proof))) {
             // A changing file/model cannot produce a reusable verdict, or certify stale file content.
-            return reject("语义验收期间文件或评判模型发生变化，请重新验证");
+            return reject("语义验收期间输入、回执、文件或评判模型发生变化，请重新验证");
         }
         return new EvalResult(true, "", proof);
+    }
+
+    private SemanticAcceptanceReceipts.Proof commandAcceptanceProof(StateSnapshot snapshot, TaskNode node,
+                                                                   CommandReceipt receipt, String evidence) {
+        if (snapshot == null || snapshot.graph() == null || snapshot.planVersion() < 1
+                || snapshot.sessionId() == null || snapshot.sessionId().isBlank()
+                || snapshot.executionId() == null || snapshot.executionId().isBlank()
+                || node == null || !node.equals(snapshot.graph().byId(node.id()))
+                || node.status() == TaskNodeStatus.OUTCOME_UNKNOWN || node.status() == TaskNodeStatus.CANCELLED
+                || node.toolStatus() == ToolStatus.UNKNOWN && node.status() != TaskNodeStatus.RUNNING
+                || receipt == null || receipt.result() == null || !receipt.result().isSuccess()
+                || !"sandbox_exec".equals(receipt.toolName()) || llmJudge == null) return null;
+        try {
+            ManagedSandboxProofRef reference = receipt.sandboxProof();
+            if (reference == null && receipt.result().sandboxCompletion() != null)
+                reference = ManagedSandboxProofRef.from(receipt.result().sandboxCompletion());
+            if (reference == null || reference.outcome() != ManagedSandboxProofRef.Outcome.SUCCESS
+                    || !SandboxValidationContext.matches(reference.identity())) return null;
+            var identity = reference.identity();
+            if (!SandboxValidationContext.executionId(identity.tenantId(), Long.valueOf(identity.ownerId()),
+                    identity.sessionId(), snapshot.executionId()).equals(identity.executionId())) return null;
+            String judgeIdentity = llmJudge.acceptanceIdentity();
+            if (judgeIdentity == null || judgeIdentity.isBlank()) return null;
+            // A separate domain prevents file-path proofs from authorizing a
+            // command. Include the whole proof selector and declared inputs so
+            // changing code, provider authority or input identity invalidates reuse.
+            String namespace = PlannerStateJson.MAPPER.writer()
+                    .with(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValueAsString(Map.of("domain", "managed-command-semantic-v1",
+                            "sessionId", snapshot.sessionId(), "executionId", snapshot.executionId(),
+                            "planVersion", snapshot.planVersion(), "request", reference,
+                            "declaredArguments", node.toolArguments()));
+            return SemanticAcceptanceReceipts.proof(node, evidence, namespace, judgeIdentity);
+        } catch (Exception unavailable) {
+            com.miniagent.agent.core.ModelCallControl.rethrowIfStopped(unavailable);
+            return null;
+        }
+    }
+
+    private boolean stableCommandProof(StateSnapshot snapshot, TaskNode node, CommandReceipt receipt,
+                                       String evidence, SemanticAcceptanceReceipts.Proof proof) {
+        if (!checkCommandEvidence(List.of(receipt), node.doneWhen().criteria()).ok()) return false;
+        String currentEvidence = managedCommandSemanticEvidence(node, receipt, snapshot);
+        return evidence.equals(currentEvidence)
+                && proof.equals(commandAcceptanceProof(snapshot, node, receipt, currentEvidence));
+    }
+
+    /** Preserve a single criterion verbatim; multiple command checks remain an ordered conjunction. */
+    private static String commandSemanticCriterion(DoneWhen done) {
+        List<String> checks = done.checks();
+        if (checks.size() == 1) return checks.getFirst();
+        return "以下 JSON 数组是同一冻结验收契约的全部语义条件，必须按原顺序逐项核验。"
+                + "只有每一项都被完整证据证明满足，才允许 PASS；任一项未满足、证据不足或无法核验，均不得 PASS。"
+                + "不得删减、改写、忽略、合并或新增条件；FAIL 必须指出具体未满足项及缺少的事实。\n"
+                + PlannerStateJson.MAPPER.valueToTree(checks).toString();
     }
 
     private boolean stableFileProof(TaskNode node, String evidence, String artifactHash,
@@ -633,6 +727,149 @@ public class StepEvaluator {
     private static String commandArgument(String arguments) {
         JsonNode root = jsonObject(arguments);
         return root == null ? "" : root.path("command").asText("");
+    }
+
+    /**
+     * Construct evidence only after the managed verifier accepts the same receipt.
+     * Never promote the model's todo submission to an observation; refuse partial,
+     * oversized, or digest-mismatched output instead of guessing its contents.
+     */
+    private String managedCommandSemanticEvidence(TaskNode node, CommandReceipt receipt, StateSnapshot snapshot) {
+        if (node == null || node.doneWhen() == null || !node.doneWhen().isCommand()
+                || receipt == null || receipt.result() == null || receipt.arguments() == null) return null;
+        try {
+            ManagedSandboxProofRef proof = receipt.sandboxProof();
+            if (proof == null && receipt.result().sandboxCompletion() != null)
+                proof = ManagedSandboxProofRef.from(receipt.result().sandboxCompletion());
+            if (proof == null || proof.outcome() != ManagedSandboxProofRef.Outcome.SUCCESS) return null;
+            var json = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+            JsonNode args = json.readTree(receipt.arguments());
+            JsonNode output = json.readTree(receipt.result().legacyText());
+            String expected = node.doneWhen().criteria();
+            if (args == null || !args.isObject() || !args.path("command").isTextual()
+                    || expected.isBlank() || !expected.equals(args.path("command").textValue())
+                    || output == null || !output.isObject() || !output.path("success").isBoolean()
+                    || !output.path("success").booleanValue() || !output.path("exit_code").isIntegralNumber()
+                    || output.path("exit_code").intValue() != 0 || !output.path("output").isTextual()
+                    || !output.path("output_truncated").isBoolean() || output.path("output_truncated").booleanValue()
+                    || !"CONFIRMED".equals(output.path("cleanup").asText())
+                    || !proof.inputSha256().equals(output.path("source_snapshot_sha256").asText())
+                    || !proof.outputSha256().equals(output.path("output_sha256").asText())) return null;
+            byte[] bytes = output.path("output").textValue().getBytes(StandardCharsets.UTF_8);
+            if (!output.path("output_bytes").isIntegralNumber() || output.path("output_bytes").longValue() != bytes.length
+                    || !proof.outputSha256().equals(HexFormat.of().formatHex(
+                            MessageDigest.getInstance("SHA-256").digest(bytes)))) return null;
+            var observation = new LinkedHashMap<String, Object>();
+            observation.put("toolName", "sandbox_exec");
+            // The durable verifier above checks the command bytes against the
+            // signed sandbox input. It does not independently compare a live
+            // caller's optional candidate string; do not present that text as
+            // verified evidence. The command alone is retained at graph final.
+            observation.put("arguments", json.writeValueAsString(Map.of("command", expected)));
+            observation.put("status", "SUCCESS");
+            observation.put("receipt", receipt.result().legacyText());
+            observation.put("sequence", 0);
+            observation.put("batch", 0);
+            observation.put("callMessageIndex", 0);
+            observation.put("resultMessageIndex", 1);
+            observation.put("success", true);
+            observation.put("truncated", false);
+            var envelope = new LinkedHashMap<String, Object>();
+            envelope.put("schemaVersion", 1);
+            envelope.put("kind", "EXECUTION_EVIDENCE");
+            envelope.put("claims", "");
+            // This is the accepted plan's criterion, not a claim that the
+            // criterion came directly from the user's original request.
+            boolean userBaseline = matchesExplicitUserCommand(snapshot, node, proof);
+            envelope.put("commandContract", Map.of(
+                    "baselineSource", "ACCEPTED_PLAN_COMMAND_SUCCESS",
+                    "baselineCommand", expected,
+                    "verifiedCommand", expected,
+                    "comparison", "EXACT_BYTES",
+                    "verification", "MANAGED_SANDBOX_PROOF",
+                    "userInputProvenance", userBaseline ? "USER_MESSAGE_CODE_BLOCK" : "NOT_ESTABLISHED_BY_THIS_EVIDENCE"));
+            if (userBaseline) {
+                Map<String, Object> requestLabel = ExplicitSandboxInput.requestLabel(snapshot);
+                if (!requestLabel.isEmpty()) envelope.put("userRequestMetadata", requestLabel);
+            }
+            Map<String, Object> recoveryProcess = ManagedSandboxRecoveryEvidence.verified(snapshot, node, receipt,
+                    actionJournal, sandboxCoordinator, sandboxRequestFactory, managedSandboxValidationVerifier);
+            List<?> observations = List.of(observation);
+            if (recoveryProcess != null) {
+                envelope.put("recoveryProcess", recoveryProcess);
+                envelope.put("verifiedRecoveryInvocations", recoveryProcess.get("invocationObservations"));
+                Object recovered = recoveryProcess.get("invocationObservations");
+                if (!(recovered instanceof List<?> verified) || verified.size() != 2) return null;
+                observations = verified;
+                envelope.put("observationBasis", "VERIFIED_OPERATION_AND_EFFECT_JOURNAL_ORDER");
+            } else {
+                envelope.put("observationBasis", "CURRENT_TURN_PAIRED_ACTION_MESSAGES");
+            }
+            envelope.put("observations", observations);
+            envelope.put("callCount", observations.size());
+            envelope.put("pairedCount", observations.size());
+            envelope.put("unpairedCallCount", 0);
+            envelope.put("unpairedResultCount", 0);
+            envelope.put("omittedObservationCount", 0);
+            envelope.put("complete", true);
+            String encoded = json.writeValueAsString(envelope);
+            return encoded.length() <= LlmJudgeTodoValidator.MAX_EVIDENCE_CHARS
+                    && encoded.getBytes(StandardCharsets.UTF_8).length <= LlmJudgeTodoValidator.MAX_EVIDENCE_CHARS
+                    ? encoded : null;
+        } catch (Exception malformed) {
+            return null;
+        }
+    }
+
+    /** The planner owns this metadata; never infer user provenance from a model criterion or a matching command alone. */
+    static boolean matchesExplicitUserCommand(StateSnapshot snapshot, TaskNode node, ManagedSandboxProofRef proof) {
+        if (snapshot == null || node == null || proof == null || snapshot.graph() == null
+                || snapshot.executionId() == null || snapshot.executionId().isBlank()
+                || !node.equals(snapshot.graph().byId(node.id())) || !"compute".equals(node.capability())) return false;
+        try {
+            var identity = proof.identity();
+            if (!SandboxValidationContext.matches(identity)
+                    || !SandboxValidationContext.executionId(identity.tenantId(),
+                            Long.valueOf(identity.ownerId()), identity.sessionId(), snapshot.executionId())
+                            .equals(identity.executionId())) return false;
+            Object raw = snapshot.execution().get(ExplicitSandboxInput.STATE_KEY);
+            if (!(raw instanceof Map<?, ?> input) || !Objects.equals(input.get("schemaVersion"), 1)
+                    || !Objects.equals(input.get("planVersion"), 1)
+                    || !(input.get("nodeId") instanceof String initialNode) || initialNode.isBlank()
+                    || !(input.get("command") instanceof String command) || command.isBlank()
+                    || !(input.get("candidate") instanceof String initialCandidate) || initialCandidate.isBlank()
+                    || !command.equals(node.doneWhen().criteria())) return false;
+            if (snapshot.planVersion() == 1) return initialNode.equals(node.id())
+                    && command.equals(node.toolArguments().get("command"))
+                    && initialCandidate.equals(node.toolArguments().get("candidate"));
+            Object guards = snapshot.execution().get(RecoveryExecutionGuard.STATE_KEY);
+            if (!(guards instanceof Map<?, ?> map)
+                    || !(map.get(snapshot.planVersion() + ":" + node.id()) instanceof Map<?, ?> guard)
+                    || !snapshot.executionId().equals(guard.get("executionId"))
+                    || !(guard.get("targetPlanVersion") instanceof Number targetVersion)
+                    || targetVersion.longValue() != snapshot.planVersion()
+                    || !(guard.get("sourcePlanVersion") instanceof Number sourceVersion)
+                    || sourceVersion.longValue() < 1 || sourceVersion.longValue() + 1 != targetVersion.longValue()
+                    || !(guard.get("sourceNodeIds") instanceof List<?> sourceIds)
+                    || sourceIds.isEmpty() || sourceIds.size() > 8 || !sourceIds.contains(initialNode)
+                    || sourceIds.stream().anyMatch(id -> !(id instanceof String text) || text.isBlank())
+                    || new java.util.HashSet<>(sourceIds).size() != sourceIds.size()
+                    || !(guard.get("sourceEffects") instanceof List<?> effects)
+                    || effects.size() != sourceIds.size()) return false;
+            var effectNodeIds = new java.util.HashSet<String>();
+            for (Object effect : effects) {
+                if (!(effect instanceof Map<?, ?> source) || !(source.get("nodeId") instanceof String sourceNode)
+                        || !sourceIds.contains(sourceNode) || !effectNodeIds.add(sourceNode)
+                        || !"sandbox_exec".equals(source.get("tool"))
+                        || !("FAILED".equals(source.get("status")) || "SUCCESS".equals(source.get("status")))) return false;
+            }
+            if (!effectNodeIds.equals(new java.util.HashSet<>(sourceIds))) return false;
+            return snapshot.graph().nodes().stream().filter(other -> other != null
+                    && "compute".equals(other.capability()) && other.doneWhen() != null
+                    && other.doneWhen().isCommand() && command.equals(other.doneWhen().criteria())).count() == 1;
+        } catch (RuntimeException invalid) { return false; }
     }
 
     private static String normalizeCommand(String command) {

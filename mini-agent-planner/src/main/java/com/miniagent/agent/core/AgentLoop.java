@@ -623,6 +623,7 @@ public class AgentLoop {
         ToolErrorCode lastErrorCode = ToolErrorCode.NONE;
         ToolResult lastToolResult;
         ToolResult lastActionResult;
+        ToolResult dagManagedSandboxFailure;
         final List<ToolObservationProjector.Observation> pendingObservations = new ArrayList<>();
         UserMessage latestObservation;
         ToolVisionModelResolver.Models visionModels;
@@ -2002,6 +2003,16 @@ public class AgentLoop {
                     log.info("等待用户回答问题");
                     state.loopEndReason = USER_QUESTION;
                     return finish(state.userQuestionText, state, messages);
+                }
+                if (state.dagManagedSandboxFailure != null) {
+                    // A verified isolated execution failure belongs to the planner's recovery
+                    // state machine. Do not let another ReAct iteration repair its candidate
+                    // in-place while the persisted graph still describes the failed plan.
+                    state.lastToolResult = state.dagManagedSandboxFailure;
+                    state.lastActionResult = state.dagManagedSandboxFailure;
+                    state.lastErrorCode = state.dagManagedSandboxFailure.errorCode();
+                    state.loopEndReason = RunStatus.FAILURE.name();
+                    return finish(state.dagManagedSandboxFailure.rawText(), state, messages);
                 }
                 String policyStopReason = LoopTurnContext.current().stopReason();
                 if (StringUtils.isNotBlank(policyStopReason)) {
@@ -3533,6 +3544,7 @@ public class AgentLoop {
                                    ExecutionTurnContext.ActionBinding binding, ToolResult structuredResult,
                                    long durationMs, String visibleResult) {
         ToolResult actual = structuredResult == null ? ToolResult.fromLegacy(result) : structuredResult;
+        if (dagManagedSandboxFailure(name, binding, actual)) state.dagManagedSandboxFailure = actual;
         state.noteToolFinished(name, args, actual,
                 toolRegistry == null ? Set.of() : toolRegistry.getToolNames());
         String progressStop = LoopTurnContext.current().observeToolOutcome(
@@ -3542,6 +3554,24 @@ public class AgentLoop {
             traceRecorder.recordToolResult(
                     currentSessionId.get(), state.currentTurn, name, actual, Math.max(0L, durationMs));
         notifyToolExecution(state, name, result, binding, actual);
+    }
+
+    /** Text/legacy failures and direct execution cannot activate DAG recovery. */
+    private static boolean dagManagedSandboxFailure(String tool, ExecutionTurnContext.ActionBinding binding,
+                                                     ToolResult result) {
+        var execution = ExecutionTurnContext.current();
+        if (!"sandbox_exec".equals(tool) || binding == null || execution == null
+                || !execution.bindsNode(binding.nodeId()) || result == null
+                || result.status() != ToolStatus.FAILED || result.sandboxFailure() == null) return false;
+        try (var ignored = com.miniagent.agent.sandbox.managed.SandboxValidationContext.bind(execution.executionId())) {
+            var failure = result.sandboxFailure();
+            var receipt = failure.receipt();
+            return failure.request() != null && receipt != null
+                    && receipt.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.FAILED
+                    && receipt.cleanupState() == com.miniagent.agent.sandbox.spi.SandboxCleanupState.CONFIRMED
+                    && receipt.exitCode() != null && receipt.exitCode() != 0
+                    && com.miniagent.agent.sandbox.managed.SandboxValidationContext.matches(failure.request().identity());
+        }
     }
 
     /**
@@ -3814,8 +3844,8 @@ public class AgentLoop {
             messages.add(new SystemMessage(
                     "【代码验证门禁】本任务的代码尚无改动之后真实成功的测试回执，不能结束或宣称完成。"
                             + "代码测试只能用 sandbox_exec 实际运行；host exec_command 回执不能作为代码测试证明。沙箱不可用时保持未完成并说明原因。失败时先读取错误、修复后再运行。"
-                            + "独立 HTML/JS 产物没有项目测试框架时，请将自检写成 test_*.test.js 并用 Node 内置测试运行器执行：node --test test_*.test.js。"
-                            + "单独运行 node check.js / node test.js 不会生成可信测试回执。"
+                            + "当前 WASI Python 沙箱只执行显式传入的 Python 源码，不挂载工作区，也不提供 shell、Node 或 Java 项目测试。"
+                            + "项目测试必须使用支持对应测试运行器并绑定工作区快照的受信执行后端；当前后端不支持时应报告能力缺口并保持未验收。"
                             + "沙箱回执必须通过签名、当前任务身份和当前源码快照校验，且退出码为 0；不得用 evidence 文本代替。"));
             return null;
         }

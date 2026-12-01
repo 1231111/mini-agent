@@ -29,11 +29,14 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final Path journalFile;
     private final Map<ActionJournalKey, ActionJournalEntry> latest = new ConcurrentHashMap<>();
+    private final Map<String, SandboxOperationCorrelation> sandboxCorrelations = new ConcurrentHashMap<>();
+    private final Path correlationFile;
     private FileChannel lockChannel;
     private FileLock processLock;
 
     public FileActionJournal(AgentDataPaths dataPaths) {
         this.journalFile = dataPaths.root().resolve("executor").resolve("action-journal.jsonl");
+        this.correlationFile = dataPaths.root().resolve("executor").resolve("sandbox-correlations.jsonl");
     }
 
     @PostConstruct
@@ -45,13 +48,49 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             processLock = lockChannel.tryLock();
             if (processLock == null) throw new IllegalStateException("ACTION_JOURNAL_ALREADY_OPEN");
+            if (Files.exists(correlationFile)) {
+                for (String line : Files.readAllLines(correlationFile, StandardCharsets.UTF_8)) {
+                    if (!line.isBlank()) {
+                        SandboxOperationCorrelation correlation = JSON.readValue(line, SandboxOperationCorrelation.class);
+                        String key = correlation.effectReceiptId() + ":" + correlation.effectAttempt();
+                        SandboxOperationCorrelation previous = sandboxCorrelations.putIfAbsent(key, correlation);
+                        if (previous != null && !previous.equals(correlation))
+                            throw new IllegalStateException("SANDBOX_CORRELATION_CONFLICT");
+                    }
+                }
+            }
             if (Files.exists(journalFile)) {
                 for (String line : Files.readAllLines(journalFile, StandardCharsets.UTF_8)) {
                     if (line.isBlank()) {
                         continue;
                     }
-                    ActionJournalEntry entry = JSON.readValue(line, ActionJournalEntry.class);
-                    latest.put(entry.key(), entry);
+                    var tree = JSON.readTree(line);
+                    if (tree.has("sandboxSettlementVersion")) {
+                        SandboxSettlement settlement = JSON.treeToValue(tree, SandboxSettlement.class);
+                        var operation = latest.get(settlement.operation().key());
+                        var effect = latest.get(settlement.effect().key());
+                        var correlation = settlement.correlation();
+                        if (settlement.sandboxSettlementVersion() != 1 || correlation == null
+                                || !correlation.equals(sandboxCorrelations.get(correlation.effectReceiptId() + ":" + correlation.effectAttempt()))
+                                || operation == null || effect == null
+                                || operation.status() != ActionExecutionStatus.UNKNOWN || effect.status() != ActionExecutionStatus.UNKNOWN
+                                || operation.attempt() != correlation.operationAttempt() || effect.attempt() != correlation.effectAttempt()
+                                || !SandboxOperationCorrelation.receiptId(operation.key()).equals(correlation.operationReceiptId())
+                                || !SandboxOperationCorrelation.receiptId(effect.key()).equals(correlation.effectReceiptId())
+                                || !sameSettlementAttempt(operation, settlement.operation(), correlation.operationArgumentsHash())
+                                || !sameSettlementAttempt(effect, settlement.effect(), correlation.effectArgumentsHash())
+                                || settlement.operation().status() != settlement.effect().status()
+                                || !(settlement.operation().status() == ActionExecutionStatus.SUCCEEDED
+                                    || settlement.operation().status() == ActionExecutionStatus.FAILED)
+                                || !settlement.operation().resultDigest().matches("[a-f0-9]{64}")
+                                || !settlement.operation().resultDigest().equals(settlement.effect().resultDigest()))
+                            throw new IllegalStateException("SANDBOX_SETTLEMENT_VERSION_INVALID");
+                        latest.put(settlement.operation().key(), settlement.operation());
+                        latest.put(settlement.effect().key(), settlement.effect());
+                    } else {
+                        ActionJournalEntry entry = JSON.treeToValue(tree, ActionJournalEntry.class);
+                        latest.put(entry.key(), entry);
+                    }
                 }
             }
             for (ActionJournalEntry entry : latest.values().stream()
@@ -134,6 +173,102 @@ public class FileActionJournal implements ActionJournal, AutoCloseable {
     }
 
     @Override public Optional<ActionJournalEntry> latest(ActionJournalKey key) { return Optional.ofNullable(latest.get(key)); }
+
+    @Override public synchronized void bindSandboxOperation(SandboxOperationCorrelation correlation) {
+        requireOpen(); correlation.requireDispatchInvocation();
+        ActionJournalEntry operation = latest.values().stream().filter(entry ->
+                SandboxOperationCorrelation.receiptId(entry.key()).equals(correlation.operationReceiptId())
+                        && entry.attempt() == correlation.operationAttempt()).findFirst().orElseThrow(
+                        () -> new IllegalStateException("SANDBOX_CORRELATION_OPERATION_MISSING"));
+        ActionJournalEntry effect = latest.values().stream().filter(entry ->
+                SandboxOperationCorrelation.receiptId(entry.key()).equals(correlation.effectReceiptId())
+                        && entry.attempt() == correlation.effectAttempt()).findFirst().orElseThrow(
+                        () -> new IllegalStateException("SANDBOX_CORRELATION_EFFECT_MISSING"));
+        if (operation.status() != ActionExecutionStatus.RUNNING || effect.status() != ActionExecutionStatus.RUNNING
+                || !"sandbox_exec".equals(operation.toolName()) || !"sandbox_exec".equals(effect.toolName())
+                || !operation.argumentsHash().equals(correlation.operationArgumentsHash())
+                || !effect.argumentsHash().equals(correlation.effectArgumentsHash())
+                || !com.miniagent.agent.sandbox.managed.SandboxValidationContext.actionId(operation.key().sessionId(),
+                operation.key().planVersion(), operation.key().nodeId(), operation.key().idempotencyKey(),
+                operation.attempt()).equals(correlation.identity().idempotencyKey()))
+            throw new IllegalStateException("SANDBOX_CORRELATION_ATTEMPT_NOT_RUNNING");
+        String key = correlation.effectReceiptId() + ":" + correlation.effectAttempt();
+        SandboxOperationCorrelation previous = sandboxCorrelations.get(key);
+        if (previous != null && !previous.equals(correlation)) throw new IllegalStateException("SANDBOX_CORRELATION_CONFLICT");
+        if (sandboxCorrelations.values().stream().anyMatch(old -> !old.equals(correlation)
+                && (old.operationReceiptId().equals(correlation.operationReceiptId())
+                    && old.operationAttempt() == correlation.operationAttempt()
+                    || old.identity().equals(correlation.identity()))))
+            throw new IllegalStateException("SANDBOX_CORRELATION_CONFLICT");
+        if (previous == null) {
+            try {
+                Files.createDirectories(correlationFile.getParent());
+                durableLine(correlationFile, correlation);
+                sandboxCorrelations.put(key, correlation);
+            } catch (Exception failure) { throw new IllegalStateException("SANDBOX_CORRELATION_PERSISTENCE_FAILED"); }
+        }
+    }
+
+    @Override public Optional<SandboxOperationCorrelation> sandboxOperation(ActionJournalKey effect, int effectAttempt) {
+        return sandboxOperationByReceipt(SandboxOperationCorrelation.receiptId(effect), effectAttempt);
+    }
+
+    @Override public Optional<SandboxOperationCorrelation> sandboxOperationByReceipt(String effectReceiptId, int effectAttempt) {
+        requireOpen();
+        if (effectReceiptId == null || !effectReceiptId.matches("[a-f0-9]{64}") || effectAttempt < 1)
+            throw new IllegalArgumentException("SANDBOX_CORRELATION_LOOKUP_INVALID");
+        var correlation = sandboxCorrelations.get(effectReceiptId + ":" + effectAttempt);
+        if (correlation != null) correlation.requireCurrentScope();
+        return Optional.ofNullable(correlation);
+    }
+
+    @Override public synchronized void resolveManagedSandboxOutcome(SandboxOperationResolution resolution) {
+        requireOpen(); resolution.requireCurrentScope();
+        SandboxOperationCorrelation correlation = resolution.correlation();
+        SandboxOperationCorrelation persisted = sandboxCorrelations.get(correlation.effectReceiptId() + ":" + correlation.effectAttempt());
+        if (persisted == null || !persisted.equals(correlation)) throw new IllegalStateException("SANDBOX_CORRELATION_NOT_FOUND");
+        ActionJournalEntry operation = latest.values().stream().filter(entry ->
+                SandboxOperationCorrelation.receiptId(entry.key()).equals(correlation.operationReceiptId())
+                        && entry.attempt() == correlation.operationAttempt()).findFirst().orElseThrow();
+        ActionJournalEntry effect = latest.values().stream().filter(entry ->
+                SandboxOperationCorrelation.receiptId(entry.key()).equals(correlation.effectReceiptId())
+                        && entry.attempt() == correlation.effectAttempt()).findFirst().orElseThrow();
+        String digest = resolution.proofDigest();
+        if (operation.status() == resolution.status() && effect.status() == resolution.status()
+                && operation.resultDigest().equals(digest) && effect.resultDigest().equals(digest)) return;
+        if (operation.status() != ActionExecutionStatus.UNKNOWN || effect.status() != ActionExecutionStatus.UNKNOWN)
+            throw new IllegalStateException("SANDBOX_CORRELATION_OUTCOME_NOT_UNKNOWN");
+        String error = resolution.status() == ActionExecutionStatus.SUCCEEDED ? "" : EFFECT_RETRY_VERIFIED_SANDBOX;
+        var operationTerminal = new ActionJournalEntry(operation.key(), operation.toolName(), operation.argumentsHash(),
+                resolution.status(), operation.attempt(), System.currentTimeMillis(), error, "", digest);
+        var effectTerminal = new ActionJournalEntry(effect.key(), effect.toolName(), effect.argumentsHash(),
+                resolution.status(), effect.attempt(), System.currentTimeMillis(), error, "", digest);
+        try {
+            durableLine(journalFile, new SandboxSettlement(1, correlation, operationTerminal, effectTerminal));
+            latest.put(operation.key(), operationTerminal); latest.put(effect.key(), effectTerminal);
+        } catch (Exception failure) { throw new IllegalStateException("SANDBOX_SETTLEMENT_PERSISTENCE_FAILED"); }
+    }
+
+    private record SandboxSettlement(int sandboxSettlementVersion, SandboxOperationCorrelation correlation,
+                                      ActionJournalEntry operation, ActionJournalEntry effect) { }
+
+    private static boolean sameSettlementAttempt(ActionJournalEntry previous, ActionJournalEntry terminal, String argumentsHash) {
+        return previous.key().equals(terminal.key()) && previous.attempt() == terminal.attempt()
+                && "sandbox_exec".equals(previous.toolName()) && "sandbox_exec".equals(terminal.toolName())
+                && previous.argumentsHash().equals(argumentsHash) && terminal.argumentsHash().equals(argumentsHash);
+    }
+
+    private static void durableLine(Path file, Object value) throws Exception {
+        byte[] bytes = (JSON.writeValueAsString(value) + System.lineSeparator()).getBytes(StandardCharsets.UTF_8);
+        try (FileChannel output = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.APPEND)) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                if (output.write(buffer) <= 0) throw new IllegalStateException("ACTION_JOURNAL_WRITE_NO_PROGRESS");
+            }
+            output.force(true);
+        }
+    }
     @Override public List<ActionJournalEntry> unresolved() {
         return latest.values().stream().filter(FileActionJournal::isUnresolved)
                 .sorted(Comparator.comparingLong(ActionJournalEntry::timestampEpochMillis)).toList();

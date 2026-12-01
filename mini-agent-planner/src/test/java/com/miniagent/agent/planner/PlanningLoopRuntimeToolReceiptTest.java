@@ -23,6 +23,18 @@ class PlanningLoopRuntimeToolReceiptTest {
     private static final String ARGS = "{\"command\":\"" + COMMAND + "\"}";
     private static final String RAW = "{\"success\":true,\"exit_code\":0}";
 
+    @Test void yieldedManagedFailureKeepsItsToolIdentityAfterLaterBatchReads() {
+        ToolResult failed = ToolResult.managedSandboxFailure("AssertionError",
+                mock(ManagedSandboxExecutionCoordinator.VerifiedFailure.class));
+        var outcome = new AgentLoop.LoopOutcome("AssertionError", "FAILURE", List.of(),
+                List.of("sandbox_exec", "read_file"), ToolErrorCode.EXECUTION_FAILED, failed);
+        assertThat(PlanningLoop.lastInvokedTool(outcome)).isEqualTo("sandbox_exec");
+        var legacy = new AgentLoop.LoopOutcome("failure", "FAILURE", List.of(),
+                List.of("sandbox_exec", "read_file"), ToolErrorCode.EXECUTION_FAILED,
+                ToolResult.failure(ToolErrorCode.EXECUTION_FAILED, "failure", false));
+        assertThat(PlanningLoop.lastInvokedTool(legacy)).isEqualTo("read_file");
+    }
+
     @Test void exactRuntimePairPreservesTheOpaqueResultAcrossVisibleTextTransform() {
         var capability = mock(ManagedSandboxExecutionCoordinator.CompletedExecution.class);
         ToolResult actual = ToolResult.managedSandboxSuccess(RAW, capability);

@@ -26,12 +26,35 @@ class PlannerCompilerContractTest {
                         "不要为这句话创建一个",
                         "对话 answer deliverable 不是独立文件或图内节点",
                         "每个用户要求的文件（包括测试脚本）都必须有对应的 file_exists 产物节点",
-                        "节点 name 必须说清被交付/验收的对象")
-                .doesNotContain("{CAPS}");
+                        "节点 name 必须说清被交付/验收的对象", "紧凑单行 JSON 对象",
+                        "省略空的可选字段", "candidate 源码只放 toolArguments.candidate",
+                        "纯离线数据运算", "compute capability",
+                        "不能缩写、改写或删除用户限制与验收条件", "不预写失败、修复、重试或总结节点")
+                .doesNotContain("{CAPS}", "print(candidate.total([2,3]))");
         for (String doneWhenType : List.of("note_required", "file_exists", "media_delivered",
                 "llm_judge", "command_success", "validation_passed")) {
             assertThat(prompt).contains(doneWhenType);
         }
+    }
+
+    @Test
+    void compactCompilationCanOmitEmptyOptionalFieldsWhileKeepingExactAcceptance(@org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {
+        String json = """
+                {"taskType":"文档生成","objective":"交付 notes.md 报告","constraints":["报告使用中文"],"successCriteria":["notes.md","报告包含结论和来源"],"intent":{"objective":"交付 notes.md 报告","deliverables":[{"name":"报告","type":"file","path":"notes.md","required":true}],"constraints":["报告使用中文"],"acceptanceCriteria":["报告包含结论和来源"]},"nodes":[{"id":"n1","name":"包含结论和来源的报告","capability":"file_write","outputs":["notes.md"],"doneWhen":{"type":"file_exists","path":"notes.md","criteria":"报告包含结论和来源","checks":["报告使用中文"]}}]}
+                """;
+        var parsed = new GoalCompiler(new PlannerProperties()).parseCompilation(json, null);
+
+        assertThat(parsed.intent().constraints()).containsExactly("报告使用中文");
+        assertThat(parsed.intent().acceptanceCriteria()).containsExactly("报告包含结论和来源");
+        assertThat(parsed.graph().byId("n1").doneWhen().checks()).containsExactly("报告使用中文");
+        assertThat(parsed.graph().byId("n1").doneWhen().criteria()).isEqualTo("报告包含结论和来源");
+        var previousRoot = com.miniagent.agent.tool.WorkspaceContext.getRootOverride();
+        com.miniagent.agent.tool.WorkspaceContext.setRootOverride(workspace.toRealPath());
+        try {
+            var report = new PlanValidator().validate(parsed.graph(), TaskPlan.of("生成 notes.md 报告")
+                    .withArtifactDeliveryRequested(true), parsed.goal(), parsed.intent());
+            assertThat(report.valid()).as(report.summary()).isTrue();
+        } finally { com.miniagent.agent.tool.WorkspaceContext.setRootOverride(previousRoot); }
     }
 
     @Test
@@ -48,6 +71,17 @@ class PlannerCompilerContractTest {
             assertThat(error.message()).contains("没有声明可审查的 workspace 相对文件路径");
             assertThat(error.suggestion()).contains("workspace 相对路径", "..");
         });
+    }
+
+    @Test
+    void inlineWasiCandidateRepairDoesNotTriggerWorkspaceCodeGate() {
+        String task = "使用 sandbox_exec 的 WASI 固定验收程序执行 candidate；失败后只修正 candidate。";
+        assertThat(CodeValidationPolicy.isInlineSandboxCandidateGoal(task)).isTrue();
+        assertThat(CodeValidationPolicy.isCodeChangeGoal(task)).isFalse();
+        assertThat(CodeValidationPolicy.isInlineSandboxCandidateGoal(task + " 不修改工作区源码")).isTrue();
+        assertThat(CodeValidationPolicy.isInlineSandboxCandidateGoal(task + " 修改工作区源码" )).isFalse();
+        assertThat(CodeValidationPolicy.isCodeChangeGoal("修复 workspace/src/Widget.java 并运行测试"))
+                .isTrue();
     }
 
     @Test
@@ -113,6 +147,37 @@ class PlannerCompilerContractTest {
     }
 
     @Test
+    void runtimeControlsStayStructuredRatherThanInventingSemanticBusinessChecks() throws Exception {
+        String block = GoalCompiler.runtimeCompilationPolicy(TaskPlan.of("compute").withArtifactDeliveryRequested(false));
+        var policy = PlannerStateJson.MAPPER.readTree(block.substring(block.indexOf('{')));
+        assertThat(policy.path("schemaVersion").asInt()).isEqualTo(1);
+        assertThat(policy.path("origin").asText()).isEqualTo("APPLICATION_RUNTIME");
+        assertThat(policy.path("artifactDeliveryRequested").asBoolean()).isFalse();
+        assertThat(policy.path("commandAcceptance").asText()).isEqualTo("EXACT_COMMAND");
+        assertThat(policy.path("recoveryAcceptance").asText()).isEqualTo("PRESERVE_FROZEN_CONTRACT");
+        assertThat(policy.path("answerSource").asText()).isEqualTo("ACCEPTED_NODE_OUTPUTS");
+        assertThat(GoalCompiler.compilerSystem()).contains("不能把协议说明改写为待 LLM judge 的业务断言",
+                "原业务限制和可观察结果仍须完整保留并逐项验收",
+                "纯 WASI candidate 纠错节点必须使用 compute capability");
+        assertThat(block).doesNotContain("仅对话内回答", "禁止额外落盘文件");
+    }
+
+    @Test
+    void inlineComputeGuidancePreservesInputProvenanceAndFrozenRecoveryObligations() {
+        String prompt = GoalCompiler.compilerSystem();
+        assertThat(prompt).contains(
+                "用户直接给出的固定程序、初始实现及数据是外部输入",
+                "声明非空 name、source 和 required=true",
+                "inputs 引用对应的同名 name",
+                "保留原输入名称、完整 outputs 和 doneWhen",
+                "不要把“修正后实现”另设为无生产者的节点 input",
+                "不要伪称它是",
+                "用该节点 outputs 和 dependsOn 连接",
+                "若用户明确要求交付、应用或验证标识",
+                "已经冻结的验收条件也不能因为此规则而删除");
+    }
+
+    @Test
     void replanBudgetIsConfigurableButHardCapped() {
         PlannerProperties properties = new PlannerProperties();
 
@@ -126,17 +191,19 @@ class PlannerCompilerContractTest {
     }
 
     @Test
-    void extraReplansContinueOnlyWhileAUsableGraphStrictlyReducesErrors() {
+    void extraReplansContinueForNewUsableValidationStatesAndStopOnCycles() {
         PlanValidationReport elevenErrors = reportWithErrors(11);
         PlanValidationReport sixErrors = reportWithErrors(6);
         PlanValidationReport twoErrors = reportWithErrors(2);
         PlanValidationReport threeErrors = reportWithErrors(3);
 
-        assertThat(PlanningLoop.hasStrictValidationProgress(elevenErrors, sixErrors, true)).isTrue();
-        assertThat(PlanningLoop.hasStrictValidationProgress(sixErrors, twoErrors, true)).isTrue();
-        assertThat(PlanningLoop.hasStrictValidationProgress(twoErrors, twoErrors, true)).isFalse();
-        assertThat(PlanningLoop.hasStrictValidationProgress(twoErrors, threeErrors, true)).isFalse();
-        assertThat(PlanningLoop.hasStrictValidationProgress(elevenErrors, sixErrors, false)).isFalse();
+        assertThat(PlanningLoop.hasValidationProgress(elevenErrors, sixErrors, true, true)).isTrue();
+        assertThat(PlanningLoop.hasValidationProgress(twoErrors, threeErrors, true, true)).isTrue();
+        assertThat(PlanningLoop.hasValidationProgress(twoErrors, twoErrors, true, false)).isFalse();
+        assertThat(PlanningLoop.hasValidationProgress(twoErrors, threeErrors, true, false)).isFalse();
+        assertThat(PlanningLoop.hasValidationProgress(elevenErrors, sixErrors, false, true)).isFalse();
+        assertThat(PlanningLoop.hasValidationProgress(twoErrors,
+                new PlanValidationReport(List.of(), List.of()), true, true)).isFalse();
     }
 
     @Test
@@ -314,7 +381,9 @@ class PlannerCompilerContractTest {
         org.mockito.Mockito.when(chat.chat(org.mockito.ArgumentMatchers.any(
                 dev.langchain4j.model.chat.request.ChatRequest.class))).thenReturn(response);
 
-        String result = new GoalCompiler(new PlannerProperties()).repairMalformedJsonOnce(
+        var properties = new PlannerProperties();
+        properties.setStructuredJsonResponse(true);
+        String result = new GoalCompiler(properties).repairMalformedJsonOnce(
                 chat, List.of(), malformed,
                 new IllegalArgumentException("Unexpected character at column 10"));
 
@@ -322,6 +391,8 @@ class PlannerCompilerContractTest {
         org.mockito.ArgumentCaptor<dev.langchain4j.model.chat.request.ChatRequest> request =
                 org.mockito.ArgumentCaptor.forClass(dev.langchain4j.model.chat.request.ChatRequest.class);
         org.mockito.Mockito.verify(chat, org.mockito.Mockito.times(1)).chat(request.capture());
+        assertThat(request.getValue().parameters().responseFormat())
+                .isEqualTo(dev.langchain4j.model.chat.request.ResponseFormat.JSON);
         String sent = request.getValue().messages().stream()
                 .map(message -> message instanceof dev.langchain4j.data.message.SystemMessage system
                         ? system.text()
@@ -335,6 +406,60 @@ class PlannerCompilerContractTest {
         String envelope = sent.substring(sent.lastIndexOf('\n') + 1);
         assertThat(new com.fasterxml.jackson.databind.ObjectMapper().readTree(envelope)
                 .path("draft").asText()).isEqualTo(malformed);
+    }
+
+    @Test
+    void initialAndCorrectedPlanningRequestJsonFromProviderAndPreserveExecutableInputs() {
+        var properties = new PlannerProperties();
+        properties.setStructuredJsonResponse(true);
+        var compiler = new GoalCompiler(properties);
+        var model = org.mockito.Mockito.mock(dev.langchain4j.model.chat.ChatModel.class);
+        String draft = """
+                {"objective":"计算总和","successCriteria":["print(candidate.total([2,3]))"],"intent":{"objective":"计算总和","deliverables":[{"name":"总和结果","type":"answer","required":true}]},"nodes":[{"id":"calculate","name":"总和结果","capability":"compute","outputs":["总和结果"],"toolArguments":{"command":"print(candidate.total([2,3]))","candidate":"def total(values): return sum(values)"},"doneWhen":{"type":"command_success","criteria":"print(candidate.total([2,3]))"}}]}
+                """;
+        org.mockito.Mockito.when(model.chat(org.mockito.ArgumentMatchers.any(
+                dev.langchain4j.model.chat.request.ChatRequest.class)))
+                .thenReturn(dev.langchain4j.model.chat.response.ChatResponse.builder()
+                        .aiMessage(dev.langchain4j.data.message.AiMessage.from(draft)).build());
+        var plan = TaskPlan.of("使用 sandbox_exec 计算总和并给出结果").withArtifactDeliveryRequested(false);
+
+        var initial = compiler.compile(model, plan.taskGoal(), plan);
+        var corrected = compiler.compileWithCorrection(model, plan.taskGoal(), plan,
+                "保留固定 command，修正 candidate", List.of(), initial.graph());
+
+        var requests = org.mockito.ArgumentCaptor.forClass(dev.langchain4j.model.chat.request.ChatRequest.class);
+        org.mockito.Mockito.verify(model, org.mockito.Mockito.times(2)).chat(requests.capture());
+        assertThat(requests.getAllValues()).allSatisfy(request ->
+                assertThat(request.parameters().responseFormat())
+                        .isEqualTo(dev.langchain4j.model.chat.request.ResponseFormat.JSON));
+        assertThat(initial.source()).isEqualTo(GoalCompiler.CompilationSource.MODEL);
+        assertThat(corrected.source()).isEqualTo(GoalCompiler.CompilationSource.MODEL);
+        assertThat(corrected.graph().byId("calculate").toolArguments())
+                .containsEntry("command", "print(candidate.total([2,3]))")
+                .containsEntry("candidate", "def total(values): return sum(values)");
+    }
+
+    @Test
+    void plannerLeavesResponseFormatUnsetForUnknownProvidersByDefault() {
+        var properties = new PlannerProperties();
+        assertThat(properties.isStructuredJsonResponse()).isFalse();
+        var compiler = new GoalCompiler(properties);
+        var model = org.mockito.Mockito.mock(dev.langchain4j.model.chat.ChatModel.class);
+        var response = dev.langchain4j.model.chat.response.ChatResponse.builder()
+                .aiMessage(dev.langchain4j.data.message.AiMessage.from(
+                        "{\"objective\":\"answer\",\"nodes\":[{\"id\":\"n1\",\"name\":\"answer\",\"capability\":\"qa\",\"doneWhen\":{\"type\":\"note_required\"}}]}"))
+                .build();
+        org.mockito.Mockito.when(model.chat(org.mockito.ArgumentMatchers.any(
+                dev.langchain4j.model.chat.request.ChatRequest.class))).thenReturn(response);
+        var plan = TaskPlan.of("answer the question");
+        var initial = compiler.compile(model, plan.taskGoal(), plan);
+        compiler.compileWithCorrection(model, plan.taskGoal(), plan, "fix", List.of(), initial.graph());
+        compiler.repairMalformedJsonOnce(model, List.of(), "{bad}", new IllegalArgumentException("invalid"));
+
+        var requests = org.mockito.ArgumentCaptor.forClass(dev.langchain4j.model.chat.request.ChatRequest.class);
+        org.mockito.Mockito.verify(model, org.mockito.Mockito.times(3)).chat(requests.capture());
+        assertThat(requests.getAllValues()).allSatisfy(request ->
+                assertThat(request.parameters().responseFormat()).isNull());
     }
 
     @Test

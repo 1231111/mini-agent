@@ -14,6 +14,7 @@ public record ActionJournalEvent(long eventId, String receiptId, int attempt,
         RETRY_CLAIM,
         EFFECT_RETRY_CLAIM,
         TERMINAL_APPEND,
+        MANAGED_SANDBOX_RECONCILE,
         HUMAN_RECONCILE,
         LEGACY_IMPORT
     }

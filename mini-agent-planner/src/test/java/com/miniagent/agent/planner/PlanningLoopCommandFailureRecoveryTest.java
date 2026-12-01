@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.miniagent.agent.core.AgentLoop;
+import com.miniagent.agent.core.ExecutionControl;
+import com.miniagent.agent.core.ModelCallControl;
+import com.miniagent.agent.core.TaskExecutionContext;
 import com.miniagent.agent.core.ExecutionTurnContext;
 import com.miniagent.agent.core.LoopTurnContext;
 import com.miniagent.agent.core.LoopTurnPolicy;
@@ -27,6 +30,9 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -63,8 +69,9 @@ class PlanningLoopCommandFailureRecoveryTest {
         PermissionContext.clear();
     }
 
-    @Test
-    void failedFrozenCommandEntersGraphRecoveryDespiteLaterSuccessfulTodo() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedFrozenCommandEntersGraphRecoveryDespiteLaterSuccessfulTodo(boolean taskScoped) throws Exception {
         WorkspaceContext.setRootOverride(workspace);
         String session = "s_command_failure_" + System.nanoTime();
         String execution = "exec_command_failure_" + System.nanoTime();
@@ -77,7 +84,12 @@ class PlanningLoopCommandFailureRecoveryTest {
                         Map.of("source-inventory", "solution.py and test_solution.py"))
                 .withToolStatus(ToolStatus.SUCCESS);
         TaskNode command = commandNode(List.of("inventory"), List.of("source-inventory"));
-        PlannerStateStore store = new PlannerStateStore();
+        var scopes = mock(com.miniagent.agent.scope.TaskScopeRegistry.class);
+        when(scopes.scopeKey(anyString())).thenAnswer(invocation -> {
+            String raw = invocation.getArgument(0);
+            return raw.equals(session) ? session + "#1" : raw;
+        });
+        PlannerStateStore store = taskScoped ? new PlannerStateStore(scopes) : new PlannerStateStore();
         StateSnapshot initial = store.init(session, execution, goal,
                 new TaskGraph(List.of(inventory, command)), TaskIntent.fromGoal(goal),
                 GoalCompiler.CompilationSource.MODEL, false);
@@ -139,12 +151,24 @@ class PlanningLoopCommandFailureRecoveryTest {
                 new GraphScheduler(properties), router, new StepEvaluator(properties, metrics, null),
                 new RecoveryEngine(store, capabilities, properties), mock(TodoStateProjector.class), executor,
                 metrics, lock, mock(ToolSuccessStats.class));
+        ExecutionControl control = new ExecutionControl(60_000, 8, 100_000);
+        String runToken = "fence";
+        control.start(session, null, runToken);
+        ReflectionTestUtils.setField(loop, "executionControl", control);
+        ReflectionTestUtils.setField(loop, "modelCallControl", new ModelCallControl(control));
 
         PlanningLoop.RunOutcome outcome;
-        try (RecoveryBudget.Scope ignored = RecoveryBudget.bindRound("command-failure-user", true)) {
+        String previousSession = AgentLoop.getCurrentSession();
+        AgentLoop.setCurrentSession(session);
+        try (var run = TaskExecutionContext.bindRun(runToken);
+             RecoveryBudget.Scope ignored = RecoveryBudget.bindRound("command-failure-user", true)) {
             outcome = loop.runWithOutcome(chat, "", "Continue checking the implementation", null, List.of(),
                     TaskPlan.of(goal.objective()), session, "fence", execution, null,
                     PlanningRoute.resume("test", "RESUME_EXISTING"));
+        } finally {
+            control.finish(session, runToken);
+            if (previousSession == null) AgentLoop.clearCurrentSession();
+            else AgentLoop.setCurrentSession(previousSession);
         }
 
         StateSnapshot retained = store.get(session).orElseThrow();
@@ -165,6 +189,7 @@ class PlanningLoopCommandFailureRecoveryTest {
         assertThat(payload.path("failure").path("tool").asText()).isEqualTo("sandbox_exec");
         assertThat(payload.path("failure").path("class").asText()).isEqualTo("REWRITE_GRAPH");
         assertThat(payload.path("identity").path("nodeId").asText()).isEqualTo(command.id());
+        assertThat(payload.path("identity").path("sessionId").asText()).isEqualTo(retained.sessionId());
         assertThat(payload.path("identity").path("planVersion").asLong()).isEqualTo(initial.planVersion());
         assertThat(payload.path("executionEvidence").path("completeness").path("complete").asBoolean())
                 .isTrue();

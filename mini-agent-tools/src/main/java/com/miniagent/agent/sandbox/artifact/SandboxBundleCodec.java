@@ -81,6 +81,26 @@ public final class SandboxBundleCodec {
 
     long maximumBundleBytes() { return maximumBundleBytes; }
 
+    /** Decodes already bounded immutable bytes without creating any host path. */
+    public List<Entry> decode(byte[] encoded) throws IOException {
+        if (encoded == null || encoded.length > maximumBundleBytes) throw new IOException("sandbox bundle exceeds its byte limit");
+        byte[] frozen = encoded.clone();
+        validate(new java.io.ByteArrayInputStream(frozen));
+        DataInputStream input = new DataInputStream(new java.io.ByteArrayInputStream(frozen));
+        input.skipNBytes(MAGIC.length);
+        int count = input.readInt();
+        List<Entry> entries = new ArrayList<>(count);
+        for (int index = 0; index < count; index++) {
+            String path = decodePath(input.readNBytes(input.readInt()));
+            long length = input.readLong();
+            input.skipNBytes(SHA256_BYTES);
+            byte[] content = input.readNBytes(Math.toIntExact(length));
+            if (content.length != length) throw new IOException("sandbox bundle entry is truncated");
+            entries.add(new Entry(path, content));
+        }
+        return List.copyOf(entries);
+    }
+
     /** Validates a bundle as a stream without extracting or trusting any supplied host path. */
     public SandboxInputArtifact validate(InputStream source) throws IOException {
         if (source == null) throw new IllegalArgumentException("bundle stream is required");

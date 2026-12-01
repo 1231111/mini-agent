@@ -330,10 +330,17 @@ public class PlannerStateStore {
     public StateSnapshot init(String sessionId, String executionId, Goal goal, TaskGraph graph,
                               TaskIntent intent, GoalCompiler.CompilationSource source,
                               boolean degraded) {
+        return init(sessionId, executionId, goal, graph, intent, source, degraded, Map.of());
+    }
+
+    /** Store trusted initial invocation metadata atomically with the graph. */
+    public StateSnapshot init(String sessionId, String executionId, Goal goal, TaskGraph graph,
+                              TaskIntent intent, GoalCompiler.CompilationSource source,
+                              boolean degraded, Map<String, Object> initialExecution) {
         String k = key(sessionId);
         StateSnapshot snap = new StateSnapshot(
                 1L, k, executionId, goal, graph,
-                Map.of(), capturedEnvironment(), List.of(), 0, PlanRevision.initial("initial_compile"),
+                initialExecution, capturedEnvironment(), List.of(), 0, PlanRevision.initial("initial_compile"),
                 intent, source, degraded);
         DomainEvent ev = new DomainEvent(
                 "ev_" + UUID.randomUUID().toString().substring(0, 8),

@@ -132,6 +132,9 @@ public final class SandboxCanonicalizer {
     private static void limits(DataOutputStream out, SandboxResourceLimits value) throws IOException {
         out.writeLong(value.cpuMillis()); out.writeLong(value.memoryBytes()); out.writeLong(value.scratchBytes());
         out.writeInt(value.processCount()); out.writeLong(value.timeoutMillis()); out.writeLong(value.outputBytes());
+        if (value.scope() == SandboxResourceLimits.Scope.WASM_STORE) {
+            text(out, "wasm-store-resources-v1"); out.writeLong(value.fuel());
+        }
     }
 
     private static void instant(DataOutputStream out, Instant instant) throws IOException {

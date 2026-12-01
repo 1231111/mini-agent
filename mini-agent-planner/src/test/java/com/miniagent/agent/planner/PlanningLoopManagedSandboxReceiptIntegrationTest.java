@@ -7,6 +7,13 @@ import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
 import com.miniagent.agent.sandbox.managed.SandboxOperationJournal;
 import com.miniagent.agent.sandbox.managed.SandboxOutputVerifier;
 import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
+import com.miniagent.agent.sandbox.managed.SandboxInvocationContext;
+import com.miniagent.agent.execution.ActionJournalKey;
+import com.miniagent.agent.execution.ActionJournalEntry;
+import com.miniagent.agent.execution.ActionExecutionStatus;
+import com.miniagent.agent.execution.FileActionJournal;
+import com.miniagent.agent.execution.SandboxOperationCorrelation;
+import com.miniagent.common.io.AgentDataPaths;
 import com.miniagent.agent.sandbox.spi.*;
 import com.miniagent.agent.tool.ToolResult;
 import com.miniagent.agent.tool.ToolStatus;
@@ -17,11 +24,13 @@ import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -51,6 +60,8 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
     private static final String EXECUTION = "managed-test-execution";
     private static final String COMMAND = "python3 -m unittest";
     private static final String ARGS = "{\"command\":\"" + COMMAND + "\"}";
+    private static final ActionJournalKey OPERATION = new ActionJournalKey(SESSION, "plan", "test", "test-call");
+    private static final ActionJournalKey EFFECT = new ActionJournalKey(SESSION, "execution", "effect", "effect-call");
     private static final Instant NOW = Instant.now();
     private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
     private static final SandboxPlatform PLATFORM = SandboxPlatform.detectCurrent();
@@ -109,6 +120,102 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
         }
     }
 
+    @Test void realSignedOriginalOutcomeResolvesUnknownWithoutSubmittingAgain(@TempDir Path root) {
+        try (var owner = OwnerContext.bind(new OwnerContext(41L, TENANT))) {
+            String previousSession = WorkspaceContext.getSessionOverride(); WorkspaceContext.setSessionOverride(SESSION);
+            try (var expected = SandboxValidationContext.bind(EXECUTION);
+                 var journal = new FileActionJournal(new AgentDataPaths(root.toString()))) {
+                ReflectionTestUtils.invokeMethod(journal, "initialize");
+                Fixture fixture = new Fixture();
+                fixture.provider.unknown = true;
+                assertThat(fixture.coordinator.execute(fixture.request).completion()).isEmpty();
+                var operation = journal.claim(OPERATION, "sandbox_exec", SandboxOperationCorrelation.commandDigest(ARGS), false).entry();
+                var effect = journal.claimEffect(EFFECT, "sandbox_exec", "b".repeat(64)).entry();
+                var correlation = SandboxOperationCorrelation.create(OPERATION, 1,
+                        SandboxOperationCorrelation.commandDigest(ARGS), EFFECT, 1, "b".repeat(64), fixture.request, COMMAND);
+                try (var invocation = SandboxInvocationContext.bind(new SandboxInvocationContext.Invocation(
+                        fixture.identity.executionId(), fixture.identity.idempotencyKey()))) {
+                    journal.bindSandboxOperation(correlation);
+                }
+                journal.append(unknown(operation)); journal.append(unknown(effect));
+                TaskNode node = node("").withStatus(TaskNodeStatus.OUTCOME_UNKNOWN).withToolStatus(ToolStatus.UNKNOWN);
+                PlannerStateStore store = new PlannerStateStore();
+                var initial = store.init(SESSION, EXECUTION, null, new TaskGraph(List.of(node)));
+                var selector = new ManagedSandboxRecoveryMetadata.Selector(1, node.id(), initial.planVersion(), ARGS, COMMAND, correlation);
+                var saved = store.commit(SESSION, initial.version(), initial.withExecution(Map.of(
+                        ManagedSandboxRecoveryMetadata.OPERATIONS, Map.of(correlation.operationReceiptId(), selector),
+                        ManagedSandboxRecoveryMetadata.UNKNOWN_CAUSES, Map.of(node.id(), correlation.operationReceiptId()))));
+                StepEvaluator evaluator = new StepEvaluator(new PlannerProperties(), new PlannerMetrics(), null);
+                ReflectionTestUtils.setField(evaluator, "managedSandboxValidationVerifier", fixture.verifier());
+                ManagedSandboxUnknownRecovery recovery = new ManagedSandboxUnknownRecovery(journal, store, evaluator);
+                recovery.setCoordinator(fixture.coordinator); recovery.setVerifier(fixture.verifier());
+                assertThat(recovery.tryRecover(SESSION, saved, node, () -> true).graph().byId(node.id()).status())
+                        .isEqualTo(TaskNodeStatus.OUTCOME_UNKNOWN);
+                fixture.provider.unknown = false;
+                fixture.sourceDigest.set("0".repeat(64));
+                assertThat(recovery.tryRecover(SESSION, saved, node, () -> true)).isEqualTo(saved);
+                fixture.sourceDigest.set(fixture.request.input().sha256());
+                assertThat(recovery.tryRecover(SESSION, saved, node, () -> false)).isEqualTo(saved);
+                assertThat(recovery.tryRecover(SESSION, saved, node.withPorts(List.of(), List.of("business-output")), () -> true))
+                        .isEqualTo(saved);
+                assertThat(journal.latest(OPERATION).orElseThrow().status()).isEqualTo(ActionExecutionStatus.UNKNOWN);
+                var recovered = recovery.tryRecover(SESSION, saved, node, () -> true);
+                assertThat(recovered.graph().byId(node.id()).status()).isEqualTo(TaskNodeStatus.SUCCESS);
+                assertThat(journal.latest(OPERATION).orElseThrow().status()).isEqualTo(ActionExecutionStatus.SUCCEEDED);
+                assertThat(journal.latest(EFFECT).orElseThrow().status()).isEqualTo(ActionExecutionStatus.SUCCEEDED);
+                assertThat(evaluator.evaluateGraph(null, recovered.graph()).ok()).isTrue();
+                assertThat(fixture.provider.submitCount).isEqualTo(1);
+            } finally { WorkspaceContext.setSessionOverride(previousSession); }
+        }
+    }
+
+    @Test void realSignedFailureRequiresGraphRepairAndDoesNotSubmitAgain(@TempDir Path root) {
+        try (var owner = OwnerContext.bind(new OwnerContext(41L, TENANT))) {
+            String previousSession = WorkspaceContext.getSessionOverride(); WorkspaceContext.setSessionOverride(SESSION);
+            try (var expected = SandboxValidationContext.bind(EXECUTION);
+                 var journal = new FileActionJournal(new AgentDataPaths(root.toString()))) {
+                ReflectionTestUtils.invokeMethod(journal, "initialize");
+                Fixture fixture = new Fixture(true);
+                fixture.provider.unknown = true;
+                assertThat(fixture.coordinator.execute(fixture.request).failure()).isEmpty();
+                var operation = journal.claim(OPERATION, "sandbox_exec", SandboxOperationCorrelation.commandDigest(ARGS), false).entry();
+                var effect = journal.claimEffect(EFFECT, "sandbox_exec", "b".repeat(64)).entry();
+                var correlation = SandboxOperationCorrelation.create(OPERATION, 1,
+                        SandboxOperationCorrelation.commandDigest(ARGS), EFFECT, 1, "b".repeat(64), fixture.request, COMMAND);
+                try (var invocation = SandboxInvocationContext.bind(new SandboxInvocationContext.Invocation(
+                        fixture.identity.executionId(), fixture.identity.idempotencyKey()))) {
+                    journal.bindSandboxOperation(correlation);
+                }
+                journal.append(unknown(operation)); journal.append(unknown(effect));
+                TaskNode node = node("").withStatus(TaskNodeStatus.OUTCOME_UNKNOWN).withToolStatus(ToolStatus.UNKNOWN);
+                PlannerStateStore store = new PlannerStateStore();
+                var initial = store.init(SESSION, EXECUTION, null, new TaskGraph(List.of(node)));
+                var selector = new ManagedSandboxRecoveryMetadata.Selector(1, node.id(), initial.planVersion(), ARGS, COMMAND, correlation);
+                var saved = store.commit(SESSION, initial.version(), initial.withExecution(Map.of(
+                        ManagedSandboxRecoveryMetadata.OPERATIONS, Map.of(correlation.operationReceiptId(), selector),
+                        ManagedSandboxRecoveryMetadata.UNKNOWN_CAUSES, Map.of(node.id(), correlation.operationReceiptId()))));
+                StepEvaluator evaluator = new StepEvaluator(new PlannerProperties(), new PlannerMetrics(), null);
+                ReflectionTestUtils.setField(evaluator, "managedSandboxValidationVerifier", fixture.verifier());
+                ManagedSandboxUnknownRecovery recovery = new ManagedSandboxUnknownRecovery(journal, store, evaluator);
+                recovery.setCoordinator(fixture.coordinator); recovery.setVerifier(fixture.verifier());
+                fixture.provider.unknown = false;
+                var recovered = recovery.tryRecover(SESSION, saved, node, () -> true);
+                var failed = recovered.graph().byId(node.id());
+                assertThat(failed.status()).isEqualTo(TaskNodeStatus.FAILED);
+                assertThat(failed.lastError()).contains("AssertionError: actual != expected");
+                assertThat(RecoveryRequirement.diagnosis(recovered, failed).failureClass()).isEqualTo(FailureClass.REWRITE_GRAPH);
+                assertThat(journal.latest(OPERATION).orElseThrow().status()).isEqualTo(ActionExecutionStatus.FAILED);
+                assertThat(journal.latest(EFFECT).orElseThrow().status()).isEqualTo(ActionExecutionStatus.FAILED);
+                assertThat(fixture.provider.submitCount).isEqualTo(1);
+            } finally { WorkspaceContext.setSessionOverride(previousSession); }
+        }
+    }
+
+    private static ActionJournalEntry unknown(ActionJournalEntry running) {
+        return new ActionJournalEntry(running.key(), running.toolName(), running.argumentsHash(),
+                ActionExecutionStatus.UNKNOWN, running.attempt(), System.currentTimeMillis(), "OUTCOME_UNKNOWN", "", "");
+    }
+
     private static TaskNode node(String raw) {
         return new TaskNode("test", "Independent tests", "shell", List.of(), List.of(), List.of(),
                 TaskNodeStatus.RUNNING, 90, DoneWhen.command(COMMAND), "", "", 0, raw)
@@ -118,7 +225,8 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
     private static final class Fixture {
         private final AtomicReference<byte[]> output = new AtomicReference<>("all tests passed\n".getBytes(StandardCharsets.UTF_8));
         private final SandboxExecutionIdentity identity = new SandboxExecutionIdentity(TENANT, "41", SESSION,
-                SandboxValidationContext.executionId(TENANT, 41L, SESSION, EXECUTION), UUID.randomUUID());
+                SandboxValidationContext.executionId(TENANT, 41L, SESSION, EXECUTION),
+                SandboxValidationContext.actionId(OPERATION.sessionId(), OPERATION.planVersion(), OPERATION.nodeId(), OPERATION.idempotencyKey(), 1));
         private final SandboxExecutionRequest request = request(identity);
         private final AtomicReference<String> sourceDigest = new AtomicReference<>(request.input().sha256());
         private final SandboxProviderDescriptor descriptor = new SandboxProviderDescriptor("fixture-runner", "v1",
@@ -126,13 +234,18 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
         private final SandboxPlatformAcceptanceEvidence evidence = evidence(descriptor);
         private final SandboxOperationHandle operation = new SandboxOperationHandle(descriptor.providerId(),
                 "operation-1", identity, request.requestDigest(), NOW);
-        private final SandboxExecutionReceipt receipt = receipt(request, operation, evidence, SandboxCanonicalizer.sha256(output.get()));
-        private final FixtureProvider provider = new FixtureProvider(descriptor, operation,
-                new SandboxOperationStatus(SandboxExecutionState.SUCCEEDED, identity, operation, NOW, receipt));
+        private final SandboxExecutionReceipt receipt;
+        private final FixtureProvider provider;
         private final MemoryJournal journal = new MemoryJournal();
         private final ManagedSandboxExecutionCoordinator coordinator;
 
-        private Fixture() {
+        private Fixture() { this(false); }
+
+        private Fixture(boolean failure) {
+            if (failure) output.set("AssertionError: actual != expected\n".getBytes(StandardCharsets.UTF_8));
+            receipt = receipt(request, operation, evidence, SandboxCanonicalizer.sha256(output.get()), failure);
+            provider = new FixtureProvider(descriptor, operation, new SandboxOperationStatus(
+                    failure ? SandboxExecutionState.FAILED : SandboxExecutionState.SUCCEEDED, identity, operation, NOW, receipt));
             SandboxProviderRegistry registry = new SandboxProviderRegistry(descriptor.providerId(),
                     List.of(new SandboxProviderRegistration(provider, List.of(evidence))), TRUST.platformEvidenceVerifier(),
                     new SandboxReceiptValidator(TRUST.receiptVerifier(), TRUST.platformEvidenceVerifier(),
@@ -150,9 +263,10 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
         private ManagedSandboxValidationVerifier verifier() {
             return (reference, command) -> {
                 if (!COMMAND.equals(command) || !SandboxValidationContext.matches(reference.identity())) return false;
-                var resumed = coordinator.resume(reference.identity()).completion();
-                return resumed.isPresent() && reference.equals(ManagedSandboxProofRef.from(resumed.orElseThrow()))
-                        && sourceDigest.get().equals(resumed.orElseThrow().request().input().sha256());
+                var resumed = coordinator.resume(reference.identity());
+                ManagedSandboxProofRef actual = resumed.completion().map(ManagedSandboxProofRef::from)
+                        .orElseGet(() -> resumed.failure().map(ManagedSandboxProofRef::from).orElse(null));
+                return reference.equals(actual) && sourceDigest.get().equals(request.input().sha256());
             };
         }
     }
@@ -178,13 +292,13 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
     }
 
     private static SandboxExecutionReceipt receipt(SandboxExecutionRequest request, SandboxOperationHandle operation,
-                                                   SandboxPlatformAcceptanceEvidence evidence, String outputDigest) {
+                                                   SandboxPlatformAcceptanceEvidence evidence, String outputDigest, boolean failure) {
         var unsigned = new SandboxExecutionReceipt(1, operation.providerId(), "v1", operation.operationId(), request.identity(),
                 request.requestDigest(), request.input().sha256(), request.policy().digest(), evidence.signedEvidenceDigest(),
-                PLATFORM, PLATFORM, evidence.isolationKind(), "fixture-runtime-v1", SandboxExecutionState.SUCCEEDED,
+                PLATFORM, PLATFORM, evidence.isolationKind(), "fixture-runtime-v1", failure ? SandboxExecutionState.FAILED : SandboxExecutionState.SUCCEEDED,
                 NOW, NOW.plusMillis(request.policy().receiptValidityMillis()), NOW.minusSeconds(20), NOW.minusSeconds(10),
                 NOW.minusSeconds(1), LIMITS, LIMITS, SandboxCanonicalizer.egressDigest(request.policy().egressPolicy()),
-                "a".repeat(64), true, SandboxCleanupState.CONFIRMED, 0, false, false, false, outputDigest, Map.of(), "receipt-key", "pending");
+                "a".repeat(64), true, SandboxCleanupState.CONFIRMED, failure ? 1 : 0, false, false, false, outputDigest, Map.of(), "receipt-key", "pending");
         return new SandboxExecutionReceipt(unsigned.schemaVersion(), unsigned.providerId(), unsigned.providerVersion(), unsigned.operationId(),
                 unsigned.identity(), unsigned.requestDigest(), unsigned.inputSha256(), unsigned.policyDigest(), unsigned.platformAcceptanceEvidenceDigest(),
                 unsigned.clientPlatform(), unsigned.runnerPlatform(), unsigned.isolationKind(), unsigned.runtimeVersion(), unsigned.state(), unsigned.issuedAt(),
@@ -200,6 +314,7 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
         private final SandboxOperationStatus status;
         private int submitCount;
         private int observeCount;
+        private boolean unknown;
         private FixtureProvider(SandboxProviderDescriptor descriptor, SandboxOperationHandle operation, SandboxOperationStatus status) {
             this.descriptor = descriptor; this.operation = operation; this.status = status;
         }
@@ -207,9 +322,12 @@ class PlanningLoopManagedSandboxReceiptIntegrationTest {
         @Override public SandboxSubmission submit(SandboxExecutionRequest request) {
             submitCount++; return new SandboxSubmission(SandboxSubmission.Disposition.ACCEPTED, operation, NOW, null);
         }
-        @Override public SandboxOperationStatus status(SandboxOperationHandle operation) { return status; }
-        @Override public SandboxOperationStatus cancel(SandboxOperationHandle operation) { return status; }
-        @Override public SandboxOperationStatus observe(SandboxExecutionIdentity identity) { observeCount++; return status; }
+        @Override public SandboxOperationStatus status(SandboxOperationHandle operation) { return current(); }
+        @Override public SandboxOperationStatus cancel(SandboxOperationHandle operation) { return current(); }
+        @Override public SandboxOperationStatus observe(SandboxExecutionIdentity identity) { observeCount++; return current(); }
+        private SandboxOperationStatus current() {
+            return unknown ? new SandboxOperationStatus(SandboxExecutionState.UNKNOWN, operation.identity(), operation, NOW, null) : status;
+        }
     }
 
     private static final class MemoryJournal implements SandboxOperationJournal {

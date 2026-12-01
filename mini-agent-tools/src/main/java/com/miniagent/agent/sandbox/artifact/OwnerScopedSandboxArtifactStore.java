@@ -87,6 +87,18 @@ public final class OwnerScopedSandboxArtifactStore {
     }
 
     /** Reads an exact owner-scoped output digest without exposing a host path. */
+    public String putReceiptBlob(SandboxExecutionRequest request, byte[] content, long maximumBytes) throws IOException {
+        if (request == null) throw new IllegalArgumentException("sandbox request is required");
+        Scope scope = currentScope();
+        if (!request.identity().tenantId().equals(scope.tenantId())
+                || !request.identity().ownerId().equals(scope.ownerId())
+                || !request.identity().sessionId().equals(scope.sessionId()))
+            throw new SecurityException("sandbox output publication differs from the current owner/session");
+        requireBaseUnchanged();
+        return ownerStore(ownerDirectoryKey(scope.tenantId(), scope.ownerId()), false)
+                .putReceiptBlob(content, maximumBytes);
+    }
+
     public java.io.InputStream openReceiptBlob(SandboxExecutionRequest request, String digest, long maximumBytes) throws IOException {
         if (request == null) throw new IllegalArgumentException("sandbox request is required");
         Scope scope = currentScope();

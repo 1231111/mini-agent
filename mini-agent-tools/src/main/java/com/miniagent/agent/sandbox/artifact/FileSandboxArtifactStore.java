@@ -100,6 +100,27 @@ public final class FileSandboxArtifactStore {
     }
 
     /** Opens an owner-scoped receipt blob after bounded size and content-address verification. */
+    String putReceiptBlob(byte[] content, long maximumBytes) throws IOException {
+        if (content == null || maximumBytes <= 0 || maximumBytes > SandboxBundleCodec.DEFAULT_MAX_BUNDLE_BYTES
+                || content.length > maximumBytes) throw new IOException("sandbox output exceeds its byte limit");
+        byte[] frozen = content.clone();
+        String digest = SandboxCanonicalizer.sha256(frozen);
+        requireUnchangedDirectories();
+        Path target = root.resolve(digest + ".blob");
+        try {
+            AtomicFiles.writeNewExistingParent(target, output -> {
+                requireUnchangedDirectories(); output.write(frozen); requireUnchangedDirectories();
+            });
+        } catch (FileAlreadyExistsException existing) {
+            // A content address is reusable only after re-reading the exact bytes.
+        }
+        try (InputStream verified = openReceiptBlob(digest, maximumBytes)) {
+            if (!java.util.Arrays.equals(frozen, verified.readAllBytes()))
+                throw new IOException("sandbox output publication differs");
+        }
+        return digest;
+    }
+
     InputStream openReceiptBlob(String sha256, long maximumBytes) throws IOException {
         if (sha256 == null || !sha256.matches("[a-f0-9]{64}") || maximumBytes <= 0
                 || maximumBytes > SandboxBundleCodec.DEFAULT_MAX_BUNDLE_BYTES)

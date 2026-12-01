@@ -1,10 +1,22 @@
 # 生产闭环优化进度
 
-> **当前源码状态（2026-12-01）：** `sandbox_exec` 已接到托管协调器、持久操作账本、owner-scoped 输入/输出 CAS 与 `ToolResult` opaque capability；Spring 仅在显式启用且安装材料通过校验时注册本机 VM provider。当前 Windows/JVM 没有受支持的原生描述符快照后端，因此创建输入快照失败并在派发前拒绝。Linux 原生读取器有独立 Linux/JNA 验收；macOS、Windows 快照及三平台安全句柄 writer、实际 guest/helper、输出 CAS 部署实例均未完成。这个接线进度不等于 VM 可用或生产验收通过。
+> **最新真实模型端到端验收（2026-12-01）：通过。** `.verify/_wasmtime-acceptance/live-xDEFGQ/report.json` 验证了真实失败 → 错误诊断 → candidate 修复 → 重规划 → 原 command 重试 → 独立结果验收 → `DONE/SUCCESS`。验收脚本收尾会先停止新付费请求、等待在途请求完成用量结算，再关闭应用并重新计算总 verdict，避免后台记忆请求造成假 PASS。全量定向 Java 回归 **228 项通过**，Node 验收脚本 **23 项通过**。范围仍是 Windows 本机 Wasmtime/Python WASI；生产发布门禁保持关闭。
 
-当前环境没有设置真实模型验收所需的专用 endpoint/key；源码已有隔离的 live UI artifact 评测入口，但本轮没有模型请求。数据库客户端的 MySQL/Redis 隔离容器验收不等于两个独立应用进程故障演练。生产 readiness 仍由文件能力与 fenced writer 闸门拒绝启动，保持失败关闭。
+> **2026-12-01 候选绑定修复：** 最新真实调用中，被拒候选仅比已接受恢复图少末尾 LF；后一次完全一致的调用已成功。现对已校验的 compute 恢复节点直接派发冻结参数，不再要求模型重复生成；派发仍经工具管线、恢复守卫及签名回执验证，Hook 不得改写该绑定请求。裁判格式错误增加固定诊断码与使用同一冻结证据的有界重评。针对性离线回归 91 项通过，日志 `.verify/20261201-frozen-recovery-judge-tests-r2.log`；本次未调用真实模型，不能据此宣称生产闭环通过。
 
-生产目标按本次用户选择固定为：Windows、macOS、Linux 各自在本机运行隔离执行器，允许本机虚拟机；不使用远程 Linux runner 代替其他平台的本机执行。
+> **2026-12-01 分项复测：** 最新真实报告 `.verify/_wasmtime-acceptance/live-EXdN1j/report.json` 为 FAIL / WAITING。真实执行已观察到失败、恢复重规划和修复后重新执行成功，但裁判回复格式无效，重评触及 12 次请求上限；旧日志截断了原始回复，无法确定该次缺少哪一个字段。报告还提示 `SANDBOX_RECEIPT_INVALID`，最终闭环未通过。恢复、验收、动作日志离线测试分别为 20、23、14 项通过。本轮记录 78,796 tokens，美元费用未验证。
+
+> **此前真实验收（2026-12-01）：未通过。** `.verify/_wasmtime-acceptance/live-iTgdZA/report.json` 为 `FAIL`，任务 `WAITING / RECOVERY_ANALYSIS_BLOCKED`：本机首次沙箱执行产生真实断言失败，恢复分析模型调用报 `InternalServerException`，尚未重规划或重新执行；当前信息不足以判定是服务方还是网络原因。最近定向 Java 测试 110 项通过、2 项跳过，Node 验收脚本测试 15 项通过，不构成生产闭环通过。Windows worker 仍以应用操作系统用户运行；macOS、Linux 和鸿蒙尚未完成实机执行验收，`prod` 门禁保持关闭。动作日志两组历史分别读取并复核，非原子快照，仍有并发窗口。
+
+补充：计量代理已修复未收到可靠用量时未阻断后续请求的问题，Node 离线测试现为 17 项通过；历史报告不能证明失败请求的用量完整，修复后已运行上方记录的有界实测。
+
+> **当前执行方案（2026-12-01）：** 用户已选择 **本机 Wasmtime + WASI** 作为智能体执行架构，不依赖 Docker、Guest OS 或远程 Linux runner。`sandbox_exec` 当前接入 `wasi-python-inline-v1`：`command` 是固定验收程序，可选 `candidate` 是可修正实现；DAG 重规划保留原验收程序，只改候选输入。CAS 与签名回执绑定两段源码，省略 `candidate` 仍支持旧式直接内联执行。独立 worker 不挂载宿主工作区。能力、安装方式、资源语义与剩余门槛以 [Wasmtime 执行方案](WASMTIME_EXECUTION.md) 为准。下文 VM/helper/guest 与旧 shell profile 的批次记录是迁移前历史，不代表当前选型或当前启动步骤。
+
+先前报告 `.verify/_wasmtime-acceptance/live-labC7P/report.json` 同样为 **FAIL**：初始候选触发真实断言失败后，模型保留固定 `command`、修正 `candidate`，系统重规划并实际再次执行，第二次输出 `[1,0,-2,7,-120]`；但任务最终状态为 `WAITING`。该轮验收模型回复缺少必填 `schemaVersion`，严格解析未通过。旧验收脚本将合法 `todo` 记账误报，并混合了独立结果和最终答复诊断；现已分别检查。测试代码提供修正输入不能作为模型自主闭环证据。已有数据客户端测试与应用 smoke 也不替代任务多进程故障恢复、旧 worker fencing 或生产部署验收。`WasmtimeSandboxConfiguration` 仍拒绝 `prod` 启动；证据汇总见 [Wasmtime 执行方案](WASMTIME_EXECUTION.md#当前验证与剩余生产门槛)。
+
+验证器重规划基于未见过的验证错误签名继续有界尝试，重复签名仍停止，每个候选都须通过完整校验。初始规划的瞬时格式错误可保留上一版真实图和校验报告，在既有预算内继续修正，坏图不能调度。运行时交付/命令/恢复策略从语义约束文本中分离为带来源标记的结构字段；WASI 纯计算使用 `compute` 工具面，执行工具为 `sandbox_exec` 并允许受控 `todo` 记账，与修改工作区代码的 `code` capability 分开。最近定向 Java 回归和应用打包见 `.verify/20261201-journal-receipt-recovery-build.log`；Node 验收脚本见 `.verify/20261201-wasi-acceptance-final-node.log`。真实模型报告中的源码、产物摘要限定了证据范围，生产门禁保持关闭。
+
+生产目标保持 Windows、macOS、Linux 各自在本机运行隔离执行器，实施方式已收敛为 Wasmtime/WASI。候选与验收程序仍处于同一 WASI/Python 信任域，业务验收需要宿主独立预期值或隐藏检查。当前内联 Python profile 不提供 Java/Node 项目工具链或工作区测试能力，候选拆分不能解除项目代码测试门禁。后续实际报告由对应源码、平台、运行时摘要及独立预期结果共同限定范围。
 
 ## 已落地的第一批增量
 

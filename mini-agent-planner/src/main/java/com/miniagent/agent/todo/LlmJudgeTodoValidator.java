@@ -15,7 +15,7 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.request.ChatRequest;
-import dev.langchain4j.model.chat.request.ChatRequestParameters;
+import dev.langchain4j.model.chat.request.ResponseFormat;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.annotation.Order;
@@ -36,7 +36,7 @@ import java.util.regex.Pattern;
 /**
  * 可选语义裁判：done_when = llm_judge:&lt;评判标准&gt;
  * evidence 为待评判文本，或指向文件的路径。
- * 模型须返回首行 PASS 或 FAIL。
+ * 模型返回完整版本化 JSON；历史两行协议只用于既有兼容模式。
  */
 @Slf4j
 @Component
@@ -60,12 +60,20 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
                 只输出一个严格 JSON 对象（无代码围栏、无其它字段），使用下一条数据中的 criterionId 原值：
                 {"schemaVersion":1,"criterionId":"原值","verdict":"PASS|FAIL", "kind":"NONE|MISSING_EVIDENCE|PROCESS_EVIDENCE_GAP|ARTIFACT_DEFECT|JUDGE_UNAVAILABLE",
                  "reason":"简短理由","missingEvidence":[],"nextAction":"NONE|COLLECT_EVIDENCE|FIX_ARTIFACT|WAIT_FOR_JUDGE"}
+                七个字段全部必填，schemaVersion 必须是整数 1；即使是常量或空数组也不能省略。
+                reason 简短说明事实即可，优先控制在120字以内，为完整协议字段保留输出空间。
                 PASS 必须 kind=NONE、missingEvidence=[]、nextAction=NONE。
                 FAIL 必须明确归因：事实证据尚未提交且可以只读补取时，kind=MISSING_EVIDENCE、missingEvidence列出最多16项冻结条件的具体缺口，nextAction=COLLECT_EVIDENCE；
                 冻结条件要求的工具操作或先后顺序缺少真实执行回执时，kind=PROCESS_EVIDENCE_GAP、missingEvidence列出待补的过程事实，nextAction=COLLECT_EVIDENCE。
                 EXECUTION_EVIDENCE 中 claims 是执行模型的提交说明，不能据此推断 search/read/命令等操作确实执行；
-                observations 才是调度器从同一节点当前轮成对调用与工具返回构造的记录。按 sequence、batch、callMessageIndex、resultMessageIndex核对顺序；
-                observations 的 toolName/arguments/status/receipt 分别是工具名、实际参数、执行状态与工具返回；
+                observations 通常是调度器从当前轮成对调用与工具返回构造的记录。若 observationBasis=VERIFIED_OPERATION_AND_EFFECT_JOURNAL_ORDER，
+                observations 则是系统重新读取并复验原操作与效果日志、签名沙箱回执及输入快照后形成的历史调用投影；
+                其 representation=REVALIDATED_ORIGINAL_OPERATION_LOGICAL_SEQUENCE、verifiedBy=MANAGED_SANDBOX_COORDINATOR_AND_INPUT_SNAPSHOT、
+                sequenceBasis=VERIFIED_OPERATION_AND_EFFECT_JOURNAL_ORDER 且 observationBasis 相同时，是该失败-成功过程的权威记录，
+                可用于核对实际 command/candidate、完整失败和成功回执及顺序；不需要伪造 callMessageIndex/resultMessageIndex。
+                按 sequence 和明确的 sequenceBasis 核对顺序；observations 的 toolName/arguments/status/receipt 分别是工具名、实际参数、执行状态与工具返回；
+                userRequestMetadata.kind=USER_REQUEST_METADATA_DECLARATION 且 source=USER_MESSAGE_DECLARATION 时，只证明 value 是原始用户消息中的明确声明；
+                它可以证明“用户要求的标签/文字是什么”，不证明工具已将标签写入文件、执行环境或外部对象。不得在 criterion 未要求应用标签时追加此要求。
                 同一 batch 的多工具可以并行返回，不能将数组位置误认成完成先后顺序。
                 unpaired/omitted/claimsTruncated/truncated 表示材料不完整；缺失或截断的字段不能被当成成功证明或产物缺陷。
                 sourceExcerpt 是系统从实际来源回执逐字选出的完整短摘录；quote 是原文片段而非模型摘要，originalReceiptSha256 关联原回执，rangeStart/rangeEnd 指出片段范围。
@@ -105,6 +113,8 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
     /** Production must never let the executor grade itself when its separate judge is unavailable. */
     @Value("${agent.planner.require-independent-judge:false}")
     private boolean requireIndependentJudge;
+    @Value("${agent.planner.structured-json-response:false}")
+    private boolean structuredJsonResponse;
 
     private volatile ChatModel dedicatedJudge;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -199,7 +209,7 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
         return validateFeedback(item, evidence).legacyError();
     }
 
-    /** Typed semantic verdict. A malformed response never authorizes a retry or a success. */
+    /** Typed semantic verdict. A malformed response never authorizes task replay or success. */
     public AcceptanceFeedback validateFeedback(TaskTodoStore.TodoItem item, String evidence) {
         if (Objects.isNull(item)) {
             return AcceptanceFeedback.invalid("", "校验项为空");
@@ -250,31 +260,66 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
                 return AcceptanceFeedback.unavailable(criteria, "llm_judge 未配置评判模型");
             }
             String session = AgentLoop.getCurrentSession();
-            checkBudget(session, 0);
-            List<ChatMessage> messages = List.of(SystemMessage.from(instructions), UserMessage.from(data));
-            ChatRequest request = ChatRequest.builder().messages(messages)
-                    .parameters(ChatRequestParameters.builder().maxOutputTokens(MAX_OUTPUT_TOKENS).build()).build();
-            ChatResponse resp = modelCallControl == null ? judge.chat(request)
-                    : modelCallControl.call(() -> judge.chat(request));
-            long input = resp != null && resp.tokenUsage() != null && resp.tokenUsage().inputTokenCount() != null
-                    ? resp.tokenUsage().inputTokenCount() : promptBytes;
-            long output = resp != null && resp.tokenUsage() != null && resp.tokenUsage().outputTokenCount() != null
-                    ? resp.tokenUsage().outputTokenCount()
-                    : (resp == null || resp.aiMessage() == null || resp.aiMessage().text() == null ? 0
-                    : resp.aiMessage().text().getBytes(StandardCharsets.UTF_8).length);
-            String usageEventId = java.util.UUID.randomUUID().toString();
-            checkBudget(session, input + output, usageEventId, input, output);
-            TokenUsageTracker.add(session, usageEventId,
-                    executionControl == null ? null : executionControl.userId(session), input, output, 0);
-            String text = Objects.isNull(resp) || Objects.isNull(resp.aiMessage()) || Objects.isNull(resp.aiMessage().text())
-                    ? "" : resp.aiMessage().text().trim();
-            log.info("llm_judge 原始回复: {}", text.length() > 200 ? text.substring(0, 200) + "…" : text);
-            return AcceptanceFeedback.parse(text, criteria);
+            // A malformed envelope is not a verdict. Re-evaluate the same
+            // immutable criterion and complete evidence once; never feed the
+            // prior response into the second judgment or fill its fields in.
+            AcceptanceFeedback.ParseResult previous = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String attemptInstructions = instructions + (previous == null ? "" : protocolRetryInstructions(previous));
+                long attemptPromptBytes = attemptInstructions.getBytes(StandardCharsets.UTF_8).length
+                        + data.getBytes(StandardCharsets.UTF_8).length;
+                if (attemptPromptBytes + MAX_OUTPUT_TOKENS + MESSAGE_FRAMING_RESERVE > effectiveContextWindow()) {
+                    return AcceptanceFeedback.unavailable(criteria,
+                            "llm_judge 完整重评协议与原始证据超出上下文预算；证据保持不变，尚未验证");
+                }
+                List<ChatMessage> messages = List.of(SystemMessage.from(attemptInstructions), UserMessage.from(data));
+                var builder = ChatRequest.builder().messages(messages).maxOutputTokens(MAX_OUTPUT_TOKENS);
+                if (structuredJsonResponse) builder.responseFormat(ResponseFormat.JSON);
+                ChatRequest request = builder.build();
+                checkBudget(session, 0);
+                ChatResponse resp = modelCallControl == null ? judge.chat(request)
+                        : modelCallControl.call(() -> judge.chat(request));
+                long input = resp != null && resp.tokenUsage() != null && resp.tokenUsage().inputTokenCount() != null
+                        ? resp.tokenUsage().inputTokenCount() : attemptPromptBytes;
+                long output = resp != null && resp.tokenUsage() != null && resp.tokenUsage().outputTokenCount() != null
+                        ? resp.tokenUsage().outputTokenCount()
+                        : (resp == null || resp.aiMessage() == null || resp.aiMessage().text() == null ? 0
+                        : resp.aiMessage().text().getBytes(StandardCharsets.UTF_8).length);
+                String usageEventId = java.util.UUID.randomUUID().toString();
+                checkBudget(session, input + output, usageEventId, input, output);
+                TokenUsageTracker.add(session, usageEventId,
+                        executionControl == null ? null : executionControl.userId(session), input, output, 0);
+                String text = Objects.isNull(resp) || Objects.isNull(resp.aiMessage()) || Objects.isNull(resp.aiMessage().text())
+                        ? "" : resp.aiMessage().text().trim();
+                AcceptanceFeedback.ParseResult parsed = AcceptanceFeedback.parseWithDiagnostic(text, criteria);
+                AcceptanceFeedback verdict = parsed.feedback();
+                if ((structuredJsonResponse || attempt > 0) && verdict.protocol() == AcceptanceFeedback.Protocol.LEGACY) {
+                    verdict = AcceptanceFeedback.invalid(criteria, "LLM 语义验收回复格式无效，尚未验证：LEGACY_NOT_ALLOWED");
+                    parsed = new AcceptanceFeedback.ParseResult(verdict, "LEGACY_NOT_ALLOWED", List.of());
+                }
+                log.info("llm_judge 判定协议 attempt={} code={} fields={} protocol={} responseChars={} responseSha256={} finishReason={}",
+                        attempt + 1, parsed.errorCode(), parsed.fields(), verdict.protocol(), text.length(), evidenceSha256(text),
+                        resp == null || resp.finishReason() == null ? "UNKNOWN" : resp.finishReason().name());
+                if (verdict.kind() != AcceptanceFeedback.FailureKind.INVALID_RESPONSE || attempt == 1) return verdict;
+                previous = parsed;
+                log.warn("llm_judge 回复格式无效，使用相同冻结证据重新评判一次");
+            }
+            throw new IllegalStateException("unreachable judge retry state");
         } catch (Exception e) {
             ModelCallControl.rethrowIfStopped(e);
-            log.warn("llm_judge 调用失败: {}", e.getMessage());
-            return AcceptanceFeedback.unavailable(criteria, "llm_judge 调用失败: " + e.getMessage());
+            log.warn("llm_judge 调用失败 type={}", e.getClass().getSimpleName());
+            return AcceptanceFeedback.unavailable(criteria, "llm_judge 调用失败，原始证据保留，尚未验证");
         }
+    }
+
+    /** Parser-generated protocol facts only; no prior model response is replayed or repaired into a verdict. */
+    static String protocolRetryInstructions(AcceptanceFeedback.ParseResult previous) {
+        return "\n本次为唯一一次协议重评。上一回复的协议错误码=" + previous.errorCode()
+                + "，涉及固定字段=" + String.join(",", previous.fields())
+                + "。重新依据下一条完全相同的冻结标准和证据独立判定，不沿用上一判定。"
+                + "必须返回完整且仅含七个字段的 JSON 对象：schemaVersion、criterionId、verdict、kind、reason、missingEvidence、nextAction。"
+                + "schemaVersion 必须为整数1；criterionId 逐字复制下一条数据的值；reason 简短，保留所有字段。"
+                + "不得返回两行 PASS/FAIL、Markdown、额外字段或自动跳过证据不足的条件。";
     }
 
     private void checkBudget(String session, long tokens) {

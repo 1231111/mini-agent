@@ -95,6 +95,25 @@ public interface ActionJournal {
     Optional<ActionJournalEntry> latest(ActionJournalKey key);
     List<ActionJournalEntry> unresolved();
 
+    /** Link the exact two committed RUNNING attempts before the sandbox provider can be dispatched. */
+    default void bindSandboxOperation(SandboxOperationCorrelation correlation) {
+        throw new UnsupportedOperationException("SANDBOX_CORRELATION_PERSISTENCE_REQUIRED");
+    }
+
+    /** Resolve only the original identity for one trusted effect attempt; the selector grants no authority. */
+    default Optional<SandboxOperationCorrelation> sandboxOperation(ActionJournalKey effect, int effectAttempt) {
+        throw new UnsupportedOperationException("SANDBOX_CORRELATION_PERSISTENCE_REQUIRED");
+    }
+
+    default Optional<SandboxOperationCorrelation> sandboxOperationByReceipt(String effectReceiptId, int effectAttempt) {
+        throw new UnsupportedOperationException("SANDBOX_CORRELATION_PERSISTENCE_REQUIRED");
+    }
+
+    /** Atomically settle the paired original attempts using coordinator-issued, freshly revalidated authority. */
+    default void resolveManagedSandboxOutcome(SandboxOperationResolution resolution) {
+        throw new UnsupportedOperationException("SANDBOX_RECONCILIATION_ATOMIC_SETTLEMENT_REQUIRED");
+    }
+
     /**
      * Return an SQL-bounded, append-only view of state transitions for a receipt.
      * Production implementations must validate the opaque receipt digest and enforce

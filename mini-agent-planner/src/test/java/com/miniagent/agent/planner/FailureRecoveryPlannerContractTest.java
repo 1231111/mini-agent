@@ -2,7 +2,9 @@ package com.miniagent.agent.planner;
 
 import com.miniagent.agent.todo.AcceptanceFeedback;
 import com.miniagent.agent.core.ExecutionControl;
+import com.miniagent.agent.core.AgentLoop;
 import com.miniagent.agent.core.ModelCallControl;
+import com.miniagent.agent.core.TaskExecutionContext;
 import com.miniagent.agent.core.TokenUsageTracker;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.model.chat.ChatModel;
@@ -27,6 +29,39 @@ import static org.mockito.Mockito.verify;
 
 /** Contract tests for model-driven recovery diagnosis; no UI or computer control. */
 class FailureRecoveryPlannerContractTest {
+    @Test
+    void computeRecoveryDiagnosesRealInlineFailureWithoutInventingWorkspaceRepair() {
+        String harness = "assert candidate.solve([2, 3]) == 6";
+        TaskNode node = new TaskNode("inspect", "离线乘积结果", "compute", List.of(), List.of(),
+                List.of("product-result"), TaskNodeStatus.FAILED, 50, DoneWhen.command(harness), "sandbox_exec",
+                Map.of("command", harness, "candidate", "def solve(values): return 0"),
+                "", List.of(), "AssertionError", 0, "");
+        StateSnapshot snapshot = state().withGraph(new TaskGraph(List.of(node)));
+        AtomicReference<ChatRequest> captured = new AtomicReference<>();
+        ChatModel model = mock(ChatModel.class);
+        ChatResponse response = mock(ChatResponse.class);
+        when(response.aiMessage()).thenReturn(AiMessage.from("""
+                {"schemaVersion":1,"sessionId":"recovery-session","executionId":"recovery-execution",
+                 "planVersion":1,"nodeId":"inspect","action":"REPLAN","rootCause":"The candidate failed its assertion.",
+                 "nextSteps":["Correct only the candidate and rerun the frozen acceptance."],"evidenceNeeded":[]}
+                """));
+        when(model.chat(any(ChatRequest.class))).thenAnswer(invocation -> {
+            captured.set(invocation.getArgument(0));
+            return response;
+        });
+
+        var decision = new FailureRecoveryPlanner(null).analyze(model, snapshot, node, failure(node),
+                null, "AssertionError: expected 6, got 0", List.of("sandbox_exec", "todo"));
+
+        assertThat(decision.action()).isEqualTo(FailureRecoveryPlanner.Action.REPLAN);
+        assertThat(captured.get().messages().get(0).toString())
+                .contains("capability=compute", "只更新 candidate", "逐字保留完整 command", "没有源码文件路径需要读回")
+                .contains("不要虚构 read_file", "UNKNOWN", "实际签名回执和独立结果验收")
+                .contains("对于工作区源码交付", "修复节点必须依赖真实读取节点");
+        assertThat(captured.get().messages().get(1).toString())
+                .contains("compute", harness, "AssertionError: expected 6, got 0");
+    }
+
     @Test
     void validDecisionIsIdentityFencedAndRequestSeparatesClaimsFromFrozenContract() {
         StateSnapshot snapshot = state();
@@ -199,14 +234,116 @@ class FailureRecoveryPlannerContractTest {
         }
     }
 
+    @Test
+    void scopedGraphIdentityUsesTheRawRunLeaseAndUsageSession() {
+        String runtimeSession = "recovery-session";
+        String scopedSession = runtimeSession + "#1";
+        String runToken = "recovery-scoped-run";
+        StateSnapshot snapshot = state(scopedSession);
+        TaskNode node = snapshot.graph().byId("inspect");
+        ChatModel model = recoveryModel(snapshot);
+        ExecutionControl control = new ExecutionControl(60_000, 8, 100_000);
+        control.start(runtimeSession, null, 7L, runToken);
+        TokenUsageTracker.clear(runtimeSession);
+        TokenUsageTracker.clear(scopedSession);
+        String previousSession = AgentLoop.getCurrentSession();
+        AgentLoop.setCurrentSession(runtimeSession);
+        try (var ignored = TaskExecutionContext.bindRun(runToken)) {
+            FailureRecoveryPlanner.Decision decision = new FailureRecoveryPlanner(
+                    new ModelCallControl(control), control).analyze(model, snapshot, node,
+                    failure(node), null, ExecutionEvidence.claims("actual assertion failed"),
+                    List.of("sandbox_exec"), runtimeSession);
+
+            assertThat(decision.action()).isEqualTo(FailureRecoveryPlanner.Action.REPLAN);
+            assertThat(decision.sessionId()).isEqualTo(scopedSession);
+            assertThat(decision.executionId()).isEqualTo(snapshot.executionId());
+            assertThat(control.stopReason(runtimeSession)).isEqualTo(ExecutionControl.StopReason.NONE);
+            assertThat(control.estimatedTokens(runtimeSession)).isPositive();
+            assertThat(TokenUsageTracker.get(runtimeSession).llmCalls).isEqualTo(1);
+            assertThat(TokenUsageTracker.get(scopedSession).llmCalls).isZero();
+            verify(model, times(1)).chat(any(ChatRequest.class));
+        } finally {
+            if (previousSession == null) AgentLoop.clearCurrentSession();
+            else AgentLoop.setCurrentSession(previousSession);
+            control.finish(runtimeSession, runToken);
+            TokenUsageTracker.clear(runtimeSession);
+            TokenUsageTracker.clear(scopedSession);
+        }
+    }
+
+    @Test
+    void scopedGraphStillHonorsAnActualRawRunCancellation() {
+        String runtimeSession = "cancelled-recovery";
+        String runToken = "cancelled-recovery-run";
+        StateSnapshot snapshot = state(runtimeSession + "#1");
+        TaskNode node = snapshot.graph().byId("inspect");
+        ChatModel model = mock(ChatModel.class);
+        ExecutionControl control = new ExecutionControl(60_000, 8, 100_000);
+        control.start(runtimeSession, null, runToken);
+        control.cancel(runtimeSession, runToken);
+        try (var ignored = TaskExecutionContext.bindRun(runToken)) {
+            assertThatThrownBy(() -> new FailureRecoveryPlanner(null, control).analyze(
+                    model, snapshot, node, failure(node), null, ExecutionEvidence.claims("failure"),
+                    List.of("sandbox_exec"), runtimeSession))
+                    .isInstanceOfSatisfying(ModelCallControl.StoppedException.class,
+                            stopped -> assertThat(stopped.reason()).isEqualTo(ExecutionControl.StopReason.CANCELLED));
+            verify(model, org.mockito.Mockito.never()).chat(any(ChatRequest.class));
+        } finally {
+            control.finish(runtimeSession, runToken);
+        }
+    }
+
+    @Test
+    void scopedGraphStillHonorsTheRawRunDeadline() throws InterruptedException {
+        String runtimeSession = "expired-recovery";
+        String runToken = "expired-recovery-run";
+        StateSnapshot snapshot = state(runtimeSession + "#1");
+        TaskNode node = snapshot.graph().byId("inspect");
+        ChatModel model = mock(ChatModel.class);
+        ExecutionControl control = new ExecutionControl(1_000, 8, 100_000);
+        control.start(runtimeSession, null, runToken);
+        try (var ignored = TaskExecutionContext.bindRun(runToken)) {
+            Thread.sleep(1_100);
+            assertThatThrownBy(() -> new FailureRecoveryPlanner(null, control).analyze(
+                    model, snapshot, node, failure(node), null, ExecutionEvidence.claims("failure"),
+                    List.of("sandbox_exec"), runtimeSession))
+                    .isInstanceOfSatisfying(ModelCallControl.StoppedException.class,
+                            stopped -> assertThat(stopped.reason()).isEqualTo(ExecutionControl.StopReason.DEADLINE_EXCEEDED));
+            verify(model, org.mockito.Mockito.never()).chat(any(ChatRequest.class));
+        } finally {
+            control.finish(runtimeSession, runToken);
+        }
+    }
+
+    private static ChatModel recoveryModel(StateSnapshot snapshot) {
+        ChatModel model = mock(ChatModel.class);
+        ChatResponse response = mock(ChatResponse.class);
+        when(response.aiMessage()).thenReturn(AiMessage.from("""
+                {"schemaVersion":1,"sessionId":"%s","executionId":"%s",
+                 "planVersion":1,"nodeId":"inspect","action":"REPLAN","rootCause":"The candidate failed its assertion.",
+                 "nextSteps":["Correct the candidate and repeat the frozen acceptance."],"evidenceNeeded":[]}
+                """.formatted(snapshot.sessionId(), snapshot.executionId())));
+        when(model.chat(any(ChatRequest.class))).thenReturn(response);
+        return model;
+    }
+
+    private static FailureDiagnosis failure(TaskNode node) {
+        return new FailureDiagnosis(FailureClass.REWRITE_GRAPH, FailureKind.EVAL_FAILED,
+                node.id(), "sandbox_exec", "assertion failed", "replan the candidate");
+    }
+
     private static StateSnapshot state() {
+        return state("recovery-session");
+    }
+
+    private static StateSnapshot state(String sessionId) {
         PlannerStateStore store = new PlannerStateStore();
         Goal goal = new Goal("goal-recovery", "inspect the source and complete the task", "", "research",
                 Map.of(), List.of(), List.of());
         TaskNode node = new TaskNode("inspect", "Inspect source", "file_read", List.of(), List.of(),
                 List.of("source-facts"), TaskNodeStatus.FAILED, 90, DoneWhen.note(), "",
                 "previous failure", 0, "");
-        return store.init("recovery-session", "recovery-execution", goal, new TaskGraph(List.of(node)),
+        return store.init(sessionId, "recovery-execution", goal, new TaskGraph(List.of(node)),
                 TaskIntent.fromGoal(goal));
     }
 }

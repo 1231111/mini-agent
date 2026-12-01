@@ -81,8 +81,8 @@ public final class ManagedSandboxExecutionCoordinator {
                 || registry.descriptor().runnerPlatform() != host
                 || registry.acceptanceEvidence().clientPlatform() != host
                 || registry.acceptanceEvidence().runnerPlatform() != host
-                || !registry.descriptor().capabilities().containsAll(MANDATORY_CAPABILITIES))
-            throw new SandboxProviderUnavailableException("managed execution requires an attested local micro-VM on the current platform");
+                || !SandboxExecutionProfiles.supports(registry.descriptor()))
+            throw new SandboxProviderUnavailableException("managed execution requires an accepted local WASM or VM isolation profile on the current platform");
         binding = new SandboxOperationJournal.ProviderBinding(registry.descriptor().providerId(),
                 SandboxCanonicalizer.descriptorDigest(registry.descriptor()),
                 registry.acceptanceEvidence().signedEvidenceDigest());
@@ -105,7 +105,7 @@ public final class ManagedSandboxExecutionCoordinator {
         requireCurrentScope(request.identity());
         Objects.requireNonNull(cancellationRequested, "cancellation signal is required");
         Budget budget = new Budget(waitBudget);
-        if (!request.policy().requiredCapabilities().containsAll(MANDATORY_CAPABILITIES))
+        if (!request.policy().requiredCapabilities().containsAll(SandboxExecutionProfiles.mandatory(request.requestedLimits())))
             throw new SandboxProviderUnavailableException("managed execution policy lacks mandatory local isolation and lifecycle guarantees");
         registry.requireCompatible(request);
         try {

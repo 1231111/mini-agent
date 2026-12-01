@@ -81,11 +81,19 @@ public final class ManagedSandboxRequestFactory {
             ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".secret", ".secrets", ".token");
 
     private final OwnerScopedSandboxArtifactStore artifactStore;
+    private final boolean wasiInline;
     private final SandboxBundleCodec codec = new SandboxBundleCodec();
 
     public ManagedSandboxRequestFactory(OwnerScopedSandboxArtifactStore artifactStore) {
-        this.artifactStore = Objects.requireNonNull(artifactStore, "owner-scoped sandbox artifact store is required");
+        this(artifactStore, false);
     }
+
+    public ManagedSandboxRequestFactory(OwnerScopedSandboxArtifactStore artifactStore, boolean wasiInline) {
+        this.artifactStore = Objects.requireNonNull(artifactStore, "owner-scoped sandbox artifact store is required");
+        this.wasiInline = wasiInline;
+    }
+
+    public boolean usesInlineWasi() { return wasiInline; }
 
     /**
      * Creates an immutable input snapshot and publishes it to the current owner's CAS.
@@ -93,9 +101,29 @@ public final class ManagedSandboxRequestFactory {
      */
     public SandboxExecutionRequest create(UUID executionId, UUID actionId, String command,
                                           int timeoutSeconds, Path workspace) throws IOException {
+        return create(executionId, actionId, command, null, timeoutSeconds, workspace);
+    }
+
+    /** The optional candidate is separate from the frozen acceptance harness and is included in the same immutable CAS input. */
+    public SandboxExecutionRequest create(UUID executionId, UUID actionId, String command, String candidate,
+                                          int timeoutSeconds, Path workspace) throws IOException {
         if (executionId == null || actionId == null) throw new IllegalArgumentException("sandbox execution and action ids are required");
         byte[] commandBytes = encodeCommand(command);
+        byte[] candidateBytes = encodeCandidate(candidate);
+        if (candidateBytes != null && commandBytes.length + candidateBytes.length > MAX_COMMAND_BYTES)
+            throw new IllegalArgumentException("sandbox harness and candidate exceed their combined UTF-8 byte limit");
         Scope scope = currentScope();
+        if (wasiInline) {
+            SandboxInputArtifact input = artifactStore.putInput(inlineEntries(commandBytes, candidateBytes));
+            SandboxExecutionIdentity identity = new SandboxExecutionIdentity(scope.tenantId(), scope.ownerId(),
+                    scope.sessionId(), executionId, actionId);
+            if (!scope.equals(currentScope())) throw new SecurityException("sandbox owner changed during input publication");
+            SandboxResourceLimits limits = wasiLimits(timeoutSeconds);
+            return new SandboxExecutionRequest(identity, input, wasiPolicy(),
+                    new SandboxCommand(SandboxExecutionProfiles.WASI_PYTHON,
+                            List.of(SandboxCommandArgument.workspacePath("input/main.py")), "input", Set.of()), limits);
+        }
+        if (candidate != null) throw new IllegalArgumentException("candidate source is supported only by the WASI profile");
         Path root = canonicalWorkspace(workspace);
         String scriptPath = commandPath(actionId);
         Snapshot snapshot = captureStable(root, scriptPath, commandBytes);
@@ -115,9 +143,18 @@ public final class ManagedSandboxRequestFactory {
 
     /** Captures and validates the workspace input without writing it to the owner's CAS. */
     public SandboxInputArtifact captureCurrentInput(UUID actionId, String command, Path workspace) throws IOException {
+        return captureCurrentInput(actionId, command, null, workspace);
+    }
+
+    public SandboxInputArtifact captureCurrentInput(UUID actionId, String command, String candidate, Path workspace) throws IOException {
         if (actionId == null) throw new IllegalArgumentException("sandbox action id is required");
         byte[] commandBytes = encodeCommand(command);
+        byte[] candidateBytes = encodeCandidate(candidate);
+        if (candidateBytes != null && commandBytes.length + candidateBytes.length > MAX_COMMAND_BYTES)
+            throw new IllegalArgumentException("sandbox harness and candidate exceed their combined UTF-8 byte limit");
         Scope scope = currentScope();
+        if (wasiInline) return codec.validate(new ByteArrayInputStream(codec.encode(inlineEntries(commandBytes, candidateBytes))));
+        if (candidate != null) throw new IllegalArgumentException("candidate source is supported only by the WASI profile");
         Snapshot snapshot = captureStable(canonicalWorkspace(workspace), commandPath(actionId), commandBytes);
         if (!scope.equals(currentScope())) throw new SecurityException("sandbox owner or workspace session changed during capture");
         return snapshot.artifact();
@@ -129,14 +166,63 @@ public final class ManagedSandboxRequestFactory {
             throw new IOException("sandbox workspace input changed after request creation");
     }
 
-    /** Recomputes the complete stable input snapshot without publishing it to the CAS. */
+    public void verifyCurrentInput(SandboxExecutionRequest request, String command, String candidate, Path workspace) throws IOException {
+        if (!matchesCurrentSnapshot(request, command, candidate, workspace))
+            throw new IOException("sandbox workspace input changed after request creation");
+    }
+
+    /**
+     * Revalidates the frozen command and owner-scoped input. A durable proof verifier
+     * has only the frozen harness, so an optional candidate is resolved from this
+     * exact request's verified CAS bundle. Live tool invocations use the overload
+     * that also compares the current candidate argument.
+     */
     public boolean matchesCurrentSnapshot(SandboxExecutionRequest request, String command, Path workspace) throws IOException {
+        return matchesCurrentSnapshot(request, command, null, workspace, false);
+    }
+
+    /** Verifies both caller-supplied pieces for a live tool invocation. */
+    public boolean matchesCurrentSnapshot(SandboxExecutionRequest request, String command, String candidate,
+                                          Path workspace) throws IOException {
+        return matchesCurrentSnapshot(request, command, candidate, workspace, true);
+    }
+
+    private boolean matchesCurrentSnapshot(SandboxExecutionRequest request, String command, String candidate,
+                                           Path workspace, boolean compareCandidate) throws IOException {
         Objects.requireNonNull(request, "sandbox request is required");
         Scope scope = currentScope();
         SandboxExecutionIdentity identity = request.identity();
         if (!identity.tenantId().equals(scope.tenantId()) || !identity.ownerId().equals(scope.ownerId())
                 || !identity.sessionId().equals(scope.sessionId()))
             throw new SecurityException("sandbox request does not match the authenticated owner and workspace session");
+        if (wasiInline) {
+            if (!request.command().executableProfileId().equals(SandboxExecutionProfiles.WASI_PYTHON)
+                    || !request.command().workingDirectory().equals("input")
+                    || !request.command().arguments().equals(List.of(SandboxCommandArgument.workspacePath("input/main.py")))
+                    || !request.command().environmentBindingIds().isEmpty()
+                    || !request.policy().equals(wasiPolicy())
+                    || request.requestedLimits().scope() != SandboxResourceLimits.Scope.WASM_STORE)
+                return false;
+            List<SandboxBundleCodec.Entry> currentEntries = readWasiEntries(request);
+            var byPath = currentEntries.stream().collect(java.util.stream.Collectors.toMap(
+                    SandboxBundleCodec.Entry::relativePath, entry -> entry));
+            var harness = byPath.get("input/main.py");
+            var sealedCandidate = byPath.get("input/candidate.py");
+            if (currentEntries.size() != byPath.size() || currentEntries.size() < 1 || currentEntries.size() > 2
+                    || harness == null || !java.util.Arrays.equals(harness.content(), encodeCommand(command))) return false;
+            if ((sealedCandidate == null) != (currentEntries.size() == 1)) return false;
+            if (compareCandidate) {
+                byte[] expectedCandidate = encodeCandidate(candidate);
+                if (expectedCandidate != null && encodeCommand(command).length + expectedCandidate.length > MAX_COMMAND_BYTES)
+                    return false;
+                if (expectedCandidate == null && sealedCandidate != null) return false;
+                if (expectedCandidate != null && (sealedCandidate == null
+                        || !java.util.Arrays.equals(sealedCandidate.content(), expectedCandidate))) return false;
+            }
+            SandboxInputArtifact current = codec.validate(new ByteArrayInputStream(codec.encode(currentEntries)));
+            return scope.equals(currentScope()) && current.equals(request.input());
+        }
+        if (candidate != null) throw new IllegalArgumentException("candidate source is supported only by the WASI profile");
         if (!request.command().executableProfileId().equals(EXECUTABLE_PROFILE)
                 || !request.command().workingDirectory().equals("workspace")
                 || !request.command().arguments().equals(List.of(SandboxCommandArgument.workspacePath(commandPath(identity.idempotencyKey())))))
@@ -166,6 +252,51 @@ public final class ManagedSandboxRequestFactory {
         byte[] encoded = codec.encode(entries);
         SandboxInputArtifact artifact = codec.validate(new ByteArrayInputStream(encoded));
         return new Snapshot(List.copyOf(entries), artifact);
+    }
+
+    private List<SandboxBundleCodec.Entry> readWasiEntries(SandboxExecutionRequest request) throws IOException {
+        try (var input = artifactStore.openVerified(request)) {
+            return new SandboxBundleCodec(70_000, 2).decode(input.readNBytes(70_001));
+        }
+    }
+
+    private static List<SandboxBundleCodec.Entry> inlineEntries(byte[] harness, byte[] candidate) {
+        if (candidate == null) return List.of(new SandboxBundleCodec.Entry("input/main.py", harness));
+        return List.of(new SandboxBundleCodec.Entry("input/candidate.py", candidate),
+                new SandboxBundleCodec.Entry("input/main.py", harness));
+    }
+
+    private static byte[] encodeCandidate(String candidate) throws IOException {
+        if (candidate == null) return null;
+        return encodeBoundedUtf8(candidate, MAX_COMMAND_BYTES, "sandbox candidate source");
+    }
+
+    private static byte[] encodeBoundedUtf8(String source, int maximum, String label) throws IOException {
+        if (source == null || source.isBlank()) throw new IllegalArgumentException(label + " is required");
+        try {
+            ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).encode(java.nio.CharBuffer.wrap(source));
+            if (encoded.remaining() <= 0 || encoded.remaining() > maximum)
+                throw new IllegalArgumentException(label + " exceeds its UTF-8 byte limit");
+            byte[] bytes = new byte[encoded.remaining()]; encoded.get(bytes);
+            for (byte value : bytes) if (value == 0) throw new IllegalArgumentException(label + " contains NUL");
+            return bytes;
+        } catch (CharacterCodingException invalidUnicode) {
+            throw new IllegalArgumentException(label + " is not valid Unicode", invalidUnicode);
+        }
+    }
+
+    public static SandboxResourceLimits wasiLimits(int timeoutSeconds) {
+        return SandboxResourceLimits.wasm(2_000_000_000L, 256L * 1024 * 1024,
+                Math.max(1, Math.min(60, timeoutSeconds)) * 1_000L, 1024L * 1024);
+    }
+
+    private static SandboxExecutionPolicy wasiPolicy() {
+        return new SandboxExecutionPolicy("offline-wasi-python-v1", "v1", SandboxExecutionProfiles.WASM_CAPABILITIES,
+                Set.of(SandboxExecutionProfiles.WASI_PYTHON), Set.of(), Set.of(), wasiLimits(60),
+                MAX_COMMAND_BYTES + 4096, 2, false,
+                new SandboxEgressPolicy(SandboxEgressPolicy.Mode.DENY_ALL, null, List.of()),
+                24L * 60 * 60 * 1000);
     }
 
     private static void requireUnreserved(String relative) {

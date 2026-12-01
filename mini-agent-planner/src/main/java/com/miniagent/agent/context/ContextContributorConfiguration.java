@@ -169,6 +169,9 @@ public class ContextContributorConfiguration {
         if (toolNames.contains("read_file")) {
             parts.add(PromptTemplates.FILE_GUIDANCE);
         }
+        if (toolNames.contains("sandbox_exec")) {
+            parts.add(PromptTemplates.WASI_EXECUTION_GUIDANCE);
+        }
         if (toolNames.contains("search_code") || toolNames.contains("ast_search")
                 || toolNames.contains("codebase_search")) {
             parts.add(PromptTemplates.CODE_TOOLS_GUIDANCE);
@@ -196,7 +199,8 @@ public class ContextContributorConfiguration {
         if (!graphOwned && (toolNames.contains("todo") || toolNames.contains("delegate_task"))) {
             parts.add(PromptTemplates.PLANNING_GUIDANCE);
         }
-        if (toolNames.contains("write_file") && (toolNames.contains("exec_command") || toolNames.contains("sandbox_exec"))) {
+        if ((toolNames.contains("write_file") || toolNames.contains("edit_file"))
+                && (toolNames.contains("exec_command") || toolNames.contains("sandbox_exec"))) {
             parts.add(PromptTemplates.VERIFICATION_GUIDANCE);
         }
         return String.join("\n\n", parts);

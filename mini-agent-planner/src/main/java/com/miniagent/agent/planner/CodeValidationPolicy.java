@@ -7,7 +7,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** Conservative checks for user-requested code changes and their test commands. */
+/** Conservative project-test command classification; an inline WASI program is not a workspace test. */
 public final class CodeValidationPolicy {
 
     private static final Pattern CODE_CHANGE_GOAL = Pattern.compile(
@@ -36,6 +36,27 @@ public final class CodeValidationPolicy {
                     + "build\\.gradle(?:\\.kts)?|settings\\.gradle(?:\\.kts)?|composer\\.json|"
                     + "gemfile|dockerfile|makefile|cmakelists\\.txt|[^/]+\\.csproj|[^/]+\\.sln)");
     private static final Pattern MODULE_HINT = Pattern.compile("(?i)(?:^|/)(mini-agent-[a-z0-9_-]+)(?:/|$)");
+    private static final Pattern INLINE_SANDBOX_CONTEXT = Pattern.compile("(?i)\\b(?:sandbox_exec|wasi|wasmtime)\\b");
+    private static final Pattern CANDIDATE_NAME = Pattern.compile("(?i)(?<![\\p{L}\\p{N}_])candidate(?![\\p{L}\\p{N}_])");
+    private static final Pattern CANDIDATE_REPAIR = Pattern.compile(
+            "(?i)(?:修复|修正|修补|修改|更新|改正|更正)\\s*`?candidate`?(?![\\p{L}\\p{N}_])|"
+                    + "\\b(?:fix|repair|correct|update|modify|edit)\\s+(?:the\\s+)?`?candidate`?(?![\\p{L}\\p{N}_])");
+    private static final Pattern OTHER_CHANGE_ACTION = Pattern.compile(
+            "(?i)(?:修改|更新|更改|变更|编辑|写入|覆盖|重构|新增|开发)|"
+                    + "\\b(?:modify|change|edit|update|write|overwrite|refactor|implement)\\b");
+    private static final Pattern NO_WORKSPACE_EDIT = Pattern.compile(
+            "(?i)(?:不需要|不要|不必|无需|不得|禁止|不)\\s*(?:修改|改动|更改|编辑|修复|写入|覆盖)\\s*"
+                    + "(?:任何|现有|当前)?\\s*(?:工作区(?:源码|代码|源文件|文件)|源代码(?:文件)?|源码文件)"
+                    + "(?=$|[。；;，,\\s])|"
+                    + "\\b(?:do\\s+not|don't|without|no\\s+need\\s+to)\\s+(?:modify|change|edit|fix|write|overwrite)\\s+"
+                    + "(?:the\\s+)?(?:workspace|repository|repo|project)\\s+(?:source|code|files?)\\b");
+    private static final Pattern WORKSPACE_CODE_TARGET = Pattern.compile(
+            "(?i)(?:工作区(?:源码|代码|源文件|文件)|源代码|源码文件|"
+                    + "\\b(?:workspace|repository|repo|project)\\s+(?:source|code|files?)\\b|"
+                    + "(?<![\\p{L}\\p{N}_])[\\w./\\\\-]+\\.(?:java|py|js|jsx|ts|tsx|mjs|cjs|go|rs|cs|cpp|c|h|hpp|"
+                    + "html|css|scss|sass|less|vue|svelte|sql|sh|ps1|kt|kts|swift|rb|php)\\b|"
+                    + "\\b(?:pom\\.xml|package(?:-lock)?\\.json|pyproject\\.toml|cargo\\.toml|go\\.(?:mod|sum)|"
+                    + "build\\.gradle(?:\\.kts)?|requirements(?:-[\\w-]+)?\\.txt)\\b)");
     private static final Set<String> TEST_SKIP_FLAGS = Set.of(
             "-dskiptests", "-dskiptests=true", "-dmaven.test.skip", "-dmaven.test.skip=true",
             "-x", "--exclude-task");
@@ -43,8 +64,26 @@ public final class CodeValidationPolicy {
     private CodeValidationPolicy() {}
 
     public static boolean isCodeChangeGoal(String text) {
-        return text != null && !isVerificationOnlyCodeGoal(text)
+        return text != null && !isInlineSandboxCandidateGoal(text)
+                && !isVerificationOnlyCodeGoal(text)
                 && CODE_CHANGE_GOAL.matcher(text).find();
+    }
+
+    /**
+     * A WASI candidate is an owner-scoped input to the frozen harness. It is
+     * not a workspace source artifact. Only code-change actions explicitly
+     * targeted at that input may be exempted. Merely mentioning a sandbox or a
+     * candidate must not hide another implementation request, source path, or
+     * workspace edit. Ambiguous mixed requests retain the project-test gate.
+     */
+    public static boolean isInlineSandboxCandidateGoal(String text) {
+        if (text == null || text.isBlank()) return false;
+        if (!INLINE_SANDBOX_CONTEXT.matcher(text).find() || !CANDIDATE_NAME.matcher(text).find()) return false;
+        String request = NO_WORKSPACE_EDIT.matcher(text).replaceAll(" ");
+        if (WORKSPACE_CODE_TARGET.matcher(request).find()) return false;
+        String remainingActions = CANDIDATE_REPAIR.matcher(request).replaceAll(" ");
+        return !CODE_CHANGE_GOAL.matcher(remainingActions).find()
+                && !OTHER_CHANGE_ACTION.matcher(remainingActions).find();
     }
 
     /**
@@ -85,6 +124,9 @@ public final class CodeValidationPolicy {
      * True only for a command whose own executable invokes tests. Shell chains,
      * pipes, redirections, wrappers that hide command text, and test-skipping
      * flags are deliberately excluded from acceptance plans.
+     * Inline Python source, including embedded assertions or unittest code, is
+     * not evidence that a test runner read the actual workspace artifact.
+     * Classification alone also does not prove an available sandbox can run it.
      */
     public static boolean isTestCommand(String command) {
         return testRunner(command) != null;

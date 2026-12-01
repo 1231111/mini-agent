@@ -413,6 +413,6 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
     }
 
     private static String err(String msg) {
-        return "{\"error\":\"" + msg.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
+        return MAPPER.createObjectNode().put("error", msg).toString();
     }
 }

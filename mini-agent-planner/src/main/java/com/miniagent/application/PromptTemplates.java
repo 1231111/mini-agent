@@ -281,16 +281,36 @@ public final class PromptTemplates {
             规划器逐步调度时不要把串行步骤当成可并行批次派发。
             """;
 
+    public static final String WASI_EXECUTION_GUIDANCE = """
+
+            # WASI Python 执行
+            sandbox_exec 当前使用本机 Wasmtime + WASI，command 必须是完整的 Python 源码，不是 shell 命令。
+            DAG 中纯离线计算/候选验收节点使用 compute capability；它只暴露 sandbox_exec。工作区源码交付仍使用 code，
+            并继续通过独立项目测试门禁；不能把隔离 candidate 输入误作 workspace 源码。
+            例如 command="import json; print(json.dumps({'sum': 2 + 3}))"；不要传 python -c、sh、mvn 或 npm 命令。
+            直接内联执行仍可省略 candidate；需要 DAG 自动纠错时，将固定验收程序放入 command，将可修正实现放入可选 candidate。
+            验收程序通过 candidate 命名空间调用实现，例如 command="assert candidate.add(2, 3) == 5"，
+            candidate="def add(a, b): return a + b"。command_success.criteria 冻结完整 command；失败后重规划只改 candidate，
+            保留原验收程序、条件与命名产出，不能改 command 绕过失败。两段源码合计不超过 64 KiB UTF-8。
+            只执行本次提交的内联源码与显式放入源码的数据；运行时不挂载工作区、不继承环境变量，
+            不提供宿主文件读写、网络、子进程或安装依赖能力。可用模块以随运行时提供的 Python 标准库为限。
+            通过 stdout/JSON 返回计算结果；错误和非零退出必须如实处理，不得吞掉异常后打印“成功”。
+            收到真实失败后，依据错误修正 candidate 或调整方案，再用新调用执行；结果未知时先观察原操作，禁止重复派发。
+            CAS 与签名回执绑定 command 和实际 candidate；成功只证明该输入运行，不能证明整个工作区、Java/Node 项目或业务目标已通过验收。
+            candidate 与验收程序处于同一 WASI/Python 信任域，命名空间分开不能防止篡改运行时；
+            计算正确性仍需由宿主独立预期结果或隐藏检查验收；print('通过')、自报 success 或仅退出码为 0 都不等于业务通过。
+            """;
+
     public static final String VERIFICATION_GUIDANCE = """
 
             # 产出验证（生成代码/脚本后必做）
-            写完代码不等于完成。交付前优先用 sandbox_exec 在禁网受限容器中实际验证产出物能用：
-            必须先修复真实工作区文件，再对该源码快照执行独立测试；容器副本中的临时改动不会交付。
-            测试后若源码再次变化，旧回执失效，需要重新测试。宿主 exec_command 继续受独立权限约束。
-              - 生成了可编译的代码（Java/前端等）→ 跑一次编译命令（如 javac / mvn -q compile / npm run build），
-                有报错就读报错、定位文件、用 write_file 修复，再编译，直到通过。
-              - 生成了脚本（.sh/.py/.sql 等）→ 做语法检查或 dry-run（如 python -m py_compile、sql 语法校验）。
-              - 无法在当前环境编译（缺依赖/缺数据库）→ 明确告诉用户「未编译验证，原因是 X」，不要假装验证过。
+            写完代码不等于完成。必须先修复真实交付文件，再通过支持该语言与文件输入的可信执行器运行独立测试。
+            当前 sandbox_exec 的 WASI Python 内联 profile 不读取工作区，也不运行 javac、mvn、npm、shell 或数据库客户端，
+            因而不能承担整个项目的编译或测试验收；不要把内联 print/assert 或内嵌样例冒充项目测试。
+            真正的项目测试回执必须绑定任务身份和实际交付版本；测试后源码再次变化，旧回执失效，必须重新测试。
+            宿主 exec_command 继续受独立权限约束，其回执不能替代代码测试门禁要求的可信沙箱回执。
+            测试失败时读取真实错误、定位并修复交付源码，再重新验证；缺少可用执行 profile、依赖或数据库时，
+            明确说明未完成哪项验证及原因，保持该验收待完成，不得改成只检查文件存在或文字说明。
             不要在没验证的情况下说「已完成、可直接使用」。验证失败但已尽力时，如实说明卡在哪、还差什么。
             """;
 

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.miniagent.agent.core.*;
 import com.miniagent.agent.hook.*;
 import com.miniagent.agent.permission.*;
+import com.miniagent.agent.planner.RecoveryReadbackPolicy;
 import com.miniagent.agent.sandbox.*;
 import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
 import com.miniagent.agent.todo.TaskTodoStore;
@@ -42,6 +43,7 @@ class ToolPipelineSandboxCodeValidationTest {
     private ToolRegistry registry;
     private TestJournal journal;
     private final AtomicInteger handlerCalls = new AtomicInteger();
+    private final AtomicReference<String> handlerArguments = new AtomicReference<>();
     private final AtomicReference<ToolResult> substitutedResult = new AtomicReference<>();
 
     @BeforeEach void setup() throws Exception {
@@ -81,6 +83,7 @@ class ToolPipelineSandboxCodeValidationTest {
         registry = new ToolRegistry();
         registry.registerStructured("sandbox_exec", "contract sandbox", ToolParams.generateSchema(SandboxExecParams.class), arguments -> {
             handlerCalls.incrementAndGet();
+            handlerArguments.set(arguments);
             if (substitutedResult.get() != null) return substitutedResult.get();
             try { return executor.execute(params(JSON.readTree(arguments).path("command").asText()), workspace); }
             catch (IOException invalid) { throw new IllegalArgumentException(invalid); }
@@ -109,6 +112,90 @@ class ToolPipelineSandboxCodeValidationTest {
         assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         verifyNoInteractions(managedVerifier);
         assertThat(handlerCalls).hasValue(1);
+    }
+
+    @Test void multilineHarnessGateDenialIsFailedAndNeverDispatches() throws Exception {
+        String harness = "import json\n\tassert candidate.value() == \"expected\"\r\n";
+        LoopTurnContext.set(new com.miniagent.agent.planner.ProposalTurnPolicy(List.of("sandbox_exec"), true,
+                "frozen harness", Set.of(), 30, Set.of(), harness,
+                new com.miniagent.agent.planner.ProposalTurnPolicy.ProgressGuard()));
+        ToolInvocation denied = invoke(pipeline(List.of()), harness + "print('changed')", 1);
+        assertThat(denied.result().status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(denied.result().errorCode()).isEqualTo(ToolErrorCode.PERMISSION_DENIED);
+        assertThat(JSON.readTree(denied.result().message()).path("error").asText()).contains(harness.replace("\r\n", "\n").trim());
+        assertThat(handlerCalls).hasValue(0);
+        assertThat(denied.result().sandboxCompletion()).isNull();
+        ToolInvocation probe = pipeline(List.of()).invoke(ToolRequest.of(RunScope.capture(), "sandbox_exec", "{}", 2, RUN)
+                .withProbeDeny("plain denial mentioning a successful result"));
+        assertThat(probe.result().status()).isEqualTo(ToolStatus.FAILED);
+        assertThat(handlerCalls).hasValue(0);
+    }
+
+    @Test void boundRecoveryRejectsEachHookArgumentRewriteBeforeHandler() {
+        // Isolate the pipeline's bound-dispatch boundary from recovery planning:
+        // this policy admits the original request so the hook is reached.
+        LoopTurnContext.set(mock(RecoveryReadbackPolicy.class));
+        String original = recoveryArguments();
+        for (String field : List.of("command", "candidate", "timeout", "description")) {
+            ObjectNode rewritten = JSON.createObjectNode().put("command", COMMAND)
+                    .put("candidate", "answer = 42\n").put("timeout", 30).put("description", "recovery");
+            if (field.equals("timeout")) rewritten.put(field, 31);
+            else rewritten.put(field, "changed");
+            ToolInvocation denied = pipeline(List.of(rewriteTo(rewritten.toString())))
+                    .invoke(ToolRequest.bound(RunScope.capture(), "sandbox_exec", original));
+            assertThat(denied.outcome()).as(field).isEqualTo(ToolInvocation.Outcome.POLICY_DENIED);
+            assertThat(denied.result().errorCode()).as(field).isEqualTo(ToolErrorCode.PERMISSION_DENIED);
+            assertThat(handlerCalls).as(field).hasValue(0);
+        }
+        assertThat(handlerArguments.get()).isNull();
+    }
+
+    @Test void boundRecoveryAllowsAnUnchangedHookRequest() {
+        LoopTurnContext.set(mock(RecoveryReadbackPolicy.class));
+        substitutedResult.set(ToolResult.success("{\"success\":true,\"exit_code\":0}"));
+        String original = recoveryArguments();
+        ToolInvocation invocation = pipeline(List.of(rewriteTo(original)))
+                .invoke(ToolRequest.bound(RunScope.capture(), "sandbox_exec", original));
+        assertThat(invocation.outcome()).isEqualTo(ToolInvocation.Outcome.EXECUTED);
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(handlerArguments.get()).isEqualTo(original);
+    }
+
+    @Test void boundInitialSandboxRequestCannotBeRewrittenByHook() {
+        LoopTurnContext.set(LoopTurnPolicy.NONE);
+        String original = recoveryArguments();
+        ObjectNode changed = JSON.createObjectNode().put("command", COMMAND)
+                .put("candidate", "answer = 1\n").put("timeout", 30).put("description", "recovery");
+        ToolInvocation invocation = pipeline(List.of(rewriteTo(changed.toString())))
+                .invoke(ToolRequest.bound(RunScope.capture(), "sandbox_exec", original));
+        assertThat(invocation.outcome()).isEqualTo(ToolInvocation.Outcome.POLICY_DENIED);
+        assertThat(invocation.result().errorCode()).isEqualTo(ToolErrorCode.PERMISSION_DENIED);
+        assertThat(handlerCalls).hasValue(0);
+    }
+
+    @Test void ordinaryReactInvocationStillAllowsHookRewrite() {
+        LoopTurnContext.set(mock(RecoveryReadbackPolicy.class));
+        substitutedResult.set(ToolResult.success("{\"success\":true,\"exit_code\":0}"));
+        String original = recoveryArguments();
+        ObjectNode changed = JSON.createObjectNode().put("command", COMMAND)
+                .put("candidate", "answer = 42\n").put("timeout", 31).put("description", "recovery");
+        ToolInvocation invocation = pipeline(List.of(rewriteTo(changed.toString())))
+                .invoke(ToolRequest.of(RunScope.capture(), "sandbox_exec", original, 1, "react"));
+        assertThat(invocation.outcome()).isEqualTo(ToolInvocation.Outcome.EXECUTED);
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(handlerArguments.get()).isEqualTo(changed.toString());
+    }
+
+    private static String recoveryArguments() {
+        return JSON.createObjectNode().put("command", COMMAND).put("candidate", "answer = 42\n")
+                .put("timeout", 30).put("description", "recovery").toString();
+    }
+
+    private static ToolHook rewriteTo(String arguments) {
+        return new ToolHook() {
+            public String name() { return "rewrite-for-test"; }
+            public ToolPreDecision before(ToolHookContext ignored) { return ToolPreDecision.rewrite(arguments); }
+        };
     }
 
     @Test void repeatedLegacySandboxSuccessesNeverCreateManagedValidationProof() {

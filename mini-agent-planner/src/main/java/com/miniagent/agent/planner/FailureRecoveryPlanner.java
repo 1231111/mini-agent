@@ -3,6 +3,7 @@ package com.miniagent.agent.planner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.core.ExecutionControl;
+import com.miniagent.agent.core.AgentLoop;
 import com.miniagent.agent.core.ModelCallControl;
 import com.miniagent.agent.todo.AcceptanceFeedback;
 import com.miniagent.agent.core.TokenUsageTracker;
@@ -55,7 +56,13 @@ public final class FailureRecoveryPlanner {
             主张不能替代工具事实。保留已成功节点，不得重新执行成功节点或扩大原始目标。
             rootCause 是待核实的根因假设，不能把推断标为已确认事实；说明最小验证步骤和会证伪该假设的观察。
             recoveryHistory 中的已尝试策略不得只改节点名称/id后重提。真实工具或参数、取证范围或因果步骤必须有实质变化。
-            已成功的源码文件节点代表历史写入回执；独立测试失败时，应先真实读取该声明路径和当前内容/hash，再添加
+            先区分内联计算与工作区源码交付：capability=compute 的 WASI 内联计算失败时，command 是冻结验收程序，
+            candidate 是显式输入的可修正实现。依据实际 sandbox_exec 失败回执诊断，只更新 candidate 后重新规划并
+            实际执行 sandbox_exec；逐字保留完整 command、doneWhen、命名产出及前置义务。
+            这类输入不在工作区，没有源码文件路径需要读回；不要虚构 read_file、code 文件修复节点或项目测试。
+            若结果或清理仍为 UNKNOWN，必须先核验原操作的真实终态，不能重新派发；成功须有实际签名回执和独立结果验收，
+            不能以模型文字、candidate 自报成功或削弱冻结断言代替。
+            对于工作区源码交付，已成功的源码文件节点代表历史写入回执；独立测试失败时，应先真实读取该声明路径和当前内容/hash，再添加
             新 code 修复节点修改原路径。修复节点使用新的唯一 outputs 标签（如 solution-revision-2），把原源码路径写在
             doneWhen.file_exists.path 或 toolArguments.path，不能复用已完成 outputs 或改写成功历史。
             修复节点必须依赖真实读取节点并位于独立测试节点之前；测试保留原 command_success 命令和验收条件，
@@ -128,13 +135,27 @@ public final class FailureRecoveryPlanner {
                             FailureDiagnosis failure, AcceptanceFeedback feedback,
                             String evidence, List<String> availableTools) {
         return analyze(chat, snapshot, node, failure, feedback,
-                ExecutionEvidence.claims(evidence), availableTools);
+                ExecutionEvidence.claims(evidence), availableTools, runtimeSession(snapshot));
     }
 
     /** Preferred overload: execution observations are structured and claims remain untrusted text. */
     public Decision analyze(ChatModel chat, StateSnapshot snapshot, TaskNode node,
                             FailureDiagnosis failure, AcceptanceFeedback feedback,
                             ExecutionEvidence executionEvidence, List<String> availableTools) {
+        return analyze(chat, snapshot, node, failure, feedback, executionEvidence,
+                availableTools, runtimeSession(snapshot));
+    }
+
+    /**
+     * Analyze a graph-scoped snapshot while charging cancellation, deadlines and
+     * token usage to the live runtime session. Planner snapshots may use an
+     * owner/task-scoped key (for example {@code session#task}), whereas
+     * ExecutionControl is admitted under the raw conversation session id.
+     */
+    public Decision analyze(ChatModel chat, StateSnapshot snapshot, TaskNode node,
+                            FailureDiagnosis failure, AcceptanceFeedback feedback,
+                            ExecutionEvidence executionEvidence, List<String> availableTools,
+                            String runtimeSessionId) {
         if (snapshot == null || node == null || failure == null
                 || StringUtils.isBlank(snapshot.sessionId()) || StringUtils.isBlank(snapshot.executionId())) {
             return Decision.blocked(snapshot == null ? "" : snapshot.sessionId(),
@@ -159,13 +180,15 @@ public final class FailureRecoveryPlanner {
                     node.id(), "恢复证据超过模型安全输入上限，已保留执行进度");
         }
 
+        String usageSession = StringUtils.defaultIfBlank(runtimeSessionId, runtimeSession(snapshot));
+
         try {
-            checkpointModelCall(snapshot.sessionId());
+            checkpointModelCall(usageSession);
             ChatRequest request = ChatRequest.builder().messages(List.of(
                     SystemMessage.from(SYSTEM), UserMessage.from(payload))).build();
             ChatResponse response = modelCallControl == null ? chat.chat(request)
                     : modelCallControl.call(() -> chat.chat(request));
-            recordUsage(snapshot.sessionId(), response, payload);
+            recordUsage(usageSession, response, payload);
             String text = response == null || response.aiMessage() == null
                     ? "" : response.aiMessage().text();
             return parse(text, snapshot, node);
@@ -176,6 +199,12 @@ public final class FailureRecoveryPlanner {
             return Decision.blocked(snapshot.sessionId(), snapshot.executionId(), snapshot.planVersion(),
                     node.id(), "恢复规划调用失败，已保留执行进度");
         }
+    }
+
+    private static String runtimeSession(StateSnapshot snapshot) {
+        String current = AgentLoop.getCurrentSession();
+        if (StringUtils.isNotBlank(current)) return current;
+        return snapshot == null ? "" : snapshot.sessionId();
     }
 
     private void checkpointModelCall(String session) {

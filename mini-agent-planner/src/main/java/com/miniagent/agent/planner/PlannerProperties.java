@@ -15,6 +15,8 @@ public class PlannerProperties {
     static final int MAX_REPLAN_RETRIES_LIMIT = 4;
 
     private boolean enabled = true;
+    /** Opt in only when all selected planner/judge endpoints accept JSON response mode. */
+    private boolean structuredJsonResponse;
     /** Configured true for deployed agents; legacy callers may explicitly opt into source grounding. */
     private boolean sourceEvidenceRequired;
 

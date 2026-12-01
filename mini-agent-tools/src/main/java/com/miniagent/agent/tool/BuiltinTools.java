@@ -1137,9 +1137,11 @@ public class BuiltinTools {
 
     private void registerSandboxTool() {
         registry.register(Tool.builder().name(SandboxExecParams.TOOL_NAME)
-                .description("在当前平台已验收的本机一次性虚拟机中，对当前工作区的不可变副本运行离线命令。"
-                        + "执行命令仅进入VM内固定shell profile，宿主不拼接或执行命令；网络与工作区写回均禁止。"
-                        + "必须先在原工作区修改代码，再用本工具验证；只有当前源码快照、签名终态、清理证明和输出摘要全部核验后才算成功。")
+                .description("使用本机Wasmtime + WASI执行完整Python源代码（command字段），无Docker和Guest OS。"
+                        + "不接受shell命令，不挂载宿主工作区，不继承环境，不能联网、安装包或创建宿主进程。"
+                        + "把代码和需要的数据显式放入Python源代码，使用print输出计算结果或JSON；异常和非零退出会返回真实错误以便纠错。"
+                        + "需自动纠错时把固定验收程序放command，把可修正实现放candidate；command通过candidate命名空间调用其函数，重规划只能改变candidate。"
+                        + "只证明本次传入代码已执行；不等于整个工作区已测试，也不等于业务验收。最终结果须独立校验。")
                 .parameters(ToolParams.generateSchema(SandboxExecParams.class))
                 .sideEffect(ToolSideEffect.WRITE).idempotent(false).streamPrefetchSafe(false).cancellable(true)
                 .executionProfile(ToolConcurrencyPolicy.profileOf(SandboxExecParams.TOOL_NAME))
@@ -1151,7 +1153,7 @@ public class BuiltinTools {
     private ToolResult executeManagedSandbox(String json) {
         if (managedSandboxCoordinator == null || managedSandboxRequestFactory == null)
             return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "受信本机VM执行器未配置；宿主执行保持关闭", false);
+                    "Wasmtime/WASI执行器尚未安装或配置，未派发；请配置受信运行时", false);
         final SandboxExecParams params;
         try { params = ToolParams.fromJson(json, SandboxExecParams.class); }
         catch (RuntimeException invalid) {
@@ -1166,13 +1168,14 @@ public class BuiltinTools {
         final com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request;
         try {
             request = managedSandboxRequestFactory.create(invocation.executionId(), invocation.actionId(),
-                    params.getCommand(), params.requestedTimeoutSeconds(), effectiveWorkspaceRoot());
+                    params.getCommand(), params.getCandidate(), params.requestedTimeoutSeconds(), effectiveWorkspaceRoot());
         } catch (java.io.IOException | RuntimeException invalidSnapshot) {
             return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
-                    "无法安全冻结工作区输入，已在VM派发前拒绝", false);
+                    "无法安全冻结代码输入，已在沙箱派发前拒绝", false);
         }
         ManagedSandboxExecutionCoordinator.Result execution;
         try {
+            com.miniagent.agent.sandbox.managed.SandboxDispatchContext.beforeDispatch(request);
             execution = managedSandboxCoordinator.execute(request, () -> Thread.currentThread().isInterrupted(),
                     sandboxWaitBudget(params.requestedTimeoutSeconds()));
             while (execution.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.QUEUED
@@ -1184,25 +1187,25 @@ public class BuiltinTools {
                 catch (InterruptedException stopped) {
                     cancelManagedSandbox(request);
                     Thread.currentThread().interrupt();
-                    return ToolResult.unknown("VM执行已请求取消；清理和结果仍需核验，禁止自动重派", null);
+                    return ToolResult.unknown("沙箱执行已请求取消；清理和结果仍需核验，禁止自动重派", null);
                 }
                 execution = managedSandboxCoordinator.resume(request.identity(), () -> Thread.currentThread().isInterrupted(),
                         sandboxWaitBudget(params.requestedTimeoutSeconds()));
             }
         } catch (ToolExecutionDeadline.Expired exhausted) {
             cancelManagedSandbox(request);
-            return ToolResult.unknown("VM执行预算已耗尽；取消意图已请求持久化，结果需恢复核验", null);
+            return ToolResult.unknown("沙箱执行预算已耗尽；取消意图已请求持久化，结果需恢复核验", null);
         } catch (RuntimeException uncertain) {
             if (Thread.currentThread().isInterrupted()) cancelManagedSandbox(request);
-            return ToolResult.unknown("本机VM执行或状态核验未知，已禁止自动重派", null);
+            return ToolResult.unknown("本机沙箱执行或状态核验未知，已禁止自动重派", null);
         }
         if (Thread.currentThread().isInterrupted()) {
             cancelManagedSandbox(request);
-            return ToolResult.unknown("VM执行已请求取消；清理和结果仍需恢复核验", null);
+            return ToolResult.unknown("沙箱执行已请求取消；清理和结果仍需恢复核验", null);
         }
         if (execution.completion().isPresent()) {
             var completed = execution.completion().orElseThrow();
-            if (!sandboxSourceCurrent(request, params.getCommand()))
+            if (!sandboxSourceCurrent(request, params.getCommand(), params.getCandidate()))
                 return ToolResult.unknown("验证期间工作区源码发生变化，完成凭据不适用于当前源码", null);
             return ToolResult.managedSandboxSuccess(sandboxResultText(true, completed.receipt().exitCode(),
                     request.input().sha256(), completed.outputSha256(), completed.outputByteCount(),
@@ -1210,15 +1213,15 @@ public class BuiltinTools {
         }
         if (execution.failure().isPresent()) {
             var failed = execution.failure().orElseThrow();
-            if (!sandboxSourceCurrent(request, params.getCommand()))
+            if (!sandboxSourceCurrent(request, params.getCommand(), params.getCandidate()))
                 return ToolResult.unknown("失败结果对应的源码快照已变化，禁止基于过期错误自动修复", null);
             return ToolResult.managedSandboxFailure(sandboxResultText(false, failed.receipt().exitCode(),
                     request.input().sha256(), failed.outputSha256(), failed.outputByteCount(),
                     failed.receipt().cleanupState().name(), failed.outputPreview()), failed);
         }
         if (execution.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.FAILED)
-            return ToolResult.unknown("VM报告失败但失败输出未能独立核验，禁止自动修复或重试", null);
-        return ToolResult.unknown("本机VM未返回已核验终态（" + execution.reasonCode() + "），需要恢复检查；禁止自动重派", null);
+            return ToolResult.unknown("沙箱报告失败但失败输出未能独立核验，禁止自动修复或重试", null);
+        return ToolResult.unknown("本机沙箱未返回已核验终态（" + execution.reasonCode() + "），需要恢复检查；禁止自动重派", null);
     }
 
     private void cancelManagedSandbox(com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request) {
@@ -1228,8 +1231,8 @@ public class BuiltinTools {
         finally { if (interrupted) Thread.currentThread().interrupt(); }
     }
 
-    private boolean sandboxSourceCurrent(com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request, String command) {
-        try { return managedSandboxRequestFactory.matchesCurrentSnapshot(request, command, effectiveWorkspaceRoot()); }
+    private boolean sandboxSourceCurrent(com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request, String command, String candidate) {
+        try { return managedSandboxRequestFactory.matchesCurrentSnapshot(request, command, candidate, effectiveWorkspaceRoot()); }
         catch (java.io.IOException | RuntimeException invalidSnapshot) { return false; }
     }
 

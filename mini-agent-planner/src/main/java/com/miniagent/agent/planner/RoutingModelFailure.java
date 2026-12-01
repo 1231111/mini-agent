@@ -67,6 +67,8 @@ final class RoutingModelFailure {
             case "ROUTER_MODEL_INVALID_REQUEST" ->
                     "模型服务不接受当前请求。请核对模型名称及接口是否兼容 OpenAI Chat Completions。";
             case "ROUTER_MODEL_UNAVAILABLE" -> "当前没有可用的模型。请先在设置中配置模型服务。";
+            case "MANAGED_RECOVERY_PLANNER_DISABLED" ->
+                    "当前规划器已禁用，无法为沙箱执行及失败重规划建立受控任务图。请启用规划器后重试。";
             case "ROUTER_INVALID_RESPONSE", "ROUTER_INVALID_ARTIFACT_EVIDENCE" ->
                     "模型返回的任务策略未通过格式校验。请重试，或切换支持结构化输出的模型。";
             default -> "本次任务的执行策略未生成成功。请检查模型设置后重试。";

@@ -3,6 +3,10 @@ package com.miniagent.agent.sandbox.spi;
 /** Security and lifecycle guarantees a provider must enforce, not optional feature hints. */
 public enum SandboxCapability {
     DISPOSABLE_MICRO_VM,
+    WASM_INSTANCE_ISOLATION,
+    ENFORCED_FUEL_LIMIT,
+    ENFORCED_WASM_MEMORY_LIMIT,
+    NO_GUEST_FILESYSTEM_WRITES,
     IMMUTABLE_INPUT_SNAPSHOT,
     BOUNDED_SCRATCH_STORAGE,
     NETWORK_ISOLATION,

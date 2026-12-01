@@ -31,7 +31,9 @@ public final class FileSandboxInputVerifier implements SandboxInputVerifier {
                 || !Objects.equals(OwnerContext.currentTenantId(), request.identity().tenantId())
                 || !Objects.equals(WorkspaceContext.getSessionOverride(), request.identity().sessionId()))
             throw new IOException("sandbox input requires the exact authenticated tenant, owner and session");
-        long maximum = Math.min(request.policy().maximumInputBytes(), request.requestedLimits().scratchBytes());
+        long maximum = request.requestedLimits().scope() == com.miniagent.agent.sandbox.spi.SandboxResourceLimits.Scope.WASM_STORE
+                ? request.policy().maximumInputBytes()
+                : Math.min(request.policy().maximumInputBytes(), request.requestedLimits().scratchBytes());
         if (request.input().byteCount() > maximum || request.input().fileCount() > request.policy().maximumInputFiles())
             throw new IOException("sandbox input reference exceeds its authorized budget");
         MessageDigest digest;

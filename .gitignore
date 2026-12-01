@@ -16,6 +16,7 @@ yarn-error.log*
 # Local tool and agent output
 .codex-build/
 .tools/
+.verify/wasmtime-probe/
 generated-images/
 
 # Downloaded embedding/model cache

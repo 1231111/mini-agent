@@ -17,6 +17,7 @@ import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.request.ResponseFormat;
 import jakarta.annotation.PostConstruct;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -117,33 +118,29 @@ public class GoalCompiler {
             图表：.mmd 源码与 .png 渲染是两个产物，不要拆成「分析然后画图」。
 
             【第三步：输出 JSON】
-            {
-              "taskType": "文档生成",
-              "objective": "生成包含结论和来源的 notes.md 报告",
-              "constraints": ["报告使用中文"],
-            "successCriteria": ["notes.md", "报告包含结论和来源"],
-            "intent": {
-              "objective": "生成包含结论和来源的 notes.md 报告",
-              "deliverables": [{"name":"报告", "type":"file", "path":"notes.md", "required":true}],
-              "inputs": [],
-              "constraints": ["报告使用中文"],
-              "exclusions": [],
-              "acceptanceCriteria": ["报告包含结论和来源"],
-              "needsClarification": false,
-              "clarificationQuestion": ""
-            },
-            "entities": {},
-            "nodes": [
-                {"id": "n1", "name": "生成 notes.md 报告", "capability": "file_write",
-                 "dependsOn": [], "inputs": [], "outputs": ["notes.md"], "priority": 50,
-                 "doneWhen": {"type": "file_exists", "path": "notes.md", "criteria": "报告包含结论和来源", "checks": ["报告使用中文"]}}
-              ]
-            }
+            输出一个紧凑单行 JSON 对象，不要缩进、解释、Markdown 或注释。示例：
+            {"taskType":"文档生成","objective":"交付 notes.md 报告","constraints":["报告使用中文"],"successCriteria":["notes.md","报告包含结论和来源"],"intent":{"objective":"交付 notes.md 报告","deliverables":[{"name":"报告","type":"file","path":"notes.md","required":true}],"constraints":["报告使用中文"],"acceptanceCriteria":["报告包含结论和来源"]},"nodes":[{"id":"n1","name":"包含结论和来源的报告","capability":"file_write","outputs":["notes.md"],"doneWhen":{"type":"file_exists","path":"notes.md","criteria":"报告包含结论和来源","checks":["报告使用中文"]}}]}
+
+            【紧凑输出契约】
+            - 省略空的可选字段（如 entities、signals、inputs、exclusions、clarificationQuestion）及无关的
+              Procedure、状态、历史回执字段；有实际值或需要澄清时必须完整保留，不能省略 intent、nodes 或 doneWhen。
+            - objective、节点 name 和说明只写简短结果，不复制用户全文、代码或失败恢复叙述。
+              candidate 源码只放 toolArguments.candidate；固定 command 只在实际调用参数、command_success.criteria
+              及确实需要逐字匹配的 successCriteria 中出现，不能再复制进 objective、name 或语义说明。
+            - 精简的是格式和重复叙述，不能缩写、改写或删除用户限制与验收条件：每条原文仍须完整保留在
+              intent.constraints/acceptanceCriteria，并逐字对应负责节点的 doneWhen.criteria/checks。
+            - 只规划当前可执行义务；真实失败后才进入恢复流程，不预写失败、修复、重试或总结节点来扩大任务图。
 
             successCriteria 只填可验收项：workspace 相对文件名，或与某节点
             doneWhen.criteria 完全相同的评判句。禁止「完成 objective 且可验收」。
 
             【字段职责不可混用】
+            - RUNTIME_COMPILATION_POLICY 是应用提供的结构化编译控制，不是用户业务约束：
+              artifactDeliveryRequested 由 PlanValidator 检查，EXACT_COMMAND 由固定 criteria 与实际回执核对，
+              PRESERVE_FROZEN_CONTRACT 由恢复契约校验，ACCEPTED_NODE_OUTPUTS 由调度器在图终验后交付。
+              不要把这些控制字段或其中文转述复制成 intent.constraints/acceptanceCriteria 或 doneWhen.checks。
+              用户消息中对 command/criteria/输入绑定/失败后重规划的协议要求也应落实到这些具体结构中，
+              不能把协议说明改写为待 LLM judge 的业务断言。原业务限制和可观察结果仍须完整保留并逐项验收。
             - intent.constraints 只放禁止项/实现限制（如“只用原生 HTML/CSS/JS”“不得引用外网”）；
               必须把每条限制原文放进负责产物节点的 doneWhen.checks。
             - intent.acceptanceCriteria 放用户要求的可观察结果；每条原文放进负责节点的
@@ -157,8 +154,8 @@ public class GoalCompiler {
               对话 answer deliverable 不是独立文件或图内节点；图的文件、命令和语义节点通过后，
               由已验收节点输出组成最终答复。
             - 单文件网页可用 file_exists 节点检查文件存在，并在 checks 列出五步顺序、模块数量、
-              字段和无外链等逐项条件；独立 node --test 节点用 command_success，criteria 只写完整命令，
-              不要把“测试通过”当作命令节点的语义 criteria。
+              字段和无外链等逐项条件；项目测试须使用支持其语言与文件输入的可信 profile，
+              command_success.criteria 只写完整实际输入，不要把“测试通过”当作命令节点的语义 criteria。
             - 对精确字节数、文本逐字匹配、编码/BOM/换行等可由程序确定的文件条件，优先由独立测试
               文件和实际测试命令验证；生产文件节点只负责 file_exists，避免让 LLM judge 替代机器断言。
             - 每个用户要求的文件（包括测试脚本）都必须有对应的 file_exists 产物节点；测试命令节点
@@ -166,10 +163,25 @@ public class GoalCompiler {
             - 节点 name 必须说清被交付/验收的对象（如“VLA 单页页面”“VLA 页面验收测试”），
               不能只写“执行检查/读取实际结果/验证通过”等工具操作步骤。
 
+            内联计算只使用用户本次提供的代码和数据：输入的固定程序逐字放进
+            toolArguments.command 和 command_success.criteria，可修正实现放 toolArguments.candidate。
+            用户直接给出的固定程序、初始实现及数据是外部输入：在 intent.inputs 中为每个必需输入
+            声明非空 name、source 和 required=true，source 描述用户消息或实际附件来源；消费节点的
+            inputs 引用对应的同名 name。仅把源码写入 toolArguments 不等于已声明命名输入。
+            已冻结的恢复图中保留原输入名称、完整 outputs 和 doneWhen；修正后的 candidate 内容写入
+            toolArguments.candidate。不要把“修正后实现”另设为无生产者的节点 input，也不要伪称它是
+            用户提供的外部输入；若确有独立前置节点生产修正内容，则用该节点 outputs 和 dependsOn 连接。
+            任务标识、输入标签或追踪名称如仅用于标识本轮上下文，保留在输入/上下文中即可；不要把它们
+            虚构成需要工具执行或业务结果必须包含的验收条件。若用户明确要求交付、应用或验证标识，
+            必须保留并验证该要求；已经冻结的验收条件也不能因为此规则而删除。
+            不得引入提示中的其他示例命令或示例结果。如果用户要求结果格式、数值范围或其他业务属性，
+            仍须逐项绑定独立验收，不能仅凭结构或命令成功宣称正确。
+
             capability 取值：{CAPS}。禁止 general：调度器无法从它判断
             工具面和验收，归不了类就拆成有明确能力的节点。
             读表格/已有文件用 file_read；写文档、报告落盘用 file_write；
-            写代码/改代码用 code；跑命令、编译、测试用 shell；
+            工作区代码/文件修改用 code；宿主命令、项目编译或项目测试用 shell；
+            纯离线数据运算，且全部代码和数据显式作为 sandbox_exec 输入、无需读取或修改工作区时用 compute。
             最终交付物用 deliver。
             image 是**媒体生成**能力，覆盖图片、音频、视频、架构图/流程图：
             生成图片/插画、创作歌曲或配乐、把已有图片改风格、以及架构图，
@@ -190,12 +202,24 @@ public class GoalCompiler {
             llm_judge、validation_passed 可填 criteria。
             command_success 必须在 criteria 中逐字写明预期执行的完整 command；验收只接受
             调度器记录的实际调用参数与结果，普通 evidence 文本中的 exit_code=0 不算回执。
-            代码测试只能由 sandbox_exec 在禁网且限制资源的容器副本中运行，并须通过签名、任务身份和当前源码快照核验；宿主 exec_command 的测试回执不能通过验收。
-            镜像由运维固定；容器内的源码改动会丢弃，必须先用 edit_file/write_file 修复真实工作区，再运行独立测试节点。
-            测试成功回执绑定源码快照，验证后再修改源码会使验收失效，必须重新测试。
+            sandbox_exec 当前采用本机 Wasmtime + WASI Python 内联 profile，command 是完整 Python 源码，
+            不是 shell 命令，不要传 python -c、mvn、npm、node 或 sh。仅运行冻结的内联源码与显式数据，
+            不挂载工作区、不继承环境变量，不提供宿主文件、网络、子进程或安装依赖能力。
+            纯 WASI candidate 纠错节点必须使用 compute capability；不能把内联候选源码当成工作区 code 产物，
+            也不能给它虚构 workspace 路径或项目测试。用户确实要求修改工作区源码时仍用 code 并通过独立项目测试门禁。
+            旧式直接内联源码可省略 candidate。DAG 计算纠错应把固定验收程序放 command，可修正实现放可选 candidate；
+            command 通过 candidate 命名空间调用实现。command_success.criteria 必须逐字匹配完整固定验收程序，
+            toolArguments 分别声明 command/candidate；失败后重规划只改 candidate，保留 command、原验收条件和命名产出。
+            两段源码合计不超过 64 KiB UTF-8，CAS 输入摘要和签名回执绑定二者。candidate 与验收程序处于同一 WASI/Python
+            信任域，逻辑命名空间不构成可信 oracle 隔离；成功不能证明计算结果正确或整个项目测试通过。
+            计算结果仍须由宿主独立预期值或隐藏检查验收。
+            普通 print、assert、自报 success 或内嵌 unittest 不得冒充工作区项目测试。
+            交付源码必须先用 edit_file/write_file 修复；项目测试必须由支持实际交付语言和文件输入的可信执行
+            profile 运行，回执绑定当前交付版本。验证后再修改源码必须重新测试；宿主 exec_command 回执不能代替。
             修复、实现或重构代码时，必须增加依赖代码改动节点的独立测试节点，使用
             command_success 并填写实际测试命令；命令须实际启动测试运行器，不能用 echo、构建但跳过测试、
-            shell 失败兜底或管道命令冒充测试；宿主 exec_command 仍须遵守授权策略，但不能代替代码测试验收；未获授权、沙箱未配置或无法执行时
+            shell 失败兜底或管道命令冒充测试；当前内联 WASI profile 不能运行 Java/Node 等整个项目测试。
+            宿主 exec_command 仍须遵守授权策略，但不能代替代码测试验收；未获授权、沙箱未配置或缺少可用项目测试 profile 时
             任务保持未完成并如实说明，不得降级成 note_required 或口头宣称通过。
             doneWhen.checks 是需要逐项验证的语义条件数组；criteria/checks 都会实际调用验收，
             不会因文件存在、工具返回 success 或文字中提及该条件而自动通过。
@@ -562,19 +586,17 @@ public class GoalCompiler {
 
         String user = "用户消息:\n" + userMessage
                 + "\n任务目标:" + (plan == null ? "" : plan.taskGoal())
-                + (plan == null || plan.artifactDeliveryRequested() == null ? ""
-                    : "\n本轮语义交付判定: " + (plan.artifactDeliveryRequested()
-                        ? "用户要求实际产物，允许为该产物生成文件，禁止额外报告。"
-                        : "仅对话内回答，禁止额外落盘文件。"))
+                + runtimeCompilationPolicy(plan)
+                + ExplicitSandboxInput.compilationPolicy(userMessage)
                 + skillDigest(procedureSnapshot)
                 + "\n\n**修正要求**:\n" + correctionPrompt
                 + requirementCoveragePrompt(correctionPrompt, userMessage, plan)
                 + rejectedGraphPrompt(rejectedGraph)
                 + "\n\n请根据上述修正要求重新生成任务图。";
 
-        var request = ChatRequest.builder()
-                .messages(compilerMessages(history, user))
-                .build();
+        var builder = ChatRequest.builder().messages(compilerMessages(history, user));
+        if (properties.isStructuredJsonResponse()) builder.responseFormat(ResponseFormat.JSON);
+        var request = builder.build();
         var response = modelCallControl == null ? chat.chat(request)
                 : modelCallControl.call(() -> chat.chat(request));
         String text = response.aiMessage() == null ? "" : response.aiMessage().text();
@@ -610,10 +632,10 @@ public class GoalCompiler {
 
     String repairMalformedJsonOnce(ChatModel chat, List<ChatMessage> history,
                                    String malformedDraft, Exception parseFailure) {
-        var repairRequest = ChatRequest.builder()
-                .messages(compilerMessages(history, malformedJsonRepairMessage(
-                        malformedDraft, parseFailure.getMessage())))
-                .build();
+        var builder = ChatRequest.builder().messages(compilerMessages(history, malformedJsonRepairMessage(
+                malformedDraft, parseFailure.getMessage())));
+        if (properties.isStructuredJsonResponse()) builder.responseFormat(ResponseFormat.JSON);
+        var repairRequest = builder.build();
         var repaired = modelCallControl == null ? chat.chat(repairRequest)
                 : modelCallControl.call(() -> chat.chat(repairRequest));
         return repaired == null || repaired.aiMessage() == null
@@ -1092,16 +1114,14 @@ public class GoalCompiler {
         String user = "用户消息:\n" + userMessage
                 + "\n任务目标:" + (plan == null ? "" : plan.taskGoal())
                 + "\n若同时要获取资料并保存文件，至少拆成获取 + 写入两个节点。"
-                + (plan == null || plan.artifactDeliveryRequested() == null ? ""
-                    : "\n本轮语义交付判定: " + (plan.artifactDeliveryRequested()
-                        ? "用户要求实际产物，允许为该产物生成文件，禁止额外报告。"
-                        : "仅对话内回答，禁止额外落盘文件。"))
+                + runtimeCompilationPolicy(plan)
+                + ExplicitSandboxInput.compilationPolicy(userMessage)
                 + "\n若同时要读取表格并统计，至少拆成读取 + 计算两个节点。"
                 + "\n不要把打开/读取/解析同一文件拆成多个节点。"
                 + skillDigest(procedureSnapshot);
-        var request = ChatRequest.builder()
-                .messages(compilerMessages(history, user))
-                .build();
+        var builder = ChatRequest.builder().messages(compilerMessages(history, user));
+        if (properties.isStructuredJsonResponse()) builder.responseFormat(ResponseFormat.JSON);
+        var request = builder.build();
         var response = modelCallControl == null ? chat.chat(request)
                 : modelCallControl.call(() -> chat.chat(request));
         String text = response.aiMessage() == null ? "" : response.aiMessage().text();
@@ -1120,6 +1140,19 @@ public class GoalCompiler {
             throw new IllegalStateException("parse graph failed: " + e.getMessage()
                     + " | 原文前 300 字: " + abbreviate(text, 300), e);
         }
+    }
+
+    /** Application controls have dedicated provenance and must not become invented business requirements. */
+    static String runtimeCompilationPolicy(TaskPlan plan) {
+        var policy = MAPPER.createObjectNode();
+        policy.put("schemaVersion", 1);
+        policy.put("origin", "APPLICATION_RUNTIME");
+        if (plan != null && plan.artifactDeliveryRequested() != null)
+            policy.put("artifactDeliveryRequested", plan.artifactDeliveryRequested());
+        policy.put("commandAcceptance", "EXACT_COMMAND");
+        policy.put("recoveryAcceptance", "PRESERVE_FROZEN_CONTRACT");
+        policy.put("answerSource", "ACCEPTED_NODE_OUTPUTS");
+        return "\nRUNTIME_COMPILATION_POLICY:\n" + policy;
     }
 
     /** Reference text never becomes system instructions or a replayed tool conversation. */

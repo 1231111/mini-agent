@@ -48,13 +48,43 @@ public final class RecoveryStrategyHistory {
     /** A new id, label or retry counter is never a new execution strategy. */
     public static Check checkCandidate(StateSnapshot before, TaskNode failed, FailureDiagnosis failure,
                                        ExecutionEvidence evidence, TaskGraph candidate) {
+        return checkCandidate(before, failed, failure, evidence, candidate, null);
+    }
+
+    public static Check checkCandidate(StateSnapshot before, TaskNode failed, FailureDiagnosis failure,
+                                       ExecutionEvidence evidence, TaskGraph candidate,
+                                       com.miniagent.agent.execution.ActionJournal journal) {
         if (before == null || failed == null || failure == null || candidate == null || candidate.isEmpty())
             return Check.deny("RECOVERY_STRATEGY_INPUT_INVALID", "恢复策略缺少可信节点、诊断或候选子图");
         TaskNode current = before.graph().byId(failed.id());
         if (current == null || !current.equals(failed) || !Objects.equals(failure.taskId(), failed.id()))
             return Check.deny("RECOVERY_STRATEGY_SCOPE_MISMATCH", "恢复诊断不属于当前节点");
+        TaskGraph baseline = before.graph();
+        if ("compute".equals(failed.capability()) && failed.doneWhen().isCommand()
+                && failure.kind() == FailureKind.TOOL_ERROR && "sandbox_exec".equals(failure.tool())) {
+            // A model may execute a different candidate from the original plan.
+            // Compare against the actual paired, registered failed invocation,
+            // never against a model claim or an inferred planned input.
+            Map<String, Object> actual = actualFailedSandboxInput(before, failed, evidence, journal);
+            if (actual == null) return Check.deny("RECOVERY_STRATEGY_INPUT_INVALID",
+                    "无法核验当前节点完整配对的原沙箱失败调用，不能安全重派发");
+            List<TaskNode> replacements = candidate.nodes().stream()
+                    .filter(n -> n.status() != TaskNodeStatus.SUCCESS && RecoveryPlanContract.represents(failed, n)
+                            && "compute".equals(n.capability())
+                            && n.doneWhen().isCommand()
+                            && failed.doneWhen().criteria().equals(n.doneWhen().criteria())).toList();
+            if (replacements.size() != 1 || !"compute".equals(replacements.get(0).capability())
+                    || !(replacements.get(0).toolArguments().get("candidate") instanceof String next))
+                return Check.deny("RECOVERY_STRATEGY_INPUT_INVALID", "恢复节点必须是唯一的 compute 节点并明确候选实现");
+            if (Objects.equals(actual.get("candidate"), next))
+                return Check.deny("RECOVERY_STRATEGY_UNCHANGED", "恢复节点仍使用刚才实际失败的 candidate，禁止原样重试");
+            Map<String, Object> actualBaseline = new LinkedHashMap<>(failed.toolArguments());
+            actualBaseline.put("command", actual.get("command"));
+            actualBaseline.put("candidate", actual.get("candidate"));
+            baseline = before.graph().replace(failed.withToolArguments(actualBaseline));
+        }
         String fingerprint = strategyFingerprint(candidate);
-        if (fingerprint.equals(strategyFingerprint(before.graph())))
+        if (fingerprint.equals(strategyFingerprint(baseline)))
             return Check.deny("RECOVERY_STRATEGY_UNCHANGED", "恢复计划只改了标识或状态，未改变已失败策略；请补采样或修订实际工具、参数或因果步骤");
         String signature = failureSignature(failed, failure);
         String samples = evidenceSignature(evidence);
@@ -65,6 +95,79 @@ public final class RecoveryStrategyHistory {
                 return Check.deny("RECOVERY_STRATEGY_ALREADY_FAILED", "同一冻结义务、失败类型和真实证据下已尝试相同策略，禁止再次包装执行");
         }
         return Check.allow();
+    }
+
+    private static Map<String, Object> actualFailedSandboxInput(StateSnapshot before, TaskNode failed,
+                                                                ExecutionEvidence evidence,
+                                                                com.miniagent.agent.execution.ActionJournal journal) {
+        if (failed.status() != TaskNodeStatus.FAILED
+                || failed.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN || evidence == null
+                || !evidence.equals(ExecutionEvidence.fromEnvelope(failed.output()))
+                || !evidence.completeness().complete() || evidence.completeness().truncated() || journal == null) return null;
+        try {
+            List<ExecutionEvidence.Observation> sandbox = evidence.observations().stream()
+                    .filter(o -> "sandbox_exec".equals(o.toolName())).toList();
+            if (sandbox.size() != 1) return null;
+            var observed = sandbox.get(0);
+            if (observed.success() || observed.truncated() || !"FAILED".equals(observed.status())
+                    || observed.sequence() < 0 || observed.batch() < 0 || observed.callMessageIndex() < 0
+                    || observed.resultMessageIndex() <= observed.callMessageIndex()
+                    || !observed.resultSha256().matches("[a-f0-9]{64}")) return null;
+            JsonNode args = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .readTree(observed.arguments());
+            JsonNode result = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .readTree(observed.receipt());
+            if (args == null || !args.isObject() || !args.path("command").isTextual()
+                    || !failed.doneWhen().criteria().equals(args.path("command").textValue())
+                    || !args.path("candidate").isTextual() || args.path("candidate").textValue().isBlank()
+                    || result == null || !result.isObject() || !result.path("success").isBoolean()
+                    || result.path("success").booleanValue() || !result.path("exit_code").isIntegralNumber()
+                    || result.path("exit_code").intValue() == 0 || !"CONFIRMED".equals(result.path("cleanup").asText())) return null;
+            ManagedSandboxRecoveryMetadata.Selector selector = ManagedSandboxRecoveryMetadata.pairedInvocation(
+                    before, failed, observed.arguments());
+            if (selector == null || !failed.doneWhen().criteria().equals(selector.command())
+                    || !verifiedFailedJournal(before, selector, observed.receipt(), journal)) return null;
+            return Map.of("command", args.path("command").textValue(), "candidate", args.path("candidate").textValue());
+        } catch (Exception invalid) {
+            return null;
+        }
+    }
+
+    private static boolean verifiedFailedJournal(StateSnapshot snapshot, ManagedSandboxRecoveryMetadata.Selector selector,
+                                                 String receipt, com.miniagent.agent.execution.ActionJournal journal) {
+        var correlation = selector.correlation();
+        try (var ignored = com.miniagent.agent.sandbox.managed.SandboxValidationContext.bind(snapshot.executionId())) {
+            if (!correlation.equals(journal.sandboxOperationByReceipt(correlation.effectReceiptId(),
+                    correlation.effectAttempt()).orElse(null))) return false;
+            String hash = digest(receipt);
+            var operation = journal.history(correlation.operationReceiptId(), 200, 0);
+            var effect = journal.history(correlation.effectReceiptId(), 200, 0);
+            if (!authoritativeFailure(operation, correlation.operationReceiptId(), correlation.operationAttempt(), hash, false)
+                    || !authoritativeFailure(effect, correlation.effectReceiptId(), correlation.effectAttempt(), hash, true)) return false;
+            // History APIs are separate reads. Recheck both under the same session
+            // fence; no partial or changed view may authorize a candidate strategy.
+            return operation.equals(journal.history(correlation.operationReceiptId(), 200, 0))
+                    && effect.equals(journal.history(correlation.effectReceiptId(), 200, 0));
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
+    private static boolean authoritativeFailure(List<com.miniagent.agent.execution.ActionJournalEvent> events,
+                                                 String receiptId, int attempt, String hash, boolean effect) {
+        if (events == null || events.isEmpty() || events.size() >= 200) return false;
+        long previous = -1;
+        for (var event : events) {
+            if (event == null || !receiptId.equals(event.receiptId()) || event.eventId() <= previous) return false;
+            previous = event.eventId();
+        }
+        var terminal = events.getLast();
+        return terminal.attempt() == attempt
+                && terminal.fromStatus() == com.miniagent.agent.execution.ActionExecutionStatus.RUNNING
+                && terminal.toStatus() == com.miniagent.agent.execution.ActionExecutionStatus.FAILED
+                && terminal.source() == com.miniagent.agent.execution.ActionJournalEvent.Source.TERMINAL_APPEND
+                && hash.equals(terminal.resultDigest())
+                && (!effect || com.miniagent.agent.execution.ActionJournal.EFFECT_RETRY_VERIFIED_SANDBOX.equals(terminal.errorCode()));
     }
 
     /** Call before the same CAS that applies the replacement graph, after all normal validation. */

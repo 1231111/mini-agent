@@ -40,7 +40,7 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
      * 结构化图节点禁止填 general，见 PlanValidator。
      */
     public static final List<String> PLANNER_CAPABILITIES = List.of(
-            "file_read", "file_write", "web", "code", "image", "browser", "desktop", "shell",
+            "file_read", "file_write", "web", "code", "compute", "image", "browser", "desktop", "shell",
             "research", "deliver", "plan", GENERAL);
 
     // File analysis needs bounded keyword lookup as well as byte/line reads.
@@ -105,6 +105,9 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
             Map.entry("desktop", DESKTOP),
             Map.entry("image", merge(IMAGE, List.of(WRITE_FILE, "edit_file"))),
             Map.entry("code", merge(CODE_SEARCH, FILE_READ, FILE_WRITE, SHELL)),
+            // Inline Wasmtime/WASI calculations are explicit-input computation,
+            // not workspace code authoring or host shell execution.
+            Map.entry("compute", List.of("sandbox_exec")),
             Map.entry("shell", merge(SHELL, FILE_READ, FILE_WRITE)),
             Map.entry("memory", List.of("memory")),
             Map.entry("todo", List.of(FALLBACK_TOOL)),
@@ -195,7 +198,7 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
         Map<String, List<String>> index = new LinkedHashMap<>();
         draft.forEach((cap, tools) -> {
             List<String> usable = tools.stream()
-                    .filter(t -> registered.isEmpty() || registered.contains(t))
+                    .filter(t -> (!"compute".equals(cap) && registered.isEmpty()) || registered.contains(t))
                     .toList();
             index.put(cap, usable);
         });
@@ -206,6 +209,9 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
         Snapshot s = snapshot();
         String key = normalize(capability);
         List<String> hit = key.isEmpty() ? null : s.index().get(key);
+        // A missing WASI backend is a closed compute surface, never permission
+        // to adopt the general family's host process or workspace-write tools.
+        if ("compute".equals(key)) return new ArrayList<>(hit == null ? List.of() : hit);
         if (hit != null && !hit.isEmpty()) {
             return new ArrayList<>(hit);
         }

@@ -1,6 +1,7 @@
 package com.miniagent.agent.planner;
 
 import com.miniagent.agent.tool.CapabilityRegistry;
+import com.miniagent.agent.tool.impl.SandboxExecParams;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.LinkedHashMap;
@@ -10,7 +11,7 @@ import java.util.Set;
 
 /**
  * 调度时把 path / url / 前置产出绑到 ActionSpec。
- * 参数齐的写文件、读文件锁定主工具，其余仍走能力面。
+ * 参数齐的写文件、读文件以及已接受的 compute 恢复锁定主工具。
  */
 final class ActionBinder {
 
@@ -80,7 +81,29 @@ final class ActionBinder {
         return false;
     }
 
+    /** Only an accepted compute recovery may dispatch these already frozen inputs. */
+    static boolean canDispatchComputeRecovery(ActionProposal proposal, TaskNode node) {
+        if (proposal == null || proposal.actions().size() != 1 || node == null) return false;
+        ActionSpec action = proposal.actions().getFirst();
+        if (!"compute".equals(node.capability()) || !node.id().equals(action.taskId())
+                || !"compute".equals(action.capability())
+                || !SandboxExecParams.TOOL_NAME.equals(action.tool())
+                || node.doneWhen() == null || !node.doneWhen().isCommand() || !node.doneWhen().valid()
+                || !node.doneWhen().equals(action.acceptance())
+                || !node.toolArguments().equals(action.arguments())) return false;
+        Object command = action.arguments().get("command");
+        // DoneWhen stores a normalized command criterion. The invocation below
+        // still retains every byte in the accepted toolArguments, including LF.
+        if (!(command instanceof String source)
+                || !node.doneWhen().criteria().replace("\r\n", "\n").trim().equals(source.replace("\r\n", "\n").trim())
+                || !Set.of("command", "candidate", "timeout", "description").containsAll(action.arguments().keySet()))
+            return false;
+        return !action.arguments().containsKey("candidate")
+                || action.arguments().get("candidate") instanceof String candidate && !candidate.isBlank();
+    }
+
     private static String toolOf(TaskNode node, Map<String, Object> args) {
+        if ("compute".equals(node.capability())) return SandboxExecParams.TOOL_NAME;
         if (writesPlainFile(node, args)
                 && hasText(args, ARG_PATH)
                 && hasText(args, ARG_CONTENT)) {

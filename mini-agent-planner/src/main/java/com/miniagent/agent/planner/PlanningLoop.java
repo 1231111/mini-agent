@@ -43,6 +43,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -89,6 +90,10 @@ public class PlanningLoop {
     private final ThreadLocal<List<ChatMessage>> currentTurnAgentMessages = new ThreadLocal<>();
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private NodeTerminalCommitPort nodeTerminalCommitPort;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ManagedSandboxUnknownRecovery managedSandboxUnknownRecovery;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.miniagent.agent.execution.ActionJournal actionJournal;
 
     public PlanningLoop(PlannerProperties properties,
                         GoalCompiler goalCompiler,
@@ -144,14 +149,19 @@ public class PlanningLoop {
     public PlanningRoute selectRoute(ChatModel chat, TaskPlan plan, String sessionId,
                                      String requestText, UserMessage multimodal, List<ChatMessage> history) {
         PlanningRoute route;
+        String request = requestText == null && plan != null ? plan.taskGoal() : requestText;
         if (!properties.isEnabled() || plan == null) {
-            route = PlanningRoute.direct("configuration", "PLANNER_DISABLED_OR_NO_TASK");
+            route = SemanticPlanningRouter.requiresManagedRecovery(request)
+                    ? PlanningRoute.unresolved("MANAGED_RECOVERY_PLANNER_DISABLED")
+                    : PlanningRoute.direct("configuration", "PLANNER_DISABLED_OR_NO_TASK");
         } else if (!shouldHandle(plan, sessionId, requestText)) {
-            route = PlanningRoute.direct("configuration", "AUTO_PLANNING_DISABLED");
+            route = SemanticPlanningRouter.requiresManagedRecovery(request)
+                    ? PlanningRoute.unresolved("MANAGED_RECOVERY_PLANNER_DISABLED")
+                    : PlanningRoute.direct("configuration", "AUTO_PLANNING_DISABLED");
         } else {
             String activeContext = activeTaskRoutingContext(sessionId);
             String pausedContext = todoProjector.resumableTaskContext(sessionId);
-            PlanningRoute semantic = new SemanticPlanningRouter(modelCallControl).decide(
+            PlanningRoute semantic = new SemanticPlanningRouter(modelCallControl, properties.isStructuredJsonResponse()).decide(
                     goalCompiler.resolvePlannerChat(chat),
                     requestText == null ? plan.taskGoal() : requestText, multimodal, history,
                     activeContext, pausedContext);
@@ -388,6 +398,7 @@ public class PlanningLoop {
             return RunOutcome.failed(RoutingModelFailure.userMessage(reason), reason);
         }
         var existing = stateStore.get(sessionId);
+        boolean sandboxRecoveredExisting = false;
         if (existing.isPresent() && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW
                 && hasUnverifiedLegacyOutcomeReviews(existing.get())) {
             return RunOutcome.failed("任务包含旧版人工处理的未知执行结果；无法证明原执行已停止且副作用已权威核验，"
@@ -395,7 +406,15 @@ public class PlanningLoop {
         }
         if (existing.isPresent() && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW) {
             TaskNode unresolved = unknownOutcomeNode(existing.get().graph());
-            if (unresolved != null) return stopUnknownOutcome(sessionId, existing.get(), unresolved);
+            if (unresolved != null) {
+                StateSnapshot reconciled = route.useDag()
+                        && route.dagAction() == PlanningRoute.DagAction.RESUME_EXISTING
+                        ? recoverManagedSandboxUnknown(sessionId, fencingToken, existing.get(), unresolved) : existing.get();
+                sandboxRecoveredExisting = reconciled.version() != existing.get().version();
+                existing = Optional.of(reconciled);
+                unresolved = unknownOutcomeNode(reconciled.graph());
+                if (unresolved != null) return stopUnknownOutcome(sessionId, reconciled, unresolved);
+            }
         }
         if (!route.useDag()) {
             // 直跑路径：结局由 AgentLoop 自己判定，规划器不替它宣称完成
@@ -437,7 +456,7 @@ public class PlanningLoop {
         // The executor still enforces scope, incompleteness, unknown-outcome and approval gates.
         boolean resume = route.dagAction() == PlanningRoute.DagAction.RESUME_EXISTING
                 && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW
-                && incompleteGraph;
+                && (incompleteGraph || sandboxRecoveredExisting);
         // 计划还在等批准时，非批准答复视为对计划的调整要求：
         // 必须带着原目标重编译，不能只拿这句话当新任务，否则原任务直接丢失。
         boolean planRevision = !com.miniagent.agent.core.GoalContinuationContext.active() && awaitingPlanApproval
@@ -620,14 +639,34 @@ public class PlanningLoop {
             // ===========================================
 
         } else {
+            ExplicitSandboxInput.Input initialInput = ExplicitSandboxInput.parse(userMessage);
+            if (initialInput.status() == ExplicitSandboxInput.Status.INVALID) {
+                return RunOutcome.failed("初始沙箱输入的 command/candidate 代码块不唯一或格式无效，未执行。",
+                        "PLAN_VALIDATION_FAILED");
+            }
             compiled = compileAndValidate(chat, userMessage, taskPlan, history);
-            if (!planValidator.accept(compiled.graph(), taskPlan, compiled.goal(), compiled.intent())) {
+            Map<String, Object> initialExecution = Map.of();
+            if (initialInput.status() == ExplicitSandboxInput.Status.VALID) {
+                ExplicitSandboxInput.Bound bound = ExplicitSandboxInput.bind(initialInput, compiled.graph());
+                if (bound == null) {
+                    return RunOutcome.failed("计划无法唯一绑定用户指定的初始沙箱输入，未执行。",
+                            "PLAN_VALIDATION_FAILED");
+                }
+                compiled = new GoalCompiler.CompileResult(compiled.goal(), bound.graph(),
+                        compiled.degradedCompilation(), compiled.source(), compiled.fallbackReason(), compiled.intent());
+                initialExecution = bound.execution();
+            }
+            if (!mergeValidationReports(planValidator.validate(compiled.graph(), taskPlan, compiled.goal(), compiled.intent()),
+                    intentGraphValidator.validate(compiled.intent(), compiled.graph())).valid()) {
                 return invalidPlanOutcome(sessionId, compiled);
             }
             String execId = StringUtils.isNotBlank(executionId)
                     ? executionId : "exec_" + UUID.randomUUID().toString().substring(0, 8);
-            snap = stateStore.init(sessionId, execId, compiled.goal(), compiled.graph(),
-                    compiled.intent(), compiled.source(), compiled.degraded());
+            snap = initialExecution.isEmpty()
+                    ? stateStore.init(sessionId, execId, compiled.goal(), compiled.graph(),
+                            compiled.intent(), compiled.source(), compiled.degraded())
+                    : stateStore.init(sessionId, execId, compiled.goal(), compiled.graph(),
+                            compiled.intent(), compiled.source(), compiled.degraded(), initialExecution);
         }
         final String admittedExecutionId = snap.executionId();
         final String admittedScopeId = snap.sessionId();
@@ -1096,6 +1135,25 @@ public class PlanningLoop {
                 }
                 todoProjector.project(sessionId,
                         stateStore.get(sessionId).map(StateSnapshot::graph).orElse(stopped));
+                StateSnapshot unknownSnapshot = stateStore.get(sessionId).orElse(snap);
+                TaskNode sandboxUnknown = unknownOutcomeNode(unknownSnapshot.graph());
+                if (sandboxUnknown != null && "sandbox_exec".equals(step.lastTool())) {
+                    snap = recoverManagedSandboxUnknown(sessionId, fencingToken, unknownSnapshot, sandboxUnknown);
+                    if (unknownOutcomeNode(snap.graph()) == null) {
+                        TaskNode recovered = snap.graph().byId(sandboxUnknown.id());
+                        if (recovered != null && recovered.status() == TaskNodeStatus.FAILED) {
+                            FailureDiagnosis diagnosis = RecoveryRequirement.diagnosis(snap, recovered);
+                            if (diagnosis != null) {
+                                RecoveryAttempt recovery = applyRecoveryOrCancel(sessionId, fencingToken, snap, recovered,
+                                        diagnosis, recovered.id(), chat, userMessage, taskPlan, history);
+                                if (recovery.stop() != null) return recovery.stop();
+                                snap = recovery.snapshot();
+                            }
+                        }
+                        todoProjector.project(sessionId, snap);
+                        continue executionLoop;
+                    }
+                }
                 return RunOutcome.failed("本次工具执行结果未知，已停止自动重试，请先核验实际状态。",
                         "OUTCOME_UNKNOWN");
             }
@@ -1171,7 +1229,7 @@ public class PlanningLoop {
                                 : receipt.result().legacyText();
                         try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
                             ev = stepEvaluator.evaluate(node, step.structuredResult(), commandEvidence,
-                                    step.commandReceipts());
+                                    step.commandReceipts(), snap);
                         }
                     } else {
                         try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
@@ -1685,6 +1743,14 @@ public class PlanningLoop {
                 + "当前无法仅凭人工说明重新执行或标记完成。", "OUTCOME_UNKNOWN");
     }
 
+    private StateSnapshot recoverManagedSandboxUnknown(String sessionId, String fencingToken,
+                                                         StateSnapshot snapshot, TaskNode unknown) {
+        if (managedSandboxUnknownRecovery == null) return snapshot;
+        return managedSandboxUnknownRecovery.tryRecover(sessionId, snapshot, unknown,
+                () -> sessionLock.renewSessionLock(sessionId, fencingToken)
+                        && (executionControl == null || executionControl.stopReason(sessionId) == ExecutionControl.StopReason.NONE));
+    }
+
     private static boolean hasUnverifiedLegacyOutcomeReviews(StateSnapshot snapshot) {
         Object reviews = snapshot.execution().get("outcomeReconciliations");
         // Older review records had no verifiable termination or effect evidence.
@@ -1912,19 +1978,37 @@ public class PlanningLoop {
                                 + ",\"focusTodoIds\":" + focusTodos
                                 + ",\"tools\":" + toJsonArray(allowed) + "}",
                         RunStatus.SUCCESS.name(), 0);
-            if (!evidenceRepair && !guardedRecovery && ActionBinder.canDirect(proposal)
+            boolean boundComputeRecovery = guardedRecovery
+                    && ActionBinder.canDispatchComputeRecovery(proposal, recoveryFocus);
+            boolean initialBound = !evidenceRepair && !guardedRecovery
+                    && ExplicitSandboxInput.applies(repairSnapshot, focusTask);
+            if (initialBound && (!ExplicitSandboxInput.matches(repairSnapshot, recoveryFocus, proposal)
+                    || !allowed.contains("sandbox_exec"))) {
+                ToolResult denied = ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                        "用户指定的初始沙箱输入与当前计划或允许的工具不一致，未执行", false);
+                return new StepExec(denied.legacyText(), RunStatus.FAILURE.name(), false,
+                        "sandbox_exec", denied.errorCode(), List.of(), denied, false,
+                        ExecutionControl.StopReason.NONE, false, List.of());
+            }
+            if (!evidenceRepair && ((!guardedRecovery && ActionBinder.canDirect(proposal))
+                    || boundComputeRecovery || initialBound)
                     && allowed.contains(proposal.actions().get(0).tool())) {
-                StepExec bound = executeBoundAction(proposal.actions().get(0));
+                StepExec bound = executeBoundAction(proposal.actions().get(0), sessionId);
                 if (bound != null) {
                     return bound;
+                }
+                if (initialBound || boundComputeRecovery) {
+                    ToolResult denied = ToolResult.failure(ToolErrorCode.INTERNAL_ERROR,
+                            "冻结沙箱参数无法序列化，已停止执行", false);
+                    return new StepExec(denied.legacyText(), RunStatus.FAILURE.name(), false,
+                            "sandbox_exec", denied.errorCode(), List.of(), denied, false,
+                            ExecutionControl.StopReason.NONE, false, List.of());
                 }
             }
             String focus = systemPrompt + "\n\n" + focusBlock(proposal, graph, focusTodos, hard);
             if (evidenceRepair) focus += "\n\n" + EvidenceRepairPolicy.prompt(
                     EvidenceRepairPolicy.state(repairSnapshot, focusTask));
-            if (guardedRecovery) focus += "\n\n【恢复副作用核验】原执行可能已经修改外部状态。"
-                    + "本节点首次写入前必须先读取同一目标并核验现状；实际工具入口会检查真实回执。"
-                    + "每次变更后需重新读取，才能再次变更。不能用文字声明代替工具观察。";
+            if (guardedRecovery) focus += RecoveryExecutionGuidance.promptFor(recoveryFocus, allowed);
             int maxIter = Math.max(2, properties.getProposalMaxIterations());
             if (evidenceRepair) maxIter = Math.min(4, maxIter);
             for (String t : allowed) {
@@ -1977,7 +2061,7 @@ public class PlanningLoop {
         }
     }
 
-    private StepExec executeBoundAction(ActionSpec action) {
+    private StepExec executeBoundAction(ActionSpec action, String sessionId) {
         String json;
         try {
             json = PlannerStateJson.MAPPER.writeValueAsString(action.arguments());
@@ -1987,6 +2071,11 @@ public class PlanningLoop {
         }
         ToolResult result;
         ToolInvocation invocation = null;
+        // TOOL_CALL records the requested invocation, just as in AgentLoop.
+        // ToolPipeline remains responsible for post-hook admission and the
+        // signed completion remains the authority for what actually executed.
+        if (traceRecorder != null) traceRecorder.recordToolCall(sessionId, 0, action.tool(), json);
+        long started = System.nanoTime();
         try {
             invocation = nodeExecutor.executeBoundInvocation(action.tool(), json);
             result = invocation == null ? null : invocation.result();
@@ -1999,6 +2088,9 @@ public class PlanningLoop {
         if (result == null) {
             result = ToolResult.unknown("工具执行器未返回结果", null);
         }
+        if (traceRecorder != null) traceRecorder.recordToolResult(sessionId, 0, action.tool(), result,
+                Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+        LoopTurnContext.current().observeToolOutcome(action.tool(), json, result, result.legacyText());
         String text = result.legacyText();
         boolean ok = result.isSuccess();
         ToolErrorCode code = result.errorCode();
@@ -2428,11 +2520,11 @@ public class PlanningLoop {
         static RecoveryAttempt applied(StateSnapshot snapshot) { return new RecoveryAttempt(snapshot, null); }
     }
 
-    static PlanValidationReport recoveryStrategyValidation(StateSnapshot snapshot, TaskNode node,
-                                                           FailureDiagnosis diagnosis, TaskGraph candidate) {
+    private PlanValidationReport recoveryStrategyValidation(StateSnapshot snapshot, TaskNode node,
+                                                            FailureDiagnosis diagnosis, TaskGraph candidate) {
         try {
             RecoveryStrategyHistory.Check checked = RecoveryStrategyHistory.checkCandidate(snapshot, node, diagnosis,
-                    ExecutionEvidence.fromEnvelope(node.output()), candidate);
+                    ExecutionEvidence.fromEnvelope(node.output()), candidate, actionJournal);
             return new PlanValidationReport(checked.allowed() ? List.of() : List.of(checked.code() + ": " + checked.reason()),
                     List.of(), true);
         } catch (IllegalArgumentException invalid) {
@@ -2619,7 +2711,7 @@ public class PlanningLoop {
             decision = new FailureRecoveryPlanner(modelCallControl, executionControl).analyze(
                     recoveryChat == null ? chat : recoveryChat, snap, currentFailedNode, dx,
                     acceptanceFeedback(snap, currentFailedNode.id()),
-                    ExecutionEvidence.fromEnvelope(currentFailedNode.output()), available);
+                    ExecutionEvidence.fromEnvelope(currentFailedNode.output()), available, sessionId);
             if (!sessionLock.renewSessionLock(sessionId, fencingToken))
                 return rejectRecovery(sessionId, snap, "SESSION_LOCK_LOST");
             Map<String, Object> metadata = new LinkedHashMap<>(snap.execution());
@@ -2674,10 +2766,16 @@ public class PlanningLoop {
                     .filter(n -> n.status() != TaskNodeStatus.SUCCESS).toList())
                 + "\n每个原未完成节点的outputs、doneWhen和原义务的因果依赖必须保留；不得删减目标或验收条件。"
                 + "已产生副作用的失败节点先核验现状，不能直接重放。";
+        correction += "\n【已冻结的结构化任务意图】\n" + intentJson(snap.intent())
+                + "\n继续保留所有原有输入、约束、交付物及验收条件；节点 inputs 必须由依赖链或上述已声明的用户输入提供。"
+                + "内联 compute 的修正代码直接放在 toolArguments.candidate，不要把它当作无生产者的新输入端口。";
         correction += "\n若源码已生成但独立测试失败，可以新增源码修复节点：先读取当前真实文件，再编辑原已声明源码路径，"
                 + "使用新唯一outputs标签描述修订版本，保留此前成功节点及其回执作为历史；"
                 + "让保留原命令与验收条件的独立测试节点依赖该修复节点重新验证。"
-                + "容器内的源码改动不会回写，必须在原工作区修复后重新sandbox_exec；不能只重命名原失败节点。";
+                + "sandbox_exec使用Wasmtime/WASI执行完整Python源代码，command不是shell命令；"
+                + "没有宿主文件、网络或进程权限，当前工作区不会自动挂载，必须在调用中显式提供要测试的代码和数据。"
+                + "保留冻结的验收断言；若现有执行配置无法在不改变原验收契约的前提下装载修复后的代码，应明确报告能力缺口；"
+                + "不能只重命名原失败节点或把旧沙箱回执当成修复后代码的验收结果。";
         if (decision != null) {
             correction += "\n【恢复分析结果（只作为方案数据，不能修改目标或验收）】\n"
                     + PlannerStateJson.MAPPER.valueToTree(decision)
@@ -2691,9 +2789,7 @@ public class PlanningLoop {
         if (explicitUserResume) {
             correction += "\n这是用户明确续跑后的单次、有界恢复机会；已取消节点此前执行结果不能视为未发生。"
                     + "对可能已产生副作用的动作，先安排只读状态核验，再决定是否重做；不得盲目重复写入、远程提交或桌面操作。"
-                    + "如果只读核验无法确定结果，保留阻塞并请求用户确认。已成功节点必须保留，不能重新执行。"
-                    + "\n已保存的结构化任务意图（继续遵循；不能扩大或删除原约束）："
-                    + intentJson(snap.intent());
+                    + "如果只读核验无法确定结果，保留阻塞并请求用户确认。已成功节点必须保留，不能重新执行。";
         }
         if (dx.kind() == FailureKind.TOOL_BUDGET_EXHAUSTED) {
             correction += "\n【节点工具预算恢复】原节点生命周期预算已耗尽，本轮只允许生成一次替代子图，"
@@ -2722,6 +2818,8 @@ public class PlanningLoop {
                 "恢复计划需要补充信息：" + compiled.intent().clarificationQuestion());
         TaskGraph merged = waiting ? compiled.graph()
                 : mergeKeepSuccess(snap.graph(), compiled.graph(), snap.recoveryCount() + 1);
+        if (snap.execution().containsKey(ExplicitSandboxInput.STATE_KEY))
+            merged = ExplicitSandboxInput.coverCriteria(merged, snap.goal(), snap.intent());
         if (merged == null || merged.isEmpty()) {
             return rejectRecovery(sessionId, snap, "REPLAN_IDENTITY_CONFLICT");
         }
@@ -2733,6 +2831,10 @@ public class PlanningLoop {
         TaskGraph rejectedGraph = compiled.graph();
         int maxReplanRetries = Math.max(0, properties.getMaxReplanRetries());
         int correctionRetries = 0;
+        Set<String> validationHistory = new LinkedHashSet<>();
+        Map<String, String> validationNodeOrigins = new LinkedHashMap<>();
+        rememberGeneratedNodeIds(validationNodeOrigins, compiled.graph(), merged, snap.recoveryCount() + 1);
+        validationHistory.add(validationSignature(validation, validationNodeOrigins));
         for (int retry = 1; !validation.valid() && retry <= maxReplanRetries; retry++) {
             correctionRetries = retry;
             PlanValidationReport previousValidation = validation;
@@ -2757,6 +2859,8 @@ public class PlanningLoop {
                     "恢复计划需要补充信息：" + compiled.intent().clarificationQuestion());
             merged = waiting ? compiled.graph()
                     : mergeKeepSuccess(snap.graph(), compiled.graph(), snap.recoveryCount() + 1);
+            if (snap.execution().containsKey(ExplicitSandboxInput.STATE_KEY))
+                merged = ExplicitSandboxInput.coverCriteria(merged, snap.goal(), snap.intent());
             if (merged == null || merged.isEmpty()) {
                 return rejectRecovery(sessionId, snap, "REPLAN_IDENTITY_CONFLICT");
             }
@@ -2767,8 +2871,11 @@ public class PlanningLoop {
             validation = mergeValidationReports(validation, recoveryStrategyValidation(snap, currentFailedNode, dx, merged));
             if (!validation.valid()) {
                 rejectedGraph = compiled.graph();
-                if (!hasStrictValidationProgress(previousValidation, validation,
-                        rejectedGraph != null && !rejectedGraph.isEmpty())) {
+                boolean usableGraph = rejectedGraph != null && !rejectedGraph.isEmpty();
+                rememberGeneratedNodeIds(validationNodeOrigins, rejectedGraph, merged, snap.recoveryCount() + 1);
+                boolean unseenValidationState = usableGraph
+                        && validationHistory.add(validationSignature(validation, validationNodeOrigins));
+                if (!hasValidationProgress(previousValidation, validation, usableGraph, unseenValidationState)) {
                     log.warn("运行时 LLM replan 无校验进展，停止继续重试 session={} previousErrors={} currentErrors={} graphUsable={}",
                             sessionId, previousValidation.errors().size(), validation.errors().size(),
                             rejectedGraph != null && !rejectedGraph.isEmpty());
@@ -2920,16 +3027,51 @@ public class PlanningLoop {
         return request.toString();
     }
 
-    /**
-     * Extra validator replans are useful only while the candidate graph is validly
-     * parsed and strictly reduces the outstanding error count. A plateau, regression,
-     * or empty graph stops early instead of spending the configured budget blindly.
-     */
-    static boolean hasStrictValidationProgress(PlanValidationReport previous,
-                                               PlanValidationReport current,
-                                               boolean candidateGraphUsable) {
-        return candidateGraphUsable && previous != null && current != null && !current.valid()
-                && current.errors().size() < previous.errors().size();
+    /** A correction may reveal new defects, but a repeated report or unusable graph stops the loop. */
+    static boolean hasValidationProgress(PlanValidationReport previous,
+                                         PlanValidationReport current,
+                                         boolean candidateGraphUsable,
+                                         boolean unseenValidationState) {
+        return candidateGraphUsable && unseenValidationState && previous != null && current != null
+                && !current.valid() && !validationSignature(previous).equals(validationSignature(current));
+    }
+
+    /** Stable signature stops repeated correction states; retry count is separately capped. */
+    static String validationSignature(PlanValidationReport report) {
+        return validationSignature(report, Map.of());
+    }
+
+    /** Track only IDs actually added by the merger, never infer origin from a spelling. */
+    static void rememberGeneratedNodeIds(Map<String, String> origins, TaskGraph draft,
+                                         TaskGraph merged, int generation) {
+        if (origins == null || draft == null || merged == null) return;
+        String prefix = "rp" + generation + "_";
+        for (TaskNode node : draft.nodes()) {
+            String original = node.id();
+            String generated = prefix + original;
+            if (merged.byId(generated) != null) {
+                origins.putIfAbsent(generated, origins.getOrDefault(original, original));
+            }
+        }
+    }
+
+    static String validationSignature(PlanValidationReport report, Map<String, String> origins) {
+        if (report == null) return "<null>";
+        return report.errors().stream()
+                .map(error -> {
+                    String id = Objects.toString(error.nodeId(), "");
+                    String original = origins == null ? id : origins.getOrDefault(id, id);
+                    String message = Objects.toString(error.message(), "");
+                    if (!id.isEmpty() && !original.equals(id)) {
+                        // Replace only the associated node occurrence, never arbitrary
+                        // input names or other IDs appearing later in the diagnostic.
+                        message = message.replaceFirst("(?<![A-Za-z0-9_])"
+                                        + java.util.regex.Pattern.quote(id) + "(?![A-Za-z0-9_])",
+                                java.util.regex.Matcher.quoteReplacement(original));
+                    }
+                    return error.type().name() + "\u0000" + original + "\u0000" + message;
+                })
+                .sorted().collect(Collectors.joining("\u0001"));
     }
 
     static String validationFailureReason(int retries, int retryLimit,
@@ -3201,11 +3343,15 @@ public class PlanningLoop {
                 ? goalCompiler.compile(chat, userMessage, taskPlan, history)
                 : goalCompiler.compile(chat, userMessage, taskPlan);
         compiled = mergeCompletedCompilation(compiled, completed, generation);
+        ExplicitSandboxInput.Input initialInput = completed == null && generation == 0
+                ? ExplicitSandboxInput.parse(userMessage) : null;
+        compiled = ExplicitSandboxInput.normalizeCompilation(initialInput, compiled);
 
         // 结构化验证
         PlanValidationReport report = mergeValidationReports(
                 planValidator.validate(compiled.graph(), taskPlan, compiled.goal(), compiled.intent()),
                 intentGraphValidator.validate(compiled.intent(), compiled.graph()));
+        report = mergeValidationReports(report, ExplicitSandboxInput.validateCompilation(initialInput, compiled));
         if (report.valid()) {
             return compiled;
         }
@@ -3217,27 +3363,48 @@ public class PlanningLoop {
                 report.errors().size(), clip(initialValidation, 1800));
         TaskGraph rejectedGraph = compiled.graph();
 
-        // 有界 replan：只有校验错误数严格下降才继续消耗下一次预算。
+        // Replan stays fully validator-gated. A usable candidate with a new
+        // validation signature may continue even when it exposes more issues;
+        // retries and provider requests remain independently hard-bounded.
+        Set<String> validationHistory = new LinkedHashSet<>();
+        validationHistory.add(validationSignature(report));
         int maxReplanRetries = Math.max(0, properties.getMaxReplanRetries());
         int replanAttempts = 0;
+        int transientCompilationFailures = 0;
         for (int attempt = 1; attempt <= maxReplanRetries; attempt++) {
             replanAttempts = attempt;
             PlanValidationReport previousReport = report;
             log.info("Replan 尝试 {}/{}", attempt, maxReplanRetries);
 
             // 生成修正提示
-            String correctionPrompt = report.toCorrectionPrompt()
-                    + GoalCompiler.rejectedGraphPrompt(rejectedGraph);
+            String correctionPrompt = report.toCorrectionPrompt();
+            if (transientCompilationFailures > 0) {
+                correctionPrompt += "\nMODEL_ERROR_RECOVERY: 上一次修正未返回可解析的非空任务图。"
+                        + "保留上述最近一次真实规划及其校验问题，重新输出完整合法 JSON；"
+                        + "不得把编译失败当作空任务或已完成，不得降低原验收条件。";
+            }
 
             // 重新编译，注入修正提示
             GoalCompiler.CompileResult replanned = goalCompiler.compileWithCorrection(chat, userMessage,
                     taskPlan, correctionPrompt, hasHistory ? history : List.of(), rejectedGraph);
+            if (replanned != null && replanned.source() == GoalCompiler.CompilationSource.MODEL_ERROR
+                    && (replanned.graph() == null || replanned.graph().isEmpty())) {
+                // A broken response carries no replacement planning semantics. Keep the
+                // last real graph and validation report, and spend only the existing
+                // correction budget. Never merge completed nodes into this failed draft.
+                transientCompilationFailures++;
+                log.warn("Replan 编译暂时失败，保留上一版图和校验错误，继续有界修正 attempt={}/{} failures={}",
+                        attempt, maxReplanRetries, transientCompilationFailures);
+                continue;
+            }
             replanned = mergeCompletedCompilation(replanned, completed, generation);
+            replanned = ExplicitSandboxInput.normalizeCompilation(initialInput, replanned);
 
             // 验证重新编译的结果
             report = mergeValidationReports(
                     planValidator.validate(replanned.graph(), taskPlan, replanned.goal(), replanned.intent()),
                     intentGraphValidator.validate(replanned.intent(), replanned.graph()));
+            report = mergeValidationReports(report, ExplicitSandboxInput.validateCompilation(initialInput, replanned));
             if (report.valid()) {
                 log.info("Replan 成功，尝试次数={}", attempt);
                 return replanned;
@@ -3248,8 +3415,9 @@ public class PlanningLoop {
             if (replanned.graph() != null && !replanned.graph().isEmpty()) {
                 rejectedGraph = replanned.graph();
             }
-            if (!hasStrictValidationProgress(previousReport, report,
-                    replanned.graph() != null && !replanned.graph().isEmpty())) {
+            boolean usableGraph = replanned.graph() != null && !replanned.graph().isEmpty();
+            boolean unseenValidationState = usableGraph && validationHistory.add(validationSignature(report));
+            if (!hasValidationProgress(previousReport, report, usableGraph, unseenValidationState)) {
                 log.warn("Replan 无校验进展，停止继续重试 errors={} -> {} graphUsable={}",
                         previousReport.errors().size(), report.errors().size(),
                         replanned.graph() != null && !replanned.graph().isEmpty());
@@ -3262,6 +3430,9 @@ public class PlanningLoop {
         // 正是分项任务出错的主要来源。这里返回空图结果，调用方据此拒绝调度。
         String fallbackReason = validationFailureReason(
                 replanAttempts, maxReplanRetries, initialValidation, report.summary());
+        if (transientCompilationFailures > 0) {
+            fallbackReason += "; transientCompilationFailures=" + transientCompilationFailures;
+        }
         log.warn("Replan 停止，拒绝调度（不降级模板）code={} retries={}/{} errors={}",
                 ErrorCode.AGENT_PLANNER_GRAPH_INVALID.getCode(), replanAttempts, maxReplanRetries,
                 report.errors().size());
@@ -3295,6 +3466,8 @@ public class PlanningLoop {
     }
 
     static String lastInvokedTool(AgentLoop.LoopOutcome out) {
+        if (out != null && RunStatus.FAILURE.name().equals(out.endReason())
+                && out.lastToolResult() != null && out.lastToolResult().sandboxFailure() != null) return "sandbox_exec";
         if (out != null && out.toolsInvoked() != null && !out.toolsInvoked().isEmpty()) {
             List<String> tools = out.toolsInvoked();
             return tools.get(tools.size() - 1);

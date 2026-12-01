@@ -32,6 +32,11 @@ public record AcceptanceFeedback(int schemaVersion, String criterionId, Verdict 
     private static final Set<String> FIELDS = Set.of("schemaVersion", "criterionId", "verdict", "kind",
             "reason", "missingEvidence", "nextAction");
 
+    /** Only fixed codes and known schema field names may leave the parser as diagnostics. */
+    public record ParseResult(AcceptanceFeedback feedback, String errorCode, List<String> fields) {
+        public ParseResult { fields = List.copyOf(fields); }
+    }
+
     public AcceptanceFeedback {
         if (schemaVersion != 1 || criterionId == null || verdict == null || kind == null
                 || reason == null || reason.isBlank() || reason.length() > 2000
@@ -89,40 +94,78 @@ public record AcceptanceFeedback(int schemaVersion, String criterionId, Verdict 
 
     /** Strict JSON is preferred. The exact historical two-line protocol remains compatible. */
     public static AcceptanceFeedback parse(String response, String frozenCriterion) {
+        return parseWithDiagnostic(response, frozenCriterion).feedback();
+    }
+
+    public static ParseResult parseWithDiagnostic(String response, String frozenCriterion) {
         String text = response == null ? "" : response.trim();
+        if (text.isEmpty()) return rejected(frozenCriterion, "EMPTY_RESPONSE", List.of());
+        if (text.length() > 16_384) return rejected(frozenCriterion, "RESPONSE_TOO_LARGE", List.of());
         List<String> lines = text.lines().toList();
         if (!text.startsWith("{") && lines.size() == 2
                 && ("PASS".equals(lines.get(0)) || "FAIL".equals(lines.get(0)))
                 && !lines.get(1).isBlank() && lines.get(1).length() <= 2000) {
-            if ("PASS".equals(lines.get(0))) return pass(frozenCriterion, lines.get(1), Protocol.LEGACY);
+            if ("PASS".equals(lines.get(0))) return new ParseResult(
+                    pass(frozenCriterion, lines.get(1), Protocol.LEGACY), "LEGACY", List.of());
             // Legacy prose cannot authorize a read-only evidence repair, even if it says "missing".
-            return new AcceptanceFeedback(1, criterionId(frozenCriterion), Verdict.FAIL,
-                    FailureKind.ARTIFACT_DEFECT, lines.get(1), List.of(), NextAction.FIX_ARTIFACT, Protocol.LEGACY);
+            return new ParseResult(new AcceptanceFeedback(1, criterionId(frozenCriterion), Verdict.FAIL,
+                    FailureKind.ARTIFACT_DEFECT, lines.get(1), List.of(), NextAction.FIX_ARTIFACT, Protocol.LEGACY),
+                    "LEGACY", List.of());
         }
+        JsonNode root;
         try {
-            JsonNode root = JSON.readTree(text);
-            if (root == null || !root.isObject() || root.size() != FIELDS.size())
-                throw new IllegalArgumentException("feedback requires the complete versioned schema");
-            var names = root.fieldNames();
-            while (names.hasNext()) if (!FIELDS.contains(names.next())) throw new IllegalArgumentException("unknown feedback field");
-            if (!root.path("schemaVersion").isIntegralNumber() || root.path("schemaVersion").asInt() != 1
-                    || !root.path("criterionId").isTextual()
-                    || !criterionId(frozenCriterion).equals(root.path("criterionId").asText()))
-                throw new IllegalArgumentException("criterion identity/version mismatch");
+            root = JSON.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(text);
+        } catch (Exception invalid) {
+            return rejected(frozenCriterion, "INVALID_JSON", List.of());
+        }
+        if (root == null || !root.isObject()) return rejected(frozenCriterion, "NOT_OBJECT", List.of());
+        List<String> missingFields = FIELDS.stream().filter(field -> !root.has(field)).sorted().toList();
+        if (!missingFields.isEmpty()) return rejected(frozenCriterion, "MISSING_FIELDS", missingFields);
+        if (root.size() != FIELDS.size()) return rejected(frozenCriterion, "UNKNOWN_FIELDS", List.of());
+        try {
+            if (!root.path("schemaVersion").isIntegralNumber())
+                return rejected(frozenCriterion, "INVALID_FIELD_TYPE", List.of("schemaVersion"));
+            if (!root.path("schemaVersion").canConvertToInt() || root.path("schemaVersion").intValue() != 1)
+                return rejected(frozenCriterion, "VERSION_MISMATCH", List.of("schemaVersion"));
+            if (!root.path("criterionId").isTextual())
+                return rejected(frozenCriterion, "INVALID_FIELD_TYPE", List.of("criterionId"));
+            if (!criterionId(frozenCriterion).equals(root.path("criterionId").asText()))
+                return rejected(frozenCriterion, "CRITERION_ID_MISMATCH", List.of("criterionId"));
             for (String field : List.of("verdict", "kind", "reason", "nextAction"))
-                if (!root.path(field).isTextual()) throw new IllegalArgumentException("feedback field is not text: " + field);
-            if (!root.path("missingEvidence").isArray()) throw new IllegalArgumentException("missingEvidence is not an array");
+                if (!root.path(field).isTextual()) return rejected(frozenCriterion, "INVALID_FIELD_TYPE", List.of(field));
+            if (!root.path("missingEvidence").isArray())
+                return rejected(frozenCriterion, "INVALID_FIELD_TYPE", List.of("missingEvidence"));
             List<String> missing = new ArrayList<>();
             for (JsonNode entry : root.path("missingEvidence")) {
-                if (!entry.isTextual()) throw new IllegalArgumentException("missingEvidence contains non-text");
+                if (!entry.isTextual()) return rejected(frozenCriterion, "INVALID_FIELD_TYPE", List.of("missingEvidence"));
                 missing.add(entry.textValue());
             }
-            return new AcceptanceFeedback(1, root.path("criterionId").asText(),
+            for (String field : List.of("verdict", "kind", "nextAction")) {
+                String value = root.path(field).textValue();
+                boolean known = switch (field) {
+                    case "verdict" -> java.util.Arrays.stream(Verdict.values()).anyMatch(v -> v.name().equals(value));
+                    case "kind" -> java.util.Arrays.stream(FailureKind.values()).anyMatch(v -> v.name().equals(value));
+                    default -> java.util.Arrays.stream(NextAction.values()).anyMatch(v -> v.name().equals(value));
+                };
+                if (!known) return rejected(frozenCriterion, "INVALID_ENUM", List.of(field));
+            }
+            if (root.path("reason").asText().isBlank() || root.path("reason").asText().length() > 2000)
+                return rejected(frozenCriterion, "INVALID_VALUE", List.of("reason"));
+            if (missing.size() > 16 || missing.stream().anyMatch(s -> s.isBlank() || s.length() > 512))
+                return rejected(frozenCriterion, "INVALID_VALUE", List.of("missingEvidence"));
+            return new ParseResult(new AcceptanceFeedback(1, root.path("criterionId").asText(),
                     Verdict.valueOf(root.path("verdict").asText()), FailureKind.valueOf(root.path("kind").asText()),
-                    root.path("reason").asText(), missing, NextAction.valueOf(root.path("nextAction").asText()), Protocol.STRUCTURED);
+                    root.path("reason").asText(), missing, NextAction.valueOf(root.path("nextAction").asText()), Protocol.STRUCTURED),
+                    "OK", List.of());
         } catch (Exception invalid) {
-            return invalid(frozenCriterion, "LLM 语义验收回复格式无效，尚未验证：" + invalid.getMessage());
+            return rejected(frozenCriterion, "CONFLICTING_VERDICT", List.of("verdict", "kind", "missingEvidence", "nextAction"));
         }
+    }
+
+    private static ParseResult rejected(String criterion, String code, List<String> fields) {
+        return new ParseResult(invalid(criterion, "LLM 语义验收回复格式无效，尚未验证：" + code
+                + (fields.isEmpty() ? "" : " fields=" + String.join(",", fields))), code, fields);
     }
 
     private static String bounded(String value) {

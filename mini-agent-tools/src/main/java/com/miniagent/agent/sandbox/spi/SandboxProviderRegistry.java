@@ -10,6 +10,8 @@ import java.util.Objects;
 
 /** Explicit provider selection with externally verified client-platform acceptance; never auto-selects a provider. */
 public final class SandboxProviderRegistry {
+    public enum Assurance { EXTERNAL_PLATFORM_ACCEPTANCE, LOCAL_RUNTIME_POLICY }
+    private Assurance assurance = Assurance.EXTERNAL_PLATFORM_ACCEPTANCE;
     private final SandboxProvider selectedProvider;
     private final SandboxProviderDescriptor descriptor;
     private final SandboxPlatformAcceptanceEvidence acceptanceEvidence;
@@ -92,6 +94,17 @@ public final class SandboxProviderRegistry {
 
     public SandboxProviderDescriptor descriptor() { return descriptor; }
     public SandboxPlatformAcceptanceEvidence acceptanceEvidence() { return acceptanceEvidence; }
+    public Assurance assurance() { return assurance; }
+
+    /** Local installation trust is explicit and must never be presented as independent platform certification. */
+    public static SandboxProviderRegistry localRuntimePolicy(String providerId,
+            Collection<SandboxProviderRegistration> registrations, SandboxPlatformEvidenceVerifier evidenceVerifier,
+            SandboxReceiptValidator receiptValidator, Clock clock, Duration evidenceMaxAge, Duration clockSkew) {
+        SandboxProviderRegistry result = new SandboxProviderRegistry(providerId, registrations, evidenceVerifier,
+                receiptValidator, clock, evidenceMaxAge, clockSkew);
+        result.assurance = Assurance.LOCAL_RUNTIME_POLICY;
+        return result;
+    }
 
     /** Opaque observation capability issued only after this registry verifies the provider response. */
     public static final class VerifiedObservation {

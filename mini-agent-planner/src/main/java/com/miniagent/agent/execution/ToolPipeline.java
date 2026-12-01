@@ -37,6 +37,9 @@ import com.miniagent.agent.tool.impl.ExecCommandParams;
 import com.miniagent.agent.sandbox.managed.SandboxInvocationContext;
 import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
 import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
+import com.miniagent.agent.sandbox.managed.SandboxDispatchContext;
+import com.miniagent.agent.planner.PlannerStateStore;
+import com.miniagent.agent.planner.ManagedSandboxRecoveryMetadata;
 import com.miniagent.agent.todo.TaskTodoStore;
 import com.miniagent.agent.todo.TodoTool;
 import com.miniagent.agent.todo.TodoSubmissionContext;
@@ -111,6 +114,7 @@ public class ToolPipeline {
     private TaskTodoStore taskTodoStore;
     private TodoTool todoTool;
     private ManagedSandboxValidationVerifier managedSandboxValidationVerifier;
+    private PlannerStateStore plannerStateStore;
     private EffectObserver localFileEffectObserver;
     @Value("${agent.effects.file-verification-required:false}")
     private boolean fileVerificationRequired;
@@ -177,6 +181,9 @@ public class ToolPipeline {
     }
 
     @Autowired(required = false)
+    public void setPlannerStateStore(PlannerStateStore store) { this.plannerStateStore = store; }
+
+    @Autowired(required = false)
     public void setLocalFileEffectObserver(@Qualifier("localFileEffectObserver") EffectObserver observer) {
         this.localFileEffectObserver = observer;
     }
@@ -240,7 +247,7 @@ public class ToolPipeline {
         }
         if (request.probeDeny() != null) {
             return ToolInvocation.policyDenied(
-                    name, ToolResult.fromLegacy(request.probeDeny()));
+                    name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, request.probeDeny(), false));
         }
         String proposalDeny = run.turnPolicy().denyToolInvocation(name, request.arguments());
         if (run.goalContinuation() != null && run.goalContinuation().unattended()
@@ -253,7 +260,7 @@ public class ToolPipeline {
             recordNode(sid, turn, AgentStepNode.HOOK_DENY,
                     "{\"tool\":\"" + name + "\",\"reason\":\"planner_hard_gate\"}",
                     RunStatus.FAILURE.name());
-            return ToolInvocation.gateDenied(name, ToolResult.fromLegacy(proposalDeny));
+            return ToolInvocation.gateDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, proposalDeny, false));
         }
         PermissionMode mode = run.permissionMode();
         boolean planOk = run.planApproved();
@@ -294,10 +301,18 @@ public class ToolPipeline {
                     "{\"tool\":\"" + name + "\"}", RunStatus.FAILURE.name());
             String msg = Optional.ofNullable(pre.denyMessage())
                     .orElse("{\"error\":\"工具被 Hook 拒绝\"}");
-            return ToolInvocation.policyDenied(name, ToolResult.fromLegacy(msg));
+            return ToolInvocation.policyDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, msg, false));
         }
         String effective = (pre != null && pre.argumentsJson() != null)
                 ? pre.argumentsJson() : args;
+        // The bound sandbox receipt and transcript describe the frozen
+        // invocation. Reject hook rewrites so they cannot describe different
+        // arguments from those dispatched to the sandbox.
+        if ("bound".equals(request.runId()) && "sandbox_exec".equals(name)
+                && !Objects.equals(args, effective)) {
+            return ToolInvocation.policyDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                    "绑定的沙箱参数不允许被 Hook 改写", false));
+        }
         if (run.goalContinuation() != null && run.goalContinuation().unattended()
                 && !com.miniagent.agent.core.GoalContinuationContext.allows(name)
                 && !continuationRepairAllowed(run, name, effective)) {
@@ -306,7 +321,7 @@ public class ToolPipeline {
         }
         String rewrittenDeny = run.turnPolicy().denyRewrittenToolInvocation(name, effective);
         if (rewrittenDeny != null) {
-            return ToolInvocation.gateDenied(name, ToolResult.fromLegacy(rewrittenDeny));
+            return ToolInvocation.gateDenied(name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, rewrittenDeny, false));
         }
         SessionPermissionStore.SessionPerm authority = currentPermissionAuthority(run);
         if (hardPermissionDenied(run, authority, name)) {
@@ -652,6 +667,12 @@ public class ToolPipeline {
         }
         ActionJournalKey key = journalKey(run, sessionId, name, arguments, turn, runId,
                 actionBinding);
+        if (!"sandbox_exec".equals(name)) {
+            try { ManagedSandboxRecoveryMetadata.unknown(plannerStateStore, run, key.nodeId(), null); }
+            catch (RuntimeException unavailable) {
+                return ToolInvocation.executed(name, ToolResult.unknown("无法保存原沙箱调用与当前节点边界，已停止执行", null));
+            }
+        }
         String argumentsHash = sha256(arguments);
         ExecutionTurnContext.Scope effectScope = run.execution();
         String effectHash = descriptor.sideEffect() != ToolSideEffect.READ_ONLY
@@ -915,6 +936,7 @@ public class ToolPipeline {
             // invalidate any earlier success proof. Otherwise final delivery
             // could accept the stale receipt after this attempt is UNKNOWN.
             invalidateSandboxValidation(run, name);
+            markSandboxUnknown(run, name, key, attempt, effect);
             return ToolInvocation.executed(name,
                     ToolResult.unknown("工具可能已执行，但终态无法持久化；禁止自动重试", null));
         } finally {
@@ -943,8 +965,22 @@ public class ToolPipeline {
         } else {
             recordSandboxValidation(run, name, arguments, result, invocation);
         }
+        if (result != null && result.status() == ToolStatus.UNKNOWN) markSandboxUnknown(run, name, key, attempt, effect);
         return invocation != null && invocation.outcome() != ToolInvocation.Outcome.EXECUTED
                 ? invocation : ToolInvocation.executed(name, result);
+    }
+
+    private void markSandboxUnknown(RunScope run, String name, ActionJournalKey operation, int attempt, EffectPermit effect) {
+        if (!"sandbox_exec".equals(name) || effect == null || plannerStateStore == null || run == null
+                || run.execution() == null || !run.execution().bindsNode(operation.nodeId())) return;
+        try (var ignored = run.bind()) {
+            var correlation = actionJournal.sandboxOperation(effect.key(), effect.attempt()).orElse(null);
+            if (correlation != null && correlation.operationReceiptId().equals(SandboxOperationCorrelation.receiptId(operation))
+                    && correlation.operationAttempt() == attempt)
+                ManagedSandboxRecoveryMetadata.unknown(plannerStateStore, run, operation.nodeId(), correlation.operationReceiptId());
+        } catch (RuntimeException unavailable) {
+            log.warn("SANDBOX_UNKNOWN_RECOVERY_SELECTOR_NOT_COMMITTED");
+        }
     }
 
     private void invalidateSandboxValidation(RunScope run, String name) {
@@ -1171,7 +1207,23 @@ public class ToolPipeline {
         FutureTask<ToolInvocation> future = new FutureTask<>(() -> {
             try (var ignored = run.bind(); var tools = ToolCallContext.bind(allowedTools);
                  var todoProof = todoSubmissionScope(run, name, arguments, registration, goalAdmission);
-                 var sandboxInvocation = bindSandboxInvocation(run, name, operationKey, operationAttempt)) {
+                 var sandboxInvocation = bindSandboxInvocation(run, name, operationKey, operationAttempt);
+                 var sandboxDispatch = SandboxDispatchContext.bind("sandbox_exec".equals(name) ? request -> {
+                     if (effect == null) throw new IllegalStateException("SANDBOX_EFFECT_PERMIT_REQUIRED");
+                     synchronized (gate) {
+                         if (preDispatchStop(run, name, budget, descriptor, abandoned) != null)
+                             throw new IllegalStateException("SANDBOX_CORRELATION_STOPPED_BEFORE_COMMIT");
+                     }
+                     var correlation = SandboxOperationCorrelation.create(operationKey, operationAttempt, sha256(arguments),
+                             effect.key(), effect.attempt(), effect.argumentsHash(), request, commandArgument(arguments));
+                     actionJournal.bindSandboxOperation(correlation);
+                     ManagedSandboxRecoveryMetadata.register(plannerStateStore, run, operationKey.nodeId(),
+                             arguments, commandArgument(arguments), correlation);
+                     synchronized (gate) {
+                         if (preDispatchStop(run, name, budget, descriptor, abandoned) != null)
+                             throw new IllegalStateException("SANDBOX_CORRELATION_STOPPED_AFTER_COMMIT");
+                     }
+                 } : null)) {
                 return toolExecutionGuards.executeGuarded(descriptor, arguments, run.sessionId(), null, () -> {
                     ToolInvocation rejection = executionBoundary(run, name, arguments, turn, admission, true);
                     if (rejection != null) return rejection;

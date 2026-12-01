@@ -82,6 +82,87 @@ class RecoveryExecutionGuardTest {
 
     private static final String JSON_COMMAND = "{\"command\":\"" + TEST_COMMAND + "\"}";
 
+    @Test void wasiCandidateRepairPreservesFrozenHarnessAcrossBothAdmissionHooks() throws Exception {
+        String harness = "assert candidate.solve([2, 3]) == 6";
+        TaskNode retest = testNode("retest", TaskNodeStatus.PENDING).withDoneWhen(DoneWhen.command(harness));
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), retest);
+        var args = Map.<String, Object>of("command", harness,
+                "candidate", "def solve(values):\n    return __import__('math').prod(values)", "timeout", 30, "description", "repair");
+        assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec", args), null).allowed()).isTrue();
+        String json = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(args);
+        var policy = new RecoveryReadbackPolicy(recovery, retest, LoopTurnPolicy.NONE);
+        assertThat(policy.denyToolInvocation("sandbox_exec", json)).isNull();
+        assertThat(policy.denyRewrittenToolInvocation("sandbox_exec", json)).isNull();
+        assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec",
+                Map.of("command", "assert True", "candidate", "def solve(values): return 6")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_COMMAND_MISMATCH");
+        assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec",
+                Map.of("command", harness, "candidate", "pass", "writeback", true)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_COMMAND_MISMATCH");
+    }
+
+    @Test void candidateSizeIsMeasuredInUtf8AndCombinedWithTheFrozenHarness() {
+        String harness = "assert True";
+        TaskNode retest = testNode("retest", TaskNodeStatus.PENDING).withDoneWhen(DoneWhen.command(harness));
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), retest);
+        int remaining = 65_536 - harness.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec",
+                Map.of("command", harness, "candidate", "x".repeat(remaining))), null).allowed()).isTrue();
+        for (Object invalid : List.of("", " \n\t", 12, List.of("pass"), Map.of("source", "pass"),
+                "x".repeat(remaining + 1), "界".repeat(22_000), "\uD800")) {
+            assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec",
+                    Map.of("command", harness, "candidate", invalid)), null).code())
+                    .isEqualTo("RECOVERY_SANDBOX_CANDIDATE_INVALID");
+        }
+        assertThat(RecoveryExecutionGuard.check(recovery, retest, action(retest, "sandbox_exec",
+                Map.of("command", harness)), null).allowed()).isTrue();
+    }
+
+    @Test void computeRecoveryRetainsFrozenCommandAndUnknownOutcomeFences() throws Exception {
+        String harness = "assert candidate.solve([2, 3]) == 6";
+        String repaired = "def solve(values): return 6";
+        TaskNode candidate = new TaskNode("calculate", "离线计算结果", "compute", List.of(), List.of(),
+                List.of("result"), TaskNodeStatus.PENDING, 50, DoneWhen.command(harness), "sandbox_exec",
+                Map.of("command", harness, "candidate", repaired), "", List.of(), "", 0, "");
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), candidate);
+        var args = Map.<String, Object>of("command", harness, "candidate", repaired);
+        assertThat(RecoveryExecutionGuard.check(recovery, candidate, action(candidate, "sandbox_exec", args), null)
+                .allowed()).isTrue();
+        String json = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(args);
+        var policy = new RecoveryReadbackPolicy(recovery, candidate, LoopTurnPolicy.NONE);
+        assertThat(policy.denyToolInvocation("sandbox_exec", json)).isNull();
+        assertThat(policy.denyRewrittenToolInvocation("sandbox_exec", json)).isNull();
+        assertThat(RecoveryExecutionGuard.check(recovery, candidate, action(candidate, "sandbox_exec",
+                Map.of("command", "assert True", "candidate", "pass")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_COMMAND_MISMATCH");
+        var oldArgs = Map.<String, Object>of("command", harness, "candidate", "def solve(values): return 0");
+        assertThat(RecoveryExecutionGuard.check(recovery, candidate, action(candidate, "sandbox_exec", oldArgs), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_CANDIDATE_MISMATCH");
+        assertThat(RecoveryExecutionGuard.check(recovery, candidate,
+                action(candidate, "sandbox_exec", Map.of("command", harness)), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_CANDIDATE_MISMATCH");
+        String oldJson = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(oldArgs);
+        assertThat(policy.denyToolInvocation("sandbox_exec", oldJson)).contains("候选源码");
+        assertThat(policy.denyRewrittenToolInvocation("sandbox_exec", oldJson)).contains("候选源码");
+        TaskNode unknown = candidate.withStatus(TaskNodeStatus.OUTCOME_UNKNOWN).withToolStatus(ToolStatus.UNKNOWN);
+        assertThat(RecoveryExecutionGuard.check(recovery.withGraph(recovery.graph().replace(unknown)), unknown,
+                action(unknown, "sandbox_exec", args), null).code()).isEqualTo("RECOVERY_SANDBOX_OUTCOME_UNKNOWN");
+    }
+
+    @Test void computeRecoveryDirectInlineCannotIntroduceUnplannedCandidate() {
+        String harness = "print(6)";
+        TaskNode direct = new TaskNode("calculate", "离线计算结果", "compute", List.of(), List.of(),
+                List.of("result"), TaskNodeStatus.PENDING, 50, DoneWhen.command(harness), "sandbox_exec",
+                Map.of("command", harness), "", List.of(), "", 0, "");
+        StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), direct);
+
+        assertThat(RecoveryExecutionGuard.check(recovery, direct,
+                action(direct, "sandbox_exec", Map.of("command", harness)), null).allowed()).isTrue();
+        assertThat(RecoveryExecutionGuard.check(recovery, direct,
+                action(direct, "sandbox_exec", Map.of("command", harness, "candidate", "pass")), null).code())
+                .isEqualTo("RECOVERY_SANDBOX_CANDIDATE_MISMATCH");
+    }
+
     @Test void currentRunningMarkerAdmitsOnlyItsOwnFrozenSandboxVerification() {
         TaskNode pending = testNode("retest", TaskNodeStatus.PENDING);
         StateSnapshot recovery = register(snapshot(node("old-write", TaskNodeStatus.FAILED)), pending);

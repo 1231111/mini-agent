@@ -64,6 +64,7 @@ class V60CanaryCandidateHashColumnTypeTest {
         Flyway flyway = Flyway.configure().dataSource(dataSource)
                 .locations("classpath:com/miniagent/migration")
                 .baselineOnMigrate(true).baselineVersion("59")
+                .target("60")
                 .cleanDisabled(true).load();
         flyway.migrate();
         flyway.validate();
