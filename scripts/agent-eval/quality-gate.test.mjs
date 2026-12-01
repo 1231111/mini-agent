@@ -270,6 +270,50 @@ test('verification rejects cached pass when SLO/checks/count/commit disagree', t
     assert.equal(verifyReport(good, { manifestSha256: digest('different-cases') }), false);
 });
 
+test('live loop report exposes aggregate recovery metrics and rejects stale or forged summaries', t => {
+    const f = fixture(t);
+    f.captures[1].observation.executionLoop = { schemaVersion: 1, traceObserved: true, traceFailure: null,
+        stepCount: 5, toolCalls: 2, failureEvents: 1, recoveryEvents: 1, replanEvents: 1,
+        continuedAfterFailure: true, continuedAfterRecovery: true, completed: true, uiVerified: false,
+        recovered: true, verifiedAfterRecovery: false };
+    const report = score(f);
+    const ui = report.results.find(result => result.id === 'responsive-ui');
+    assert.equal(ui.loop.uiVerified, true);
+    assert.equal(ui.loop.recovered, true);
+    assert.equal(ui.loop.verifiedAfterRecovery, true);
+    assert.equal(report.loopSummary.casesWithTrace, 1);
+    assert.equal(report.loopSummary.failureEvents, 1);
+    assert.equal(report.loopSummary.replanEvents, 1);
+    assert.equal(report.loopSummary.casesVerifiedAfterRecovery, 1);
+    assert.equal(report.closedLoopPass, true, 'suite passes and at least one actual failure was replanned and verified');
+    assert.equal(report.loopSummary.casesWithoutTrace, 2);
+    assert.equal(verifyReport(report), true);
+    assert.equal(verifyReport(report, { requireClosedLoop: true }), true);
+    const stale = structuredClone(report); stale.loopSummary.replanEvents = 0;
+    assert.equal(verifyReport(stale), false);
+    const forged = structuredClone(report); forged.results.find(result => result.id === 'responsive-ui').loop.recovered = false;
+    assert.equal(verifyReport(forged), false);
+    assert.ok(!JSON.stringify(report).includes('private prompt'));
+    f.captures[1].observation.executionLoop.replanEvents = 0;
+    assert.equal(score(f).closedLoopPass, false, 'local retry is not evidence of replanning');
+    f.captures[1].observation.executionLoop.replanEvents = 1;
+    delete f.captures[1].observation.ui;
+    assert.equal(score(f).closedLoopPass, false, 'replanning without a passing business result cannot close the loop');
+});
+
+test('ordinary signed live UI acceptance does not require an injected failure but explicit closed-loop mode does', t => {
+    const f = fixture(t), report = score(f), { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    assert.equal(report.closedLoopPass, false);
+    assert.equal(report.loopSummary.casesWithoutTrace, report.expected);
+    report.mode = 'live'; report.provenance.targetSha256 = digest('build');
+    const pins = { requireLive: true, commit: report.provenance.git.commit, manifestSha256: report.manifestSha256,
+        adapterSha256: report.provenance.adapterSha256, targetSha256: report.provenance.targetSha256, trustedPublicKey: publicKey };
+    report.attestation = { algorithm: 'ed25519', signature: sign(null, attestationPayload(report), privateKey).toString('base64') };
+    assert.equal(verifyReport(report, pins), true);
+    assert.equal(verifyReport(report, { ...pins, requireClosedLoop: true }), false);
+    assert.equal(verifyReport(report, { requireClosedLoop: true }), false);
+});
+
 test('live runner refuses to import an adapter without explicit paid opt-in', t => {
     const f = fixture(t), marker = path.join(f.temp, 'executed');
     const adapter = path.join(f.temp, 'adapter.mjs');
@@ -361,7 +405,13 @@ test('cost and token budgets require independent provider meters, not model esti
 });
 
 test('handwritten live mode cannot become release evidence without trusted signature and pinned inputs', t => {
-    const f = fixture(t), report = score(f), { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const f = fixture(t); f.manifest.cases = [f.manifest.cases[1]]; f.captures = [f.captures[1]];
+    f.captures[0].observation.executionLoop = { schemaVersion: 1, traceObserved: true, traceFailure: null,
+        stepCount: 5, toolCalls: 2, failureEvents: 1, recoveryEvents: 1, replanEvents: 1,
+        continuedAfterFailure: true, continuedAfterRecovery: true, completed: true, uiVerified: false,
+        recovered: true, verifiedAfterRecovery: false };
+    const report = score(f), { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    assert.equal(report.closedLoopPass, true);
     report.mode = 'live'; report.releaseEligible = true; report.provenance.targetSha256 = digest('build');
     const pins = { requireLive: true, commit: report.provenance.git.commit, manifestSha256: report.manifestSha256,
         adapterSha256: report.provenance.adapterSha256, targetSha256: report.provenance.targetSha256, trustedPublicKey: publicKey };

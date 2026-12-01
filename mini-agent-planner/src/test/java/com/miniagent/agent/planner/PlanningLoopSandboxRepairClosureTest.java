@@ -9,12 +9,17 @@ import com.miniagent.agent.core.LoopTurnContext;
 import com.miniagent.agent.core.LoopTurnPolicy;
 import com.miniagent.agent.core.NodeExecutor;
 import com.miniagent.agent.core.TaskExecutionContext;
+import com.miniagent.agent.effect.EffectContract;
+import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.LocalFileEffectObserver;
+import com.miniagent.agent.effect.PreparedToolExecution;
 import com.miniagent.agent.permission.ConfirmPolicy;
 import com.miniagent.agent.permission.PermissionContext;
 import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.sandbox.ContainerRuntime;
 import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
 import com.miniagent.agent.sandbox.SandboxProperties;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
 import com.miniagent.agent.task.TaskPlan;
 import com.miniagent.agent.todo.LlmJudgeTodoValidator;
 import com.miniagent.agent.tool.BuiltinTools;
@@ -23,6 +28,8 @@ import com.miniagent.agent.tool.PathGuard;
 import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.tool.ToolRegistry;
 import com.miniagent.agent.tool.ToolResult;
+import com.miniagent.agent.tool.ToolParams;
+import com.miniagent.agent.tool.impl.SandboxExecParams;
 import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.WorkspaceContext;
 import com.miniagent.common.context.OwnerContext;
@@ -56,19 +63,23 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Contract integration, not a Docker or live-model acceptance test. The actual planning loop,
- * file tools, recovery validators, source snapshots, receipt signing and receipt verification run.
- * Only node/model decisions and the container control plane are scripted; no command is executed.
+ * Negative contract integration: the actual planning loop and file tools run, but a legacy
+ * container HMAC, text result or absent managed backend cannot establish code acceptance.
+ * This fixture deliberately has no managed provider and does not certify a repair-success loop.
+ * File mutations use the registry's one-shot prepared-effect handle below rather than the
+ * unguarded registry callback. On Windows the native observer is non-authoritative; this
+ * contract test therefore checks the typed mutation result and source/recovery fences, but
+ * makes no production claim about authoritative file-effect verification. The pre-observation
+ * committer is deliberately a test-only no-op; durable journal integration is tested separately.
  */
 class PlanningLoopSandboxRepairClosureTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -95,8 +106,7 @@ class PlanningLoopSandboxRepairClosureTest {
     private static final String ASSERTION = "AssertionError: [[1, 6]] != [[1, 3], [2, 6]]";
 
     @Test
-    void failedSandboxReplansReadsRepairsOriginalSourceAndReverifiesCurrentSignedReceipt(@TempDir Path data)
-            throws Exception {
+    void missingManagedSandboxCannotAuthorizeRepairOrDelivery(@TempDir Path data) throws Exception {
         String previousData = System.getProperty("miniagent.data.dir");
         Path previousRoot = WorkspaceContext.getRootOverride();
         String previousSession = WorkspaceContext.getSessionOverride();
@@ -110,8 +120,10 @@ class PlanningLoopSandboxRepairClosureTest {
             WorkspaceContext.setSessionOverride("sandbox-repair-session");
             PathGuard.setLocalFilesystemAccess(false);
             PermissionContext.force("sandbox-repair-session", PermissionMode.ACCEPT_EDITS, ConfirmPolicy.AUTO, true);
+            Files.writeString(workspace.resolve("solution.py"), BROKEN_SOURCE);
             Files.writeString(workspace.resolve("test_solution.py"), TEST_SOURCE);
             Scenario scenario = new Scenario(workspace);
+            scenario.properties.setMaxRecoveries(0);
 
             PlanningLoop.RunOutcome outcome;
             try (RecoveryBudget.Scope ignored = RecoveryBudget.bindRound("sandbox-repair-user", true)) {
@@ -120,74 +132,18 @@ class PlanningLoopSandboxRepairClosureTest {
                         PlanningRoute.resume("contract integration", "RESUME_EXISTING"));
             }
 
-            StateSnapshot completed = scenario.current();
-            assertThat(outcome.outcome()).as("%s: %s; graph=%s", outcome.reason(), outcome.answer(), completed.graph())
-                    .isEqualTo(PlanningLoop.Outcome.COMPLETED);
-            assertThat(completed.graph().allTerminalSuccess()).isTrue();
-            assertThat(completed.planVersion()).isEqualTo(scenario.initial.planVersion() + 1);
-            assertThat(completed.recoveryCount()).isEqualTo(scenario.initial.recoveryCount() + 1);
-            assertThat(completed.graph().byId("source")).isEqualTo(scenario.originalSourceReceipt.get());
-            JsonNode originalWrite = JSON.readTree(completed.graph().byId("source").output());
-            assertThat(originalWrite.path("success").asBoolean()).isTrue();
-            assertThat(originalWrite.path("bytes_written").asInt()).isEqualTo(BROKEN_SOURCE.getBytes(StandardCharsets.UTF_8).length);
-            assertThat(originalWrite.path("path").asText()).endsWith("/solution.py");
-            assertThat(completed.goal()).isEqualTo(scenario.goal);
-            assertThat(completed.intent()).isEqualTo(scenario.intent);
-            assertThat(Files.readString(workspace.resolve("solution.py"))).isEqualTo(REPAIRED_SOURCE);
-            assertThat(Files.readString(workspace.resolve("test_solution.py"))).isEqualTo(TEST_SOURCE);
-            assertThat(scenario.dispatches).containsExactly("source", "verify", "source-observation",
-                    "solution-revision-2", "test-results", "final-summary");
-            assertThat(scenario.runtime.stagedSources).containsExactly(BROKEN_SOURCE, REPAIRED_SOURCE);
-            assertThat(scenario.runtime.commands).containsExactly(COMMAND + "\n", COMMAND + "\n");
-            assertThat(scenario.runtime.starts).isEqualTo(2);
-            assertThat(scenario.runtime.removals).isEqualTo(2);
-            assertThat(scenario.sandboxReceipts).hasSize(2);
-            JsonNode failedReceipt = JSON.readTree(scenario.sandboxReceipts.get(0));
-            JsonNode successfulReceipt = JSON.readTree(scenario.sandboxReceipts.get(1));
-            assertThat(failedReceipt.path("success").asBoolean()).isFalse();
-            assertThat(failedReceipt.path("errorCode").asText()).isEqualTo("EXECUTION_FAILED");
-            assertThat(failedReceipt.path("output").asText()).contains(ASSERTION);
-            assertThat(successfulReceipt.path("success").asBoolean()).isTrue();
-            assertThat(successfulReceipt.path("sourceSnapshotSha256").asText())
-                    .isNotEqualTo(failedReceipt.path("sourceSnapshotSha256").asText());
-            assertThat(successfulReceipt.path("sourceSnapshotSha256").asText())
-                    .isEqualTo(successfulReceipt.path("stagingSnapshotSha256").asText())
-                    .isEqualTo(successfulReceipt.path("sourceSnapshotAfterSha256").asText());
-            assertThat(successfulReceipt.path("receiptHmacSha256").asText()).matches("[a-f0-9]{64}");
-            TaskNode retest = completed.graph().nodes().stream()
-                    .filter(node -> node.outputs().contains("test-results")).findFirst().orElseThrow();
-            TaskNode revision = completed.graph().nodes().stream()
-                    .filter(node -> node.outputs().contains("solution-revision-2")).findFirst().orElseThrow();
-            assertThat(retest.doneWhen()).isEqualTo(DoneWhen.command(COMMAND));
-            assertThat(retest.dependsOn()).containsExactly(revision.id());
-            assertThat(revision.doneWhen().path()).isEqualTo("solution.py");
-            assertThat(revision.outputs()).containsExactly("solution-revision-2");
-            assertThat(retest.output()).isEqualTo(scenario.sandboxReceipts.get(1));
-            JsonNode commandBinding = JSON.readTree(retest.outputBindings().get("__command_receipt"));
-            assertThat(commandBinding.path("tool").asText()).isEqualTo("sandbox_exec");
-            assertThat(commandBinding.path("command").asText()).isEqualTo(COMMAND);
-            // A live command result and final graph acceptance must both verify the genuine receipt.
-            verify(scenario.sandbox, atLeast(2)).verifyCurrentReceipt(scenario.sandboxReceipts.get(1), COMMAND);
-            assertThat(scenario.sandbox.verifyCurrentReceipt(retest.output(), COMMAND)).isTrue();
-            assertThat(scenario.evaluator.evaluateGraph(completed.goal(), completed.graph(), completed).ok()).isTrue();
-            assertThat(completed.execution()).containsKey("graphAcceptedPlanVersion")
-                    .containsKey("graphAcceptedCodeReviewHash");
-            assertThat(scenario.store.events(scenario.session)).filteredOn(event ->
-                    event.type() == DomainEventType.RECOVERY_APPLIED).singleElement().satisfies(event ->
-                    assertThat(event.payload()).containsEntry("class", "REWRITE_GRAPH")
-                            .containsEntry("tool", "sandbox_exec").containsEntry("llmReplan", true));
-            assertRecoveryEvidence(scenario);
-            assertThat(scenario.reviewPayload.get().path("kind").asText()).isEqualTo("UNTRUSTED_CODE_DIFF");
-            assertThat(scenario.reviewPayload.get().path("diff").asText()).contains("solution.py", "merged.append");
-            verify(scenario.compiler).compileWithCorrection(eq(scenario.chat), anyString(), any(TaskPlan.class),
-                    anyString(), anyList(), any(TaskGraph.class));
-            verify(scenario.chat).chat(any(ChatRequest.class));
-            verify(scenario.reviewModel).chat(any(ChatRequest.class));
-            verify(scenario.executor, times(6)).execute(any(ChatModel.class), anyString(), anyString(), any(),
-                    anyList(), anyInt(), any(TaskPlan.class), any());
-            verify(scenario.executor, never()).executeBoundInvocation(anyString(), anyString());
-            verify(scenario.executor, never()).continueNode(any(ChatModel.class), anyList(), anyString(),
-                    anyInt(), any(TaskPlan.class), any());
+            StateSnapshot current = scenario.current();
+            assertThat(outcome.outcome()).as("legacy sandbox evidence must remain blocked: %s", outcome.reason())
+                    .isNotEqualTo(PlanningLoop.Outcome.COMPLETED);
+            assertThat(current.execution()).doesNotContainKeys("graphAcceptedPlanVersion", "graphAcceptedCodeReviewHash");
+            assertThat(current.graph().allTerminalSuccess()).isFalse();
+            assertThat(scenario.sandboxReceipts).isNotEmpty();
+            for (String receipt : scenario.sandboxReceipts) {
+                assertThat(receipt).doesNotContain("receiptHmacSha256");
+            }
+            assertThat(scenario.runtime.starts).isZero();
+            verify(scenario.sandbox, never()).execute(any(SandboxExecParams.class), any(Path.class));
+            org.mockito.Mockito.verifyNoInteractions(scenario.managedVerifier);
         } finally {
             if (previousData == null) System.clearProperty("miniagent.data.dir");
             else System.setProperty("miniagent.data.dir", previousData);
@@ -201,26 +157,9 @@ class PlanningLoopSandboxRepairClosureTest {
         }
     }
 
-    private static void assertRecoveryEvidence(Scenario scenario) throws Exception {
-        JsonNode payload = scenario.recoveryPayload.get();
-        assertThat(payload).isNotNull();
-        assertThat(payload.path("kind").asText()).isEqualTo("UNTRUSTED_RECOVERY_DATA");
-        assertThat(payload.path("failure").path("class").asText()).isEqualTo("REWRITE_GRAPH");
-        assertThat(payload.path("failure").path("tool").asText()).isEqualTo("sandbox_exec");
-        assertThat(payload.path("executionEvidence").path("observations")).hasSize(1);
-        JsonNode observation = payload.path("executionEvidence").path("observations").get(0);
-        assertThat(observation.path("toolName").asText()).isEqualTo("sandbox_exec");
-        assertThat(observation.path("success").asBoolean()).isFalse();
-        assertThat(observation.path("errorCode").asText()).isEqualTo("EXECUTION_FAILED");
-        assertThat(observation.path("receipt").asText()).contains(ASSERTION);
-        assertThat(JSON.readTree(observation.path("arguments").asText()).path("command").asText())
-                .isEqualTo(COMMAND);
-        assertThat(scenario.correction.get()).contains("solution.py", COMMAND, "AssertionError");
-    }
-
     @ParameterizedTest
-    @ValueSource(strings = {"source", "lease", "renewal-source"})
-    void slowIndependentReviewCannotDeliverStaleEvidenceOrAfterLeaseLoss(String change, @TempDir Path data) throws Exception {
+    @ValueSource(strings = {"legacy-hmac", "timeout", "replay", "sourcechanged"})
+    void legacyOrStaleReceiptCannotAuthorizePlanningDelivery(String change, @TempDir Path data) throws Exception {
         String previousData = System.getProperty("miniagent.data.dir");
         Path previousRoot = WorkspaceContext.getRootOverride();
         String previousSession = WorkspaceContext.getSessionOverride();
@@ -234,26 +173,31 @@ class PlanningLoopSandboxRepairClosureTest {
             WorkspaceContext.setSessionOverride("sandbox-repair-session");
             PathGuard.setLocalFilesystemAccess(false);
             PermissionContext.force("sandbox-repair-session", PermissionMode.ACCEPT_EDITS, ConfirmPolicy.AUTO, true);
+            Files.writeString(workspace.resolve("solution.py"), BROKEN_SOURCE);
             Files.writeString(workspace.resolve("test_solution.py"), TEST_SOURCE);
             Scenario scenario = new Scenario(workspace);
-            // One real recovery is allowed. A later stale test must remain incomplete when
-            // no further recovery is available, rather than becoming a successful delivery.
-            scenario.properties.setMaxRecoveries(1);
-            doAnswer(invocation -> {
-                assertThat(scenario.sandbox.verifyCurrentReceipt(scenario.sandboxReceipts.getLast(), COMMAND)).isTrue();
-                if (change.equals("source")) {
-                    Files.writeString(workspace.resolve("solution.py"), REPAIRED_SOURCE + "\n# changed after testing\n");
-                } else if (change.equals("lease")) {
-                    when(scenario.lock.renewSessionLock(anyString(), anyString())).thenReturn(false);
-                } else {
-                    doAnswer(renewal -> {
-                        Files.writeString(workspace.resolve("solution.py"),
-                                REPAIRED_SOURCE + "\n# changed during lease renewal\n");
-                        return true;
-                    }).when(scenario.lock).renewSessionLock(anyString(), anyString());
-                }
-                return invocation.callRealMethod();
-            }).when(scenario.codeReview).review(any(CodeDiffReviewService.Baseline.class), eq(scenario.chat));
+            scenario.properties.setMaxRecoveries(0);
+            ToolResult legacy;
+            if (change.equals("timeout")) {
+                legacy = ToolResult.failure(ToolErrorCode.TIMEOUT, "fixture timeout", false);
+            } else {
+                SandboxExecParams params = new SandboxExecParams();
+                params.setCommand(COMMAND);
+                legacy = scenario.sandbox.execute(params, workspace);
+            }
+            assertThat(legacy.sandboxCompletion()).isNull();
+            assertThat(legacy.sandboxFailure()).isNull();
+            if (change.equals("timeout")) {
+                assertThat(legacy.status()).isEqualTo(ToolStatus.TIMEOUT);
+            }
+            if (change.equals("sourcechanged")) {
+                Files.writeString(workspace.resolve("test_solution.py"), TEST_SOURCE + "\n# changed after testing\n");
+            }
+            ToolResult supplied = change.equals("replay") ? ToolResult.fromLegacy(legacy.legacyText()) : legacy;
+            scenario.tools.unregister("sandbox_exec");
+            scenario.tools.registerStructured("sandbox_exec", "untrusted legacy sandbox fixture",
+                    ToolParams.generateSchema(SandboxExecParams.class), arguments -> supplied);
+            clearInvocations(scenario.sandbox);
 
             PlanningLoop.RunOutcome outcome;
             try (RecoveryBudget.Scope ignored = RecoveryBudget.bindRound("sandbox-repair-user", true)) {
@@ -262,24 +206,13 @@ class PlanningLoopSandboxRepairClosureTest {
                         PlanningRoute.resume("contract integration", "RESUME_EXISTING"));
             }
 
-            assertThat(scenario.reviewPayload.get()).isNotNull();
-            if (!change.equals("lease")) {
-                if (change.equals("source")) {
-                    assertThat(scenario.reviewPayload.get().path("diff").asText()).contains("changed after testing");
-                } else {
-                    assertThat(Files.readString(workspace.resolve("solution.py")))
-                            .contains("changed during lease renewal");
-                }
-                assertThat(scenario.sandbox.verifyCurrentReceipt(scenario.sandboxReceipts.getLast(), COMMAND)).isFalse();
-            } else {
-                assertThat(scenario.sandbox.verifyCurrentReceipt(scenario.sandboxReceipts.getLast(), COMMAND)).isTrue();
-                assertThat(outcome.reason()).isEqualTo("SESSION_LOCK_LOST");
-            }
             assertThat(outcome.outcome()).as("delivery fence must reject %s change: %s", change, outcome.reason())
                     .isNotEqualTo(PlanningLoop.Outcome.COMPLETED);
             assertThat(scenario.current().execution()).doesNotContainKeys("graphAcceptedPlanVersion",
                     "graphAcceptedCodeReviewHash");
-            assertThat(scenario.runtime.starts).isEqualTo(2);
+            assertThat(scenario.sandboxReceipts).isNotEmpty();
+            verify(scenario.sandbox, never()).verifyCurrentReceipt(anyString(), anyString());
+            org.mockito.Mockito.verifyNoInteractions(scenario.managedVerifier);
         } finally {
             if (previousData == null) System.clearProperty("miniagent.data.dir");
             else System.setProperty("miniagent.data.dir", previousData);
@@ -309,6 +242,7 @@ class PlanningLoopSandboxRepairClosureTest {
         final ChatModel reviewModel = mock(ChatModel.class);
         final NodeExecutor executor = mock(NodeExecutor.class);
         final ToolRegistry tools = new ToolRegistry();
+        final LocalFileEffectObserver fileObserver;
         final AtomicReference<TaskNode> originalSourceReceipt = new AtomicReference<>();
         final AtomicReference<JsonNode> recoveryPayload = new AtomicReference<>();
         final AtomicReference<JsonNode> reviewPayload = new AtomicReference<>();
@@ -317,6 +251,7 @@ class PlanningLoopSandboxRepairClosureTest {
         final List<String> sandboxReceipts = new ArrayList<>();
         final ScriptedControlPlane runtime = new ScriptedControlPlane();
         final ContainerSandboxExecutor sandbox;
+        final ManagedSandboxValidationVerifier managedVerifier = mock(ManagedSandboxValidationVerifier.class);
         final StepEvaluator evaluator;
         final CodeDiffReviewService codeReview;
         final StateSnapshot initial;
@@ -337,10 +272,11 @@ class PlanningLoopSandboxRepairClosureTest {
             sandbox = spy(new ContainerSandboxExecutor(sandboxProperties, runtime));
             BuiltinTools builtins = new BuiltinTools();
             ReflectionTestUtils.setField(builtins, "registry", tools);
-            ReflectionTestUtils.setField(builtins, "sandboxExecutor", sandbox);
             ReflectionTestUtils.invokeMethod(builtins, "registerFileTools");
             ReflectionTestUtils.invokeMethod(builtins, "registerSearchAndEditTools");
             ReflectionTestUtils.invokeMethod(builtins, "registerSandboxTool");
+            fileObserver = new LocalFileEffectObserver(owner ->
+                    EffectContract.AuthorizedWorkspace.pin(owner, workspace), 8L * 1024 * 1024);
             TaskNode source = node("source", "Create the interval implementation", "code", List.of(), List.of(),
                     "solution.py", DoneWhen.file("solution.py"), 100);
             TaskNode verify = node("verify", "Verify independent interval behavior", "shell", List.of("source"),
@@ -391,7 +327,7 @@ class PlanningLoopSandboxRepairClosureTest {
             CapabilityRegistry capabilities = new CapabilityRegistry(tools);
             PlannerMetrics metrics = new PlannerMetrics();
             evaluator = new StepEvaluator(properties, metrics, null);
-            ReflectionTestUtils.setField(evaluator, "sandboxExecutor", sandbox);
+            ReflectionTestUtils.setField(evaluator, "managedSandboxValidationVerifier", managedVerifier);
             when(lock.renewSessionLock(anyString(), anyString())).thenReturn(true);
             loop = new PlanningLoop(properties, compiler, new PlanValidator(properties), store,
                     new GraphScheduler(properties), new ToolRouter(capabilities), evaluator,
@@ -424,8 +360,7 @@ class PlanningLoopSandboxRepairClosureTest {
             ToolResult lastActualResult = null;
             if (running.id().equals("source")) {
                 dispatches.add("source");
-                ToolResult result = call("write_file", Map.of("path", "solution.py", "content", BROKEN_SOURCE),
-                        messages, invoked);
+                ToolResult result = call("read_file", Map.of("path", "solution.py"), messages, invoked);
                 assertThat(result.isSuccess()).as(result.legacyText()).isTrue();
                 lastActualResult = result;
                 claim = "Created solution.py; independent verification is still pending.";
@@ -434,7 +369,8 @@ class PlanningLoopSandboxRepairClosureTest {
                 if (running.id().equals("verify")) originalSourceReceipt.set(current().graph().byId("source"));
                 ToolResult result = call("sandbox_exec", Map.of("command", COMMAND), messages, invoked);
                 sandboxReceipts.add(result.legacyText());
-                assertThat(result.isSuccess()).as(result.legacyText()).isEqualTo(!running.id().equals("verify"));
+                assertThat(result.sandboxCompletion()).isNull();
+                assertThat(result.sandboxFailure()).isNull();
                 claim = result.isSuccess() ? "The repaired snapshot passed the independent command."
                         : "The independent command failed; collect source evidence and repair before retrying.";
             } else if (running.outputs().contains("source-observation")) {
@@ -460,8 +396,7 @@ class PlanningLoopSandboxRepairClosureTest {
             } else {
                 dispatches.add("final-summary");
                 assertThat(running.outputs()).containsExactly("final-summary");
-                assertThat(sandbox.verifyCurrentReceipt(sandboxReceipts.getLast(), COMMAND)).isTrue();
-                claim = "solution.py is available with a verified current-source sandbox receipt.";
+                claim = "Legacy sandbox text is present, but no managed completion capability exists.";
             }
             if (lastActualResult != null) {
                 return new AgentLoop.LoopOutcome(claim, "SUCCESS", messages, invoked,
@@ -481,7 +416,36 @@ class PlanningLoopSandboxRepairClosureTest {
             LoopTurnPolicy policy = LoopTurnContext.current();
             assertThat(policy.denyToolInvocation(tool, encoded)).as("pre-hook %s", tool).isNull();
             assertThat(policy.denyRewrittenToolInvocation(tool, encoded)).as("final-hook %s", tool).isNull();
-            ToolResult result = tools.executeResult(tool, encoded);
+            ToolResult result;
+            if ("write_file".equals(tool) || "edit_file".equals(tool)) {
+                // Exercise the typed prepared-effect adapter without claiming production durability.
+                // It deliberately does not call ToolRegistry.executeResult(), which is the
+                // direct callback path that strict resource mode rejects.
+                assertThat(tools.hasPreparedEffect(tool)).isTrue();
+                EffectContract.AuthorizedWorkspace authorized = EffectContract.AuthorizedWorkspace.pin(
+                        LocalFileEffectObserver.currentOwnerIdentity(), workspace);
+                EffectExecutionContext context = new EffectExecutionContext(false, authorized, fileObserver,
+                        "a".repeat(64), (contract, before) -> { });
+                ToolRegistry.PreparedHandle prepared = tools.prepareEffect(tool, encoded, context);
+                try {
+                    if (prepared.rejected()) {
+                        result = prepared.rejectedBeforeDispatch();
+                    } else {
+                        tools.commitPrepared(prepared);
+                        PreparedToolExecution execution = tools.executePrepared(prepared);
+                        result = execution.result();
+                    }
+                } catch (Exception failure) {
+                    if (!prepared.rejected()) {
+                        try { tools.discardPrepared(prepared); } catch (RuntimeException ignored) { }
+                    }
+                    throw failure;
+                } finally {
+                    if (prepared.rejected()) tools.discardPrepared(prepared);
+                }
+            } else {
+                result = tools.executeResult(tool, encoded);
+            }
             policy.observeToolOutcome(tool, encoded, result);
             addReceipt(messages, tool, encoded, result);
             invoked.add(tool);
@@ -496,6 +460,7 @@ class PlanningLoopSandboxRepairClosureTest {
         int starts;
         int removals;
         boolean repaired;
+        boolean timedOut;
 
         @Override
         public Reply call(List<String> arguments, Duration timeout, int captureBytes, int hardBytes) throws IOException {
@@ -514,7 +479,9 @@ class PlanningLoopSandboxRepairClosureTest {
                 }
                 case "start" -> {
                     starts++;
-                    yield reply("CONTRACT_CONTROL_PLANE_STUB: " + (repaired ? "independent fixture passed" : ASSERTION));
+                    String output = "CONTRACT_CONTROL_PLANE_STUB: " + (repaired ? "independent fixture passed" : ASSERTION);
+                    yield new Reply(0, output, output.getBytes(StandardCharsets.UTF_8).length,
+                            timedOut, false, false, false);
                 }
                 case "inspect" -> reply("{\"Running\":false,\"ExitCode\":" + (repaired ? 0 : 1)
                         + ",\"OOMKilled\":false}");

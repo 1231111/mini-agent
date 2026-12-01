@@ -1,17 +1,16 @@
 package com.miniagent.agent.tool;
 
 import com.miniagent.agent.tool.impl.*;
-import com.miniagent.common.io.AtomicFiles;
 import jakarta.annotation.PostConstruct;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * 统一文档写入工具：根据文件扩展名自动选择处理方式
  * 支持：Word(.docx)、PowerPoint(.pptx)、Excel(.xlsx)、Markdown(.md)、HTML(.html)、纯文本(.txt)
  */
-@Slf4j
 @Component
 public class WriteDocumentTool {
 
@@ -32,7 +31,7 @@ public class WriteDocumentTool {
 
     @PostConstruct
     public void register() {
-        toolRegistry.register(
+        toolRegistry.registerPreparedEffect(
                 "write_document",
                 "生成文档的首选工具：按目标文件扩展名自动选择处理方式，一次调用即可产出 Word / PPT / Excel / Markdown / HTML / 纯文本。\n" +
                 "支持格式：.docx（标题、段落、列表、粗体斜体）、.pptx（幻灯片、标题、内容、备注）、\n" +
@@ -53,45 +52,32 @@ public class WriteDocumentTool {
                 "- Excel：path=\"data.xlsx\", content=\"[[\\\"列1\\\",\\\"列2\\\"],[\\\"值1\\\",\\\"值2\\\"]]\"\n" +
                 "- Markdown：path=\"doc.md\", content=\"# 标题\\n\\n正文\"",
                 WriteDocumentParams.class,
-                this::handle
+                (params, context) -> PreparedDocumentEffectSupport.prepare(context, params.getPath(), false,
+                        original -> renderBytes(params))
         );
     }
 
-    private String handle(WriteDocumentParams params) {
-        try {
-            DocumentResourceBudget.requireText(params.getContent(), "document content");
-            DocumentResourceBudget.requireText(params.getTitle(), "title");
-            DocumentResourceBudget.requireText(params.getAuthor(), "author");
-            DocumentResourceBudget.requireText(params.getHeaders(), "headers");
-            String format = params.getFormatOrDefault();
-            log.info("统一文档写入: 格式={}, 路径={}", format, params.getPath());
-            
-            // 根据格式分发到对应的工具
-            return switch (format) {
-                case "docx" -> writeDocx(params);
-                case "pptx" -> writePptx(params);
-                case "xlsx" -> writeXlsx(params);
-                case "html" -> writeHtml(params);
-                case "md", "markdown" -> writeMarkdown(params);
-                case "txt" -> writeText(params);
-                default -> {
-                    String msg = String.format(
-                            "{\"success\":false,\"error\":\"不支持的格式: %s。支持的格式: docx/pptx/xlsx/md/html/txt\"}",
-                            format);
-                    yield msg;
-                }
-            };
-            
-        } catch (Exception e) {
-            log.error("统一文档写入失败", e);
-            return "{\"success\":false,\"error\":\"文档写入失败: " + e.getMessage() + "\"}";
-        }
+    /** Render once during preparation; publication belongs exclusively to the prepared effect. */
+    byte[] renderBytes(WriteDocumentParams params) throws Exception {
+        DocumentResourceBudget.requireText(params.getContent(), "document content");
+        DocumentResourceBudget.requireText(params.getTitle(), "title");
+        DocumentResourceBudget.requireText(params.getAuthor(), "author");
+        DocumentResourceBudget.requireText(params.getHeaders(), "headers");
+        String format = params.getFormatOrDefault();
+        return switch (format) {
+            case "docx" -> writeDocx(params);
+            case "pptx" -> writePptx(params);
+            case "xlsx" -> writeXlsx(params);
+            case "html", "md", "markdown", "txt" -> renderText(params.getContent());
+            default -> throw new IllegalArgumentException("不支持的格式: " + format
+                    + "。支持的格式: docx/pptx/xlsx/md/html/txt");
+        };
     }
 
     /**
      * 写入Word文档
      */
-    private String writeDocx(WriteDocumentParams params) {
+    private byte[] writeDocx(WriteDocumentParams params) throws Exception {
         WriteDocxParams docxParams = new WriteDocxParams();
         docxParams.setPath(params.getPath());
         docxParams.setTitle(params.getTitle());
@@ -113,13 +99,13 @@ public class WriteDocumentTool {
             return writeHtmlToDocx(params);
         }
         
-        return executeTool(() -> writeDocxTool.handle(docxParams));
+        return writeDocxTool.renderBytes(docxParams);
     }
 
     /**
      * 写入PowerPoint
      */
-    private String writePptx(WriteDocumentParams params) {
+    private byte[] writePptx(WriteDocumentParams params) throws Exception {
         WritePptxParams pptxParams = new WritePptxParams();
         pptxParams.setPath(params.getPath());
         pptxParams.setTitle(params.getTitle() != null ? params.getTitle() : "演示文稿");
@@ -127,13 +113,13 @@ public class WriteDocumentTool {
         pptxParams.setAuthor(params.getAuthor());
         pptxParams.setSize(params.getSlideSizeOrDefault());
         
-        return executeTool(() -> writePptxTool.handle(pptxParams));
+        return writePptxTool.renderBytes(pptxParams);
     }
 
     /**
      * 写入Excel
      */
-    private String writeXlsx(WriteDocumentParams params) {
+    private byte[] writeXlsx(WriteDocumentParams params) throws Exception {
         WriteXlsxParams xlsxParams = new WriteXlsxParams();
         xlsxParams.setPath(params.getPath());
         xlsxParams.setSheetName("Sheet1");
@@ -141,37 +127,13 @@ public class WriteDocumentTool {
         xlsxParams.setHeaders(params.getHeaders());
         xlsxParams.setAutoSizeColumns(true);
         
-        return executeTool(() -> writeXlsxTool.handle(xlsxParams));
-    }
-
-    /**
-     * 写入HTML文件
-     */
-    private String writeHtml(WriteDocumentParams params) {
-        // HTML文件直接作为文本写入
-        return writeTextFile(params.getPath(), params.getContent(), "html");
-    }
-
-    /**
-     * 写入Markdown文件
-     */
-    private String writeMarkdown(WriteDocumentParams params) {
-        // Markdown文件直接作为文本写入
-        return writeTextFile(params.getPath(), params.getContent(), "md");
-    }
-
-    /**
-     * 写入纯文本文件
-     */
-    private String writeText(WriteDocumentParams params) {
-        // 纯文本文件直接写入
-        return writeTextFile(params.getPath(), params.getContent(), "txt");
+        return writeXlsxTool.renderBytes(xlsxParams);
     }
 
     /**
      * HTML转Word
      */
-    private String writeHtmlToDocx(WriteDocumentParams params) {
+    private byte[] writeHtmlToDocx(WriteDocumentParams params) throws Exception {
         HtmlToDocxParams htmlParams = new HtmlToDocxParams();
         htmlParams.setPath(params.getPath());
         htmlParams.setHtmlContent(params.getContent());
@@ -179,46 +141,12 @@ public class WriteDocumentTool {
         htmlParams.setAuthor(params.getAuthor());
         htmlParams.setPreserveStyles(params.isPreserveStylesOrDefault());
         
-        return executeTool(() -> htmlToDocxTool.handle(htmlParams));
+        return htmlToDocxTool.renderBytes(htmlParams);
     }
 
-    /**
-     * 写入文本文件
-     */
-    private String writeTextFile(String path, String content, String extension) {
-        try {
-            java.nio.file.Path targetPath = resolvePath(path);
-            java.nio.file.Files.createDirectories(targetPath.getParent());
-            byte[] bytes = content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            DocumentResourceBudget.write(targetPath, out -> out.write(bytes));
-            
-            long fileSize = targetPath.toFile().length();
-            return String.format(
-                    "{\"success\":true,\"path\":\"%s\",\"size\":%d,\"format\":\"%s\",\"message\":\"文件写入成功\"}",
-                    targetPath.toString().replace("\\", "/"),
-                    fileSize,
-                    extension
-            );
-        } catch (Exception e) {
-            return "{\"success\":false,\"error\":\"文件写入失败: " + e.getMessage() + "\"}";
-        }
-    }
-
-    /**
-     * 执行工具并捕获异常
-     */
-    private String executeTool(java.util.function.Supplier<String> toolExecutor) {
-        try {
-            return toolExecutor.get();
-        } catch (Exception e) {
-            return "{\"success\":false,\"error\":\"工具执行失败: " + e.getMessage() + "\"}";
-        }
-    }
-
-    /**
-     * 解析文件路径
-     */
-    private java.nio.file.Path resolvePath(String path) {
-        return BuiltinTools.resolveOutputPath(path);
+    private byte[] renderText(String content) throws Exception {
+        if (content == null) throw new IllegalArgumentException("缺少文档 content 参数");
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        return DocumentResourceBudget.serialize(out -> out.write(bytes));
     }
 }

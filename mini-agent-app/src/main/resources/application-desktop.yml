@@ -41,8 +41,8 @@
 #    （桌面档/prod 档写死，ProductionReadinessValidator 在 prod 下拒绝 false），所以完整包永远
 #    不会被加载，已从出厂包里去掉。需要留着有头调试能力时用 --with-headed-chromium 重新构建。
 # 4. 工具里外调宿主命令行，客户机上不一定存在（2026-09-28 已收口）：
-#      RenderDiagramTool   npx @mermaid-js/mermaid-cli —— 已加 HostCommand.onPath("npx") 守卫，
-#                          缺 Node 时返回"改用 <svg> 直出"的替代方案，不再抛 CreateProcess error=2
+#      RenderDiagramTool   仅内联静态 SVG 走 prepared publication，不再启动宿主 npx；
+#                          Mermaid/PNG 缺少已验收隔离后端时明确拒绝。
 #      AgentEnvironmentTool 已去掉 sh -c 包装（Windows 没有 sh，这是必挂项），
 #                          改为参数列表直接起 git；失败不再吞成空串（原来会让 is_clean 报假 true）
 #      BrowserService      主路径是随包 JRE + classpath 里的 playwright jar，

@@ -1,362 +1,333 @@
 package com.miniagent.agent.tool;
 
+import com.miniagent.agent.effect.EffectExecutionContext;
 import com.miniagent.agent.tool.impl.RenderDiagramParams;
 import jakarta.annotation.PostConstruct;
-import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
+import org.xml.sax.Attributes;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.helpers.DefaultHandler;
 
-import javax.imageio.ImageIO;
-import javax.imageio.ImageReader;
-import javax.imageio.stream.ImageInputStream;
-
-import java.io.IOException;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.SAXParserFactory;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 把 Mermaid / SVG 渲染成 PNG（或原样写出 SVG）。
- *
- * <p>出图任务之前只交 .mmd 源码就停，因为工具面没有渲染器。
- * 这里走本机 {@code npx @mermaid-js/mermaid-cli}，不经过 exec_command 闸门。
- *
- * <p><b>注意 {@code agent.tools.exec-enabled} 管不到这里</b>：那个开关限制的是
- * "模型发起命令行"，挡不住本工具内部自己起进程。两者要分开看（2026-09-28 明确）。
- *
- * <p>所以本工具自己负责可用性判断：{@code npx} 不在 PATH 上时直接返回替代方案，
- * 见 {@link #runMmdc}。PNG 那条路在客户机上是不可用的（客户机没有 Node），
- * 但 SVG 直出那条路不需要任何外部程序，仍然可用 —— 因此不能整体不注册这个工具。
+ * Static SVG publication through prepared effects. Mermaid and raster rendering
+ * stay unavailable until a trusted isolated renderer is integrated. This tool
+ * never starts a host process, loads a source path, or writes intermediate files.
  */
-@Slf4j
 @Component
 public class RenderDiagramTool {
-
-    private static final int RENDER_TIMEOUT_SECONDS = 90;
-    private static final int MAX_SOURCE_CHARS = 80_000;
-
-    /**
-     * PNG 默认放大倍数（对应 mermaid-cli 的 {@code -s}）。
-     *
-     * <p>mermaid-cli 的 {@code -s} 默认就是 1，也就是「SVG 固有尺寸是多少 CSS px、PNG 就出多少像素」。
-     * 2026-10-27 实测：一张 40 节点 / 6 个 subgraph 的架构图，固有尺寸只有 520×3001，
-     * 每个中文字符落到 3-4px —— 在对话区里点开放大全是插值糊块，这就是「图不清晰」的全部原因。
-     * 3 倍渲染出 1560×9003，耗时 10s、454KB，仍在 90s 外层闸门内。</p>
-     *
-     * <p><b>不要用 {@code --size} 提升清晰度。</b>那个参数是「让最长边等于给定值」，
-     * 对又高又窄的架构图是反向效果：{@code --size 2048} 把 520×3001 变成 354×2046，
-     * 比不传还糊。等比放大的唯一正确参数是 {@code -s}。</p>
-     */
-    static final int DEFAULT_PNG_SCALE = 3;
-    static final int MIN_PNG_SCALE = 1;
-    static final int MAX_PNG_SCALE = 4;
+    static final int MAX_SOURCE_CHARS = 80_000;
+    private static final int MAX_ELEMENTS = 10_000;
+    private static final int MAX_DEPTH = 64;
+    private static final double MAX_DIMENSION = 32_768d;
+    private static final double MAX_COORDINATE = 1_000_000d;
+    private static final double MAX_AREA = 64_000_000d;
+    private static final double MAX_ASPECT_RATIO = 1_000d;
+    private static final String SVG_NS = "http://www.w3.org/2000/svg";
+    private static final String XLINK_NS = "http://www.w3.org/1999/xlink";
+    private static final Set<String> STATIC_ELEMENTS = Set.of(
+            "svg", "g", "defs", "title", "desc", "path", "rect", "circle", "ellipse", "line",
+            "polyline", "polygon", "text", "tspan", "linearGradient", "radialGradient", "stop", "style");
+    private static final Set<String> STATIC_ATTRIBUTES = Set.of(
+            "id", "class", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry",
+            "width", "height", "viewBox", "preserveAspectRatio", "version", "fill", "fill-opacity",
+            "fill-rule", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+            "stroke-dasharray", "stroke-dashoffset", "stroke-opacity", "opacity", "transform", "d", "points",
+            "font-family", "font-size", "font-weight", "font-style", "text-anchor", "dominant-baseline",
+            "alignment-baseline", "dx", "dy", "rotate", "textLength", "lengthAdjust", "display", "visibility",
+            "overflow", "vector-effect", "paint-order", "shape-rendering", "text-rendering", "color",
+            "gradientUnits", "gradientTransform", "spreadMethod", "offset", "stop-color", "stop-opacity", "fx", "fy", "fr", "style");
+    private static final Set<String> STATIC_CSS_PROPERTIES = Set.of(
+            "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+            "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stroke-opacity", "opacity", "color",
+            "font-family", "font-size", "font-weight", "font-style", "font-variant", "text-anchor", "text-decoration",
+            "dominant-baseline", "alignment-baseline", "letter-spacing", "word-spacing", "white-space", "display",
+            "visibility", "overflow", "vector-effect", "paint-order", "shape-rendering", "text-rendering",
+            "stop-color", "stop-opacity", "stroke-alignment");
+    private static final Pattern CSS_RULE = Pattern.compile("([^{}]+)\\{([^{}]*)}");
+    private static final Pattern CSS_FUNCTION = Pattern.compile("([a-zA-Z_-][a-zA-Z0-9_-]*)\\s*\\(");
+    private static final Pattern URL_FUNCTION = Pattern.compile("(?i)url\\s*\\(");
+    private static final Pattern INTERNAL_URL = Pattern.compile("url\\(\\s*#([A-Za-z_][A-Za-z0-9_.:-]*)\\s*\\)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SVG_ROOT_TAG = Pattern.compile("<svg\\b[^>]*>");
+    private static final Pattern VIEW_BOX_ATTR = Pattern.compile(
+            "viewBox\\s*=\\s*(['\"])\\s*([-\\d.]+)[\\s,]+([-\\d.]+)[\\s,]+([-\\d.]+)[\\s,]+([-\\d.]+)\\s*\\1");
+    private static final Pattern WIDTH_ATTR = Pattern.compile("\\swidth\\s*=\\s*(['\"])(.*?)\\1");
+    private static final Pattern HEIGHT_ATTR = Pattern.compile("\\sheight\\s*=\\s*(['\"])(.*?)\\1");
 
     private final ToolRegistry toolRegistry;
 
-    public RenderDiagramTool(ToolRegistry toolRegistry) {
-        this.toolRegistry = toolRegistry;
-    }
+    public RenderDiagramTool(ToolRegistry toolRegistry) { this.toolRegistry = toolRegistry; }
 
     @PostConstruct
     public void register() {
-        toolRegistry.register(
-                "render_diagram",
-                "把 Mermaid 源码渲染成图片。出架构图/流程图时优先产出 .svg —— "
-                        + "矢量图放大任意倍数都清晰、文件也更小；确需位图（插入文档、粘贴到聊天）才用 .png，"
-                        + "PNG 默认按 3 倍分辨率渲染。"
-                        + "source 填 Mermaid 正文或已有文件路径；path 填输出文件（推荐 .svg，或 .png）。",
-                RenderDiagramParams.class,
-                this::handle);
+        toolRegistry.registerPreparedEffect("render_diagram",
+                "保存内联静态 SVG 图表，默认 diagram.svg。source 直接填写 <svg>…</svg>，path 使用 .svg。"
+                        + "支持有界静态图形、文字、样式和无引用链的渐变；不支持 source 文件路径、脚本、外部资源、动画、use 或复杂资源展开。"
+                        + "SVG 正尺寸仅支持 px/pt/pc/mm/cm/in 或不超过100%的百分比；边长最多32768、面积最多6400万、宽高比最多1000。"
+                        + "Mermaid 与 PNG 渲染需要已验收的隔离后端，当前不可用。",
+                RenderDiagramParams.class, this::prepare);
     }
 
-    private String handle(RenderDiagramParams params) {
-        try {
-            String source = params.getSource();
-            if (StringUtils.isBlank(source)) {
-                return "{\"success\":false,\"error\":\"source 不能为空\"}";
-            }
-            String outName = StringUtils.isBlank(params.getPath())
-                    ? "diagram.png" : params.getPath().trim();
-            Path out = resolveOut(outName);
-            Files.createDirectories(out.getParent());
-
-            String body = loadSource(source);
-            if (body.length() > MAX_SOURCE_CHARS) {
-                return "{\"success\":false,\"error\":\"源码过长（>" + MAX_SOURCE_CHARS + "）\"}";
-            }
-            if (looksLikeSvg(body) && outName.toLowerCase(Locale.ROOT).endsWith(".svg")) {
-                Files.writeString(out, body, StandardCharsets.UTF_8);
-                pinSvgFile(out);
-                return ok(out);
-            }
-            if (looksLikeSvg(body)) {
-                return "{\"success\":false,\"error\":\"SVG 请把 path 写成 .svg；PNG 请先提供 Mermaid\"}";
-            }
-            Path mmd = out.resolveSibling(
-                    stripExt(out.getFileName().toString()) + ".mmd");
-            Files.writeString(mmd, body, StandardCharsets.UTF_8);
-            String err = runMmdc(mmd, out, resolveScale(params.getScale()));
-            if (err != null) {
-                return "{\"success\":false,\"error\":\""
-                        + err.replace("\\", "\\\\").replace("\"", "'") + "\"}";
-            }
-            if (!Files.exists(out) || Files.size(out) == 0) {
-                return "{\"success\":false,\"error\":\"渲染结束但未生成文件: " + out + "\"}";
-            }
-            if (!isRaster(out)) {
-                pinSvgFile(out);
-            }
-            return ok(out);
-        } catch (Exception e) {
-            log.warn("render_diagram 失败", e);
-            return "{\"success\":false,\"error\":\"渲染失败: " + e.getMessage() + "\"}";
-        }
+    private PreparedEffectAction prepare(RenderDiagramParams params, EffectExecutionContext context) {
+        if (context.required()) return reject(context, ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                "严格文件安全模式缺少受支持的句柄相对写入后端，已在图表准备前拒绝");
+        if (params == null || params.getSource() == null || params.getSource().isBlank())
+            return reject(context, ToolErrorCode.INVALID_ARGUMENT, "source 不能为空");
+        String path = params.getPath() == null || params.getPath().isBlank() ? "diagram.svg" : params.getPath().trim();
+        if (!path.toLowerCase(Locale.ROOT).endsWith(".svg"))
+            return reject(context, ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "位图渲染需要已验收的隔离后端，当前仅支持静态 SVG 输出");
+        String source = params.getSource().trim();
+        if (looksLikeMermaid(source)) return reject(context, ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Mermaid 渲染需要已验收的隔离后端，当前不可用");
+        if (!source.startsWith("<")) return reject(context, ToolErrorCode.INVALID_ARGUMENT,
+                "source 必须是内联静态 SVG；当前不支持 source 文件路径");
+        return PreparedDocumentEffectSupport.prepare(context, path, false,
+                original -> renderStaticSvg(source));
     }
 
-    private Path resolveOut(String path) {
-        // 走 resolveOutputPath（它带 PathGuard 越界判定），不要直接调 resolveWritePath ——
-        // 那是未加约束的内核，绕过它就等于 render_diagram 能往任意路径写文件。
-        return BuiltinTools.resolveOutputPath(path);
+    private static PreparedEffectAction reject(EffectExecutionContext context, ToolErrorCode code, String message) {
+        return PreparedEffectAction.reject(context.observer(), ToolResult.failure(code, message, false));
     }
 
-    private String loadSource(String source) throws IOException {
-        String trimmed = source.trim();
-        if (looksLikeMermaid(trimmed) || looksLikeSvg(trimmed)) {
-            return trimmed;
-        }
-        Path file = BuiltinTools.resolveOutputPath(trimmed);
-        if (Files.isRegularFile(file)) {
-            return Files.readString(file, StandardCharsets.UTF_8);
-        }
-        Path fromRoot = Path.of(System.getProperty("user.dir"))
-                .toAbsolutePath().resolve(trimmed).normalize();
-        if (Files.isRegularFile(fromRoot)) {
-            // 项目根在允许范围内；仍走一次判定，避免以后有人改这里时静默放宽
-            PathGuard.assertAllowed(fromRoot, "render_diagram");
-            return Files.readString(fromRoot, StandardCharsets.UTF_8);
-        }
-        return trimmed;
+    /** Validate and freeze in memory before any target mutation is admitted. */
+    static byte[] renderStaticSvg(String source) throws Exception {
+        DocumentResourceBudget.requireActive();
+        if (source == null || source.isBlank() || source.length() > MAX_SOURCE_CHARS)
+            throw new IllegalArgumentException("SVG source 为空或超过 " + MAX_SOURCE_CHARS + " 字符上限");
+        SAXParserFactory factory = SAXParserFactory.newInstance();
+        factory.setNamespaceAware(true);
+        factory.setXIncludeAware(false);
+        factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        var parser = factory.newSAXParser();
+        parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+        parser.parse(new InputSource(new StringReader(source)), new StaticSvgHandler());
+        String pinned = pinSvgSize(source);
+        // The small compatibility rewrite must not publish malformed XML when
+        // an unusual attribute spelling does not fit its supported pattern.
+        if (!pinned.equals(source)) parser.parse(new InputSource(new StringReader(pinned)), new StaticSvgHandler());
+        byte[] result = pinned.getBytes(StandardCharsets.UTF_8);
+        return DocumentResourceBudget.serialize(output -> output.write(result));
     }
 
-    static boolean looksLikeMermaid(String s) {
-        if (s == null) {
-            return false;
-        }
-        String t = s.trim();
-        return t.startsWith("flowchart") || t.startsWith("graph ")
-                || t.startsWith("sequenceDiagram") || t.startsWith("classDiagram")
-                || t.startsWith("erDiagram") || t.startsWith("stateDiagram")
-                || t.startsWith("gantt") || t.startsWith("pie")
-                || t.startsWith("mindmap") || t.startsWith("timeline")
-                || t.contains("\n    ") && t.contains("-->");
+    static boolean looksLikeMermaid(String source) {
+        if (source == null) return false;
+        String text = source.trim();
+        return text.startsWith("flowchart") || text.startsWith("graph ")
+                || text.startsWith("sequenceDiagram") || text.startsWith("classDiagram")
+                || text.startsWith("erDiagram") || text.startsWith("stateDiagram")
+                || text.startsWith("gantt") || text.startsWith("pie")
+                || text.startsWith("mindmap") || text.startsWith("timeline")
+                || text.contains("\n    ") && text.contains("-->");
     }
 
-    static boolean looksLikeSvg(String s) {
-        return s != null && s.trim().regionMatches(true, 0, "<svg", 0, 4);
-    }
-
-    private static String stripExt(String name) {
-        int dot = name.lastIndexOf('.');
-        return dot > 0 ? name.substring(0, dot) : name;
-    }
-
-    /** 位图输出：只有这类文件受 {@code -s} 影响。 */
-    static boolean isRaster(Path output) {
-        String name = output.getFileName().toString().toLowerCase(Locale.ROOT);
-        return name.endsWith(".png") || name.endsWith(".jpg") || name.endsWith(".jpeg");
-    }
-
-    private static final Pattern SVG_ROOT_TAG =
-            Pattern.compile("<svg\\b[^>]*>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern VIEW_BOX_ATTR = Pattern.compile(
-            "viewBox\\s*=\\s*\"\\s*([-\\d.]+)[\\s,]+([-\\d.]+)[\\s,]+([-\\d.]+)[\\s,]+([-\\d.]+)\\s*\"");
-    private static final Pattern WIDTH_ATTR = Pattern.compile("\\swidth\\s*=\\s*\"([^\"]*)\"");
-    private static final Pattern HEIGHT_ATTR = Pattern.compile("\\sheight\\s*=\\s*\"([^\"]*)\"");
-
-    /**
-     * 给「只有 viewBox、宽度是百分比」的 SVG 根元素补上固宽固高。
-     *
-     * <p>mermaid-cli 写出来的是 {@code width="100%" viewBox="4 4 519.4375 3001"}。
-     * 这种 SVG 被 {@code <img>} 加载时<b>没有固有尺寸</b>，Chrome 会回落到默认替换尺寸
-     * —— 2026-10-27 实测 naturalWidth 是 <b>26×150</b>。后果是对话区里缩成一条竖线，
-     * 预览层按 26px 算适配比例，越放越离谱。把 viewBox 的宽高写进 width/height 之后，
-     * naturalWidth 才是真实的 519×3001。</p>
-     *
-     * <p>已经是固定像素宽高的不动 —— 那是调用方有意指定的显示尺寸，覆盖它属于越界。</p>
-     */
+    /** Give percent-width SVGs intrinsic dimensions without changing explicit pixel sizes. */
     static String pinSvgSize(String svg) {
-        if (svg == null) {
-            return null;
-        }
+        if (svg == null) return null;
         Matcher root = SVG_ROOT_TAG.matcher(svg);
-        if (!root.find()) {
-            return svg;
-        }
+        if (!root.find()) return svg;
         String tag = root.group();
         Matcher width = WIDTH_ATTR.matcher(tag);
-        if (width.find() && !width.group(1).trim().endsWith("%")) {
-            return svg;
-        }
+        if (width.find() && !width.group(2).trim().endsWith("%")) return svg;
         Matcher viewBox = VIEW_BOX_ATTR.matcher(tag);
-        if (!viewBox.find()) {
-            return svg;
-        }
-        String w = viewBox.group(3);
-        String h = viewBox.group(4);
-        if (!positive(w) || !positive(h)) {
-            return svg;
-        }
+        if (!viewBox.find()) return svg;
+        String widthValue = viewBox.group(4);
+        String heightValue = viewBox.group(5);
+        if (!positive(widthValue) || !positive(heightValue)) return svg;
         String cleaned = HEIGHT_ATTR.matcher(WIDTH_ATTR.matcher(tag).replaceFirst("")).replaceFirst("");
-        String pinned = cleaned.replaceFirst("<svg",
-                "<svg width=\"" + w + "\" height=\"" + h + "\"");
+        String pinned = cleaned.replaceFirst("<svg", "<svg width=\"" + widthValue + "\" height=\"" + heightValue + "\"");
         return svg.substring(0, root.start()) + pinned + svg.substring(root.end());
     }
 
     private static boolean positive(String number) {
-        try {
-            return Double.parseDouble(number) > 0;
-        } catch (NumberFormatException e) {
-            return false;
-        }
+        try { double value = Double.parseDouble(number); return Double.isFinite(value) && value > 0; }
+        catch (NumberFormatException invalid) { return false; }
     }
 
-    /** 修正失败不影响出图：图能用，只是前端会按 26×150 显示，日志留一条线索。 */
-    private void pinSvgFile(Path svg) {
-        try {
-            String text = Files.readString(svg, StandardCharsets.UTF_8);
-            String pinned = pinSvgSize(text);
-            if (!pinned.equals(text)) {
-                Files.writeString(svg, pinned, StandardCharsets.UTF_8);
+    private static void validateCss(String css, boolean stylesheet) throws SAXException {
+        if (css.indexOf('\\') >= 0 || css.indexOf('@') >= 0 || css.contains("/*") || css.contains("*/")
+                || css.indexOf('<') >= 0 || URL_FUNCTION.matcher(css).find())
+            throw new SAXException("SVG CSS 不能包含资源、转义或导入");
+        if (!stylesheet) { validateDeclarations(css); return; }
+        Matcher rules = CSS_RULE.matcher(css);
+        int end = 0;
+        while (rules.find()) {
+            if (!css.substring(end, rules.start()).isBlank()
+                    || !rules.group(1).trim().matches("[A-Za-z0-9_.,#\\s>*:+\\[\\]=()\"'|\\-]+"))
+                throw new SAXException("SVG CSS 规则无效");
+            validateDeclarations(rules.group(2));
+            end = rules.end();
+        }
+        if (!css.substring(end).isBlank()) throw new SAXException("SVG CSS 规则无效");
+    }
+
+    private static void validateDeclarations(String declarations) throws SAXException {
+        for (String declaration : declarations.split(";")) {
+            DocumentResourceBudget.requireActive();
+            if (declaration.isBlank()) continue;
+            int colon = declaration.indexOf(':');
+            if (colon < 1) throw new SAXException("SVG CSS 声明无效");
+            String property = declaration.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String value = declaration.substring(colon + 1).trim();
+            if (!STATIC_CSS_PROPERTIES.contains(property) || value.isEmpty()
+                    || !value.matches("[\\p{L}0-9_#%,.() /+\\-\"']+"))
+                throw new SAXException("SVG CSS 属性或值不在静态允许范围");
+            Matcher functions = CSS_FUNCTION.matcher(value);
+            while (functions.find()) {
+                if (!Set.of("rgb", "rgba", "hsl", "hsla").contains(functions.group(1).toLowerCase(Locale.ROOT)))
+                    throw new SAXException("SVG CSS 函数不在静态允许范围");
             }
-        } catch (Exception e) {
-            log.warn("SVG 尺寸修正失败: {}", e.getMessage());
         }
     }
 
-    /** 把调用方给的 scale 夹到 [1,4]；空值用默认 3。 */
-    static int resolveScale(Integer raw) {
-        if (raw == null) {
-            return DEFAULT_PNG_SCALE;
-        }
-        return Math.max(MIN_PNG_SCALE, Math.min(MAX_PNG_SCALE, raw));
-    }
+    private static final class StaticSvgHandler extends DefaultHandler {
+        private int elements;
+        private int depth;
+        private int styleDepth;
+        private int gradientDepth;
+        private StringBuilder css;
+        private final Map<String, String> identifiers = new HashMap<>();
+        private final List<String> gradients = new ArrayList<>();
 
-    private static String ok(Path out) throws IOException {
-        // url 只在「文件直接落在工作区根、且是图片」时给：对话区靠 /api/workspace-media 回显，
-        // 没有这个字段模型就会自己编路径，图必然裂（2026-10-22 实证）。
-        String url = BuiltinTools.workspaceMediaUrl(out);
-        return "{\"success\":true,\"path\":\""
-                + out.toAbsolutePath().toString().replace("\\", "/")
-                + "\",\"size\":" + Files.size(out)
-                + pixelFields(out)
-                + (url == null ? "" : ",\"url\":\"" + url + "\"")
-                + "}";
-    }
-
-    /**
-     * 位图产物的原始像素尺寸。
-     *
-     * <p>以前不回这个，糊了也没有任何可判据 —— 模型只能凭「文件已生成」宣布成功。
-     * 现在 520×3001 这种一眼就偏小的结果会出现在工具返回值里。</p>
-     *
-     * <p>只读文件头，不解码像素：14M 像素的 PNG 全解一遍要几百 MB 堆。</p>
-     */
-    static String pixelFields(Path file) {
-        String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (!name.endsWith(".png") && !name.endsWith(".jpg") && !name.endsWith(".jpeg")) {
-            return "";
+        @Override public void startPrefixMapping(String prefix, String uri) throws SAXException {
+            if (!SVG_NS.equals(uri) && !XLINK_NS.equals(uri)) throw new SAXException("不允许外部 SVG 命名空间");
         }
-        try (ImageInputStream in = ImageIO.createImageInputStream(file.toFile())) {
-            if (in == null) {
-                return "";
+        @Override public void processingInstruction(String target, String data) throws SAXException {
+            throw new SAXException("SVG 不允许处理指令或外部样式表");
+        }
+        @Override public void startElement(String uri, String localName, String qName, Attributes attributes) throws SAXException {
+            DocumentResourceBudget.requireActive();
+            if (++elements > MAX_ELEMENTS || ++depth > MAX_DEPTH) throw new SAXException("SVG 超过元素或嵌套预算");
+            if (depth == 1 && !"svg".equals(localName)) throw new SAXException("SVG 根元素无效");
+            if (!(uri == null || uri.isEmpty() || SVG_NS.equals(uri)) || !STATIC_ELEMENTS.contains(localName))
+                throw new SAXException("SVG 元素不在静态允许范围");
+            if (styleDepth != 0) throw new SAXException("SVG style 只能包含文本");
+            if (gradientDepth != 0 && !"stop".equals(localName))
+                throw new SAXException("SVG 渐变只支持终端 stop，不支持资源链");
+            if ("linearGradient".equals(localName) || "radialGradient".equals(localName)) gradientDepth = depth;
+            if ("style".equals(localName)) { styleDepth = depth; css = new StringBuilder(); }
+            validateBounds(attributes);
+            for (int index = 0; index < attributes.getLength(); index++) {
+                String attribute = attributes.getLocalName(index);
+                String attributeUri = attributes.getURI(index);
+                String value = attributes.getValue(index);
+                if (value.indexOf('\\') >= 0 || value.indexOf('@') >= 0 || value.contains("/*") || value.contains("*/"))
+                    throw new SAXException("SVG 属性不能包含资源转义或导入");
+                if (XMLConstants.XML_NS_URI.equals(attributeUri) && "space".equals(attribute)) continue;
+                if (!(attributeUri == null || attributeUri.isEmpty())
+                        || !STATIC_ATTRIBUTES.contains(attribute) || attribute.toLowerCase(Locale.ROOT).startsWith("on"))
+                    throw new SAXException("SVG 属性不在静态允许范围");
+                if ("id".equals(attribute) && identifiers.putIfAbsent(value, localName) != null)
+                    throw new SAXException("SVG id 必须唯一");
+                if ("style".equals(attribute)) validateCss(value, false);
+                else if (URL_FUNCTION.matcher(value).find()) {
+                    Matcher internal = INTERNAL_URL.matcher(value.trim());
+                    if (gradientDepth != 0 || !("fill".equals(attribute) || "stroke".equals(attribute)) || !internal.matches())
+                        throw new SAXException("SVG 只允许图形 fill/stroke 引用终端渐变");
+                    gradients.add(internal.group(1));
+                }
             }
-            Iterator<ImageReader> readers = ImageIO.getImageReaders(in);
-            if (!readers.hasNext()) {
-                return "";
+        }
+
+        private static void validateBounds(Attributes attributes) throws SAXException {
+            String width = attribute(attributes, "width");
+            String height = attribute(attributes, "height");
+            double absoluteWidth = width == null ? -1 : validateDimension(width, "width");
+            double absoluteHeight = height == null ? -1 : validateDimension(height, "height");
+            if (absoluteWidth > 0 && absoluteHeight > 0) requireAreaAndRatio(absoluteWidth, absoluteHeight);
+            String viewBox = attribute(attributes, "viewBox");
+            if (viewBox == null) return;
+            String[] values = viewBox.trim().split("[\\s,]+");
+            if (values.length != 4) throw new SAXException("SVG viewBox 必须有四个数值");
+            double x = number(values[0], "viewBox x");
+            double y = number(values[1], "viewBox y");
+            double w = number(values[2], "viewBox width");
+            double h = number(values[3], "viewBox height");
+            if (w <= 0 || h <= 0 || w > MAX_DIMENSION || h > MAX_DIMENSION
+                    || Math.abs(x) > MAX_COORDINATE || Math.abs(y) > MAX_COORDINATE)
+                throw new SAXException("SVG viewBox 超过正尺寸、坐标或面积上限");
+            requireAreaAndRatio(w, h);
+        }
+
+        private static void requireAreaAndRatio(double width, double height) throws SAXException {
+            if (width * height > MAX_AREA || width / height > MAX_ASPECT_RATIO || height / width > MAX_ASPECT_RATIO)
+                throw new SAXException("SVG 超过面积或宽高比上限");
+        }
+
+        private static String attribute(Attributes attributes, String name) {
+            for (int i = 0; i < attributes.getLength(); i++) {
+                if (name.equals(attributes.getLocalName(i))) return attributes.getValue(i);
             }
-            ImageReader reader = readers.next();
+            return null;
+        }
+
+        private static double validateDimension(String raw, String name) throws SAXException {
+            String value = raw.trim().toLowerCase(Locale.ROOT);
+            if (value.endsWith("%")) {
+                double percent = number(value.substring(0, value.length() - 1), name);
+                if (percent <= 0 || percent > 100)
+                    throw new SAXException("SVG " + name + " 百分比无效");
+                return -1;
+            }
+            String unit = value.replaceFirst("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)", "");
+            double parsed = number(value.substring(0, value.length() - unit.length()), name);
+            double scale = switch (unit) {
+                case "", "px" -> 1d;
+                case "pt" -> 96d / 72d;
+                case "pc" -> 16d;
+                case "mm" -> 96d / 25.4d;
+                case "cm" -> 96d / 2.54d;
+                case "in" -> 96d;
+                default -> throw new SAXException("SVG " + name + " 单位不在允许范围");
+            };
+            if (parsed <= 0 || parsed * scale > MAX_DIMENSION) throw new SAXException("SVG " + name + " 超过尺寸上限");
+            return parsed * scale;
+        }
+
+        private static double number(String raw, String name) throws SAXException {
             try {
-                reader.setInput(in, true, true);
-                return ",\"width\":" + reader.getWidth(0) + ",\"height\":" + reader.getHeight(0);
-            } finally {
-                reader.dispose();
+                double parsed = Double.parseDouble(raw);
+                if (!Double.isFinite(parsed)) throw new NumberFormatException();
+                return parsed;
+            } catch (NumberFormatException invalid) {
+                throw new SAXException("SVG " + name + " 数值无效");
             }
-        } catch (Exception e) {
-            return "";
         }
-    }
-
-    /**
-     * mermaid-cli 命令行。
-     *
-     * <p>抽成静态方法的理由不是「为了测试」—— 是把「命令怎么拼」和「进程怎么起」分开：
-     * 前者是纯函数可以钉住，后者要碰 {@code ProcessBuilder} 和 PATH。
-     * 「位图必须带 {@code -s}」「矢量不能带 {@code -s}」是清晰度修复的核心，
-     * 光靠人工读代码守不住。</p>
-     */
-    static List<String> mmdcCommand(String npx, Path input, Path output, int scale) {
-        List<String> cmd = new ArrayList<>();
-        cmd.add(npx);
-        cmd.add("-y");
-        cmd.add("@mermaid-js/mermaid-cli");
-        cmd.add("-i");
-        cmd.add(input.toAbsolutePath().toString());
-        cmd.add("-o");
-        cmd.add(output.toAbsolutePath().toString());
-        cmd.add("-b");
-        cmd.add("white");
-        // 只有位图需要 -s。SVG 是矢量，放大倍数不改变文件内容，
-        // 传了反而会让 mermaid-cli 多走一遍截图链路。
-        if (isRaster(output)) {
-            cmd.add("-s");
-            cmd.add(String.valueOf(scale));
+        @Override public void characters(char[] characters, int start, int length) {
+            DocumentResourceBudget.requireActive();
+            if (styleDepth != 0) css.append(characters, start, length);
         }
-        return cmd;
-    }
-
-    private String runMmdc(Path input, Path output, int scale) throws IOException, InterruptedException {
-        String npx = HostCommand.isWindows() ? "npx.cmd" : "npx";
-        // 先探有没有，再起进程。没有这一步的话，客户机上会抛
-        //   IOException: Cannot run program "npx.cmd": CreateProcess error=2
-        // 被 handle 的 catch 兜成 "渲染失败: ..."。会报错，但客户看不出该装什么、
-        // 也不知道还有不需要 Node 的替代路径。
-        if (!HostCommand.onPath("npx")) {
-            return "本机没有 npx（Node.js）。render_diagram 出 PNG 走的是 "
-                    + "npx -y @mermaid-js/mermaid-cli，既要有 Node 又要能联网下载该包。"
-                    + "替代做法（二选一）："
-                    + "1) 输出 SVG —— 把 source 写成 <svg>…</svg> 且 path 用 .svg，不需要任何外部程序；"
-                    + "2) 只产出 .mmd 源码文件，交给有渲染环境的一方出图。";
+        @Override public void endElement(String uri, String localName, String qName) throws SAXException {
+            DocumentResourceBudget.requireActive();
+            if (styleDepth == depth) { validateCss(css.toString(), true); styleDepth = 0; css = null; }
+            if (gradientDepth == depth) gradientDepth = 0;
+            depth--;
         }
-        List<String> cmd = mmdcCommand(npx, input, output, scale);
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectErrorStream(true);
-        pb.directory(input.getParent() == null
-                ? BuiltinTools.effectiveWorkspaceRoot().toFile()
-                : input.getParent().toFile());
-        Process proc = pb.start();
-        boolean finished = proc.waitFor(RENDER_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            // 探测通过后仍超时，最常见的原因是 npx -y 正在联网下载包而网络慢/不通。
-            // 提示里带上这一点，否则客户只会看到"超时"两个字。
-            return "mermaid-cli 超时（" + RENDER_TIMEOUT_SECONDS + "s，scale=" + scale + "）。"
-                    + "scale 越大位图越清晰但越慢：可把 scale 降到 1-2 重试；"
-                    + "或改出 .svg（矢量，不需要截图，通常几秒完成且放大不糊）。"
-                    + "另：npx -y 首次运行需要联网下载 @mermaid-js/mermaid-cli，离线或网络不通时必然超时。";
+        @Override public void endDocument() throws SAXException {
+            for (String gradient : gradients) {
+                String type = identifiers.get(gradient);
+                if (!("linearGradient".equals(type) || "radialGradient".equals(type)))
+                    throw new SAXException("SVG 资源引用必须指向唯一终端渐变");
+            }
         }
-        String logText = new String(proc.getInputStream().readNBytes(800),
-                StandardCharsets.UTF_8);
-        if (proc.exitValue() != 0) {
-            String brief = logText.length() > 400 ? logText.substring(0, 400) : logText;
-            return "mermaid-cli 失败 exit=" + proc.exitValue() + " " + brief;
-        }
-        return null;
+        @Override public void fatalError(org.xml.sax.SAXParseException error) throws SAXException { throw error; }
     }
 }

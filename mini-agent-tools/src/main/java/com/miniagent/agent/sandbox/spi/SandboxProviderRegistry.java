@@ -93,6 +93,45 @@ public final class SandboxProviderRegistry {
     public SandboxProviderDescriptor descriptor() { return descriptor; }
     public SandboxPlatformAcceptanceEvidence acceptanceEvidence() { return acceptanceEvidence; }
 
+    /** Opaque observation capability issued only after this registry verifies the provider response. */
+    public static final class VerifiedObservation {
+        private final SandboxExecutionRequest request;
+        private final String providerId;
+        private final String descriptorSha256;
+        private final String acceptanceEvidenceSha256;
+        private final SandboxOperationStatus status;
+        private VerifiedObservation(SandboxExecutionRequest request, String providerId, String descriptorSha256,
+                                    String acceptanceEvidenceSha256, SandboxOperationStatus status) {
+            this.request = request;
+            this.providerId = providerId;
+            this.descriptorSha256 = descriptorSha256;
+            this.acceptanceEvidenceSha256 = acceptanceEvidenceSha256;
+            this.status = status;
+        }
+        public SandboxExecutionRequest request() { return request; }
+        public String providerId() { return providerId; }
+        public String descriptorSha256() { return descriptorSha256; }
+        public String acceptanceEvidenceSha256() { return acceptanceEvidenceSha256; }
+        public SandboxOperationStatus status() { return status; }
+    }
+
+    public VerifiedObservation statusVerified(SandboxOperationHandle operation, SandboxExecutionRequest request) {
+        return verified(request, status(operation, request));
+    }
+
+    public VerifiedObservation cancelVerified(SandboxOperationHandle operation, SandboxExecutionRequest request) {
+        return verified(request, cancel(operation, request));
+    }
+
+    public VerifiedObservation observeVerified(SandboxExecutionRequest request) {
+        return verified(request, observe(request));
+    }
+
+    private VerifiedObservation verified(SandboxExecutionRequest request, SandboxOperationStatus status) {
+        return new VerifiedObservation(request, descriptor.providerId(), SandboxCanonicalizer.descriptorDigest(descriptor),
+                acceptanceEvidence.signedEvidenceDigest(), status);
+    }
+
     public SandboxSubmission submit(SandboxExecutionRequest request) {
         ensureDescriptorStable();
         requireCompatible(request);
@@ -103,6 +142,10 @@ public final class SandboxProviderRegistry {
         try {
             SandboxSubmission result = selectedProvider.submit(request);
             if (result == null) return unknownSubmission();
+            // After entering an arbitrary provider we have no independent
+            // pre-dispatch proof. Its unsigned rejection cannot grant replay.
+            if (result.disposition() == SandboxSubmission.Disposition.REJECTED_BEFORE_DISPATCH)
+                return unknownSubmission();
             if (result.operation() != null && (!result.operation().providerId().equals(descriptor.providerId())
                     || !result.operation().identity().equals(request.identity())
                     || !result.operation().requestDigest().equals(requestDigest)))

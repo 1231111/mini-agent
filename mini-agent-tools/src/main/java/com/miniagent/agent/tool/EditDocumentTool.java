@@ -1,19 +1,13 @@
 package com.miniagent.agent.tool;
 
 import com.miniagent.agent.tool.impl.EditDocumentParams;
-import com.miniagent.common.io.AtomicFiles;
 import jakarta.annotation.PostConstruct;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.xwpf.usermodel.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.ArrayList;
@@ -25,7 +19,6 @@ import java.util.Set;
 /**
  * 智能文档编辑工具：支持通过自然语言修改已有文档的内容
  */
-@Slf4j
 @Component
 public class EditDocumentTool {
 
@@ -34,7 +27,7 @@ public class EditDocumentTool {
 
     @PostConstruct
     public void register() {
-        toolRegistry.register(
+        toolRegistry.registerPreparedEffect(
                 "edit_document",
                 "智能文档编辑工具：通过自然语言修改已有文档的内容。\n" +
                 "什么时候用本工具：目标是 Word 二进制文档（.docx）——这类文件 edit_file 读不了；\n" +
@@ -54,46 +47,32 @@ public class EditDocumentTool {
                 "- \"在文档末尾添加结论部分\"\n" +
                 "- \"删除第三段的内容\"",
                 EditDocumentParams.class,
-                this::handle
+                (params, context) -> PreparedDocumentEffectSupport.prepare(context, params.getPath(), true,
+                        original -> renderBytes(params, original))
         );
     }
 
-    private String handle(EditDocumentParams params) {
-        try {
-            validateOperation(params);
-            for (String value : new String[]{params.getInstruction(), params.getFindText(), params.getReplaceText(),
-                    params.getNewTitle(), params.getNewContent()}) DocumentResourceBudget.requireText(value, "文档编辑参数");
-            Path targetPath = resolvePath(params.getPath());
-            
-            if (!targetPath.toFile().exists()) {
-                return "{\"success\":false,\"error\":\"文件不存在: " + params.getPath() + "\"}";
-            }
-            
-            String format = detectFormat(params.getPath());
-            log.info("智能文档编辑: 格式={}, 路径={}, 指令={}", format, params.getPath(), params.getInstruction());
-            
-            // 根据格式分发到对应的编辑方法
-            return switch (format) {
-                case "docx" -> editDocx(targetPath, params);
-                case "pptx" -> editPptx(targetPath, params);
-                case "xlsx" -> editXlsx(targetPath, params);
-                case "md", "markdown", "txt" -> editText(targetPath, params);
-                case "html" -> editHtml(targetPath, params);
-                default -> "{\"success\":false,\"error\":\"不支持的格式: " + format + "\"}";
-            };
-            
-        } catch (Exception e) {
-            log.error("智能文档编辑失败", e);
-            return failure("文档编辑失败: " + e.getMessage());
-        }
+    /** Edit only the immutable source bytes captured by preparation; never resolve or write a path. */
+    byte[] renderBytes(EditDocumentParams params, byte[] original) throws Exception {
+        if (original == null || original.length > DocumentResourceBudget.MAX_INPUT_BYTES)
+            throw new IllegalArgumentException("文档输入缺失或超过安全字节上限");
+        validateOperation(params);
+        for (String value : new String[]{params.getInstruction(), params.getFindText(), params.getReplaceText(),
+                params.getNewTitle(), params.getNewContent()}) DocumentResourceBudget.requireText(value, "文档编辑参数");
+        String format = detectFormat(params.getPath());
+        return switch (format) {
+            case "docx" -> editDocx(original, params);
+            case "pptx" -> throw new IllegalArgumentException("PowerPoint编辑功能正在开发中");
+            case "xlsx" -> throw new IllegalArgumentException("Excel编辑功能正在开发中");
+            case "md", "markdown", "txt", "html" -> editText(original, params);
+            default -> throw new IllegalArgumentException("不支持的格式: " + format);
+        };
     }
 
     /**
      * 编辑Word文档
      */
-    private String editDocx(Path path, EditDocumentParams params) {
-        try {
-        byte[] original = DocumentResourceBudget.readStableFile(path);
+    private byte[] editDocx(byte[] original, EditDocumentParams params) throws Exception {
         DocumentResourceBudget.validateDocx(original);
         try (XWPFDocument document = new XWPFDocument(new ByteArrayInputStream(original))) {
             validateWordWork(document);
@@ -137,23 +116,11 @@ public class EditDocumentTool {
             }
             
             if (modified) {
-                // 原子替换：先写同目录临时文件、再整体移动覆盖。
-                // 旧实现是 new FileOutputStream(path)——它先把目标截断，中途失败就是
-                // "原文档已空、新内容没写进去"，用户文档当场丢失且无法回滚。
                 validateWordWork(document);
-                DocumentResourceBudget.writeUnchanged(path, original, document::write);
-                
-                return String.format(
-                        "{\"success\":true,\"path\":\"%s\",\"message\":\"文档修改成功\"}",
-                        BuiltinTools.jsonEscape(path.toString().replace("\\", "/"))
-                );
+                return DocumentResourceBudget.serialize(document::write);
             } else {
-                return "{\"success\":false,\"error\":\"未找到需要修改的内容\"}";
+                throw new IllegalArgumentException("未找到需要修改的内容");
             }
-        }
-            
-        } catch (Exception e) {
-            return failure("Word文档编辑失败: " + e.getMessage());
         }
     }
 
@@ -209,8 +176,13 @@ public class EditDocumentTool {
         boolean found = false;
         long matchCount = 0;
         List<XWPFParagraph> paragraphs = wordParagraphs(document);
-        long finalTextLength = paragraphs.stream().mapToLong(p -> p.getText().length()).sum();
+        long finalTextLength = 0;
         for (XWPFParagraph paragraph : paragraphs) {
+            DocumentResourceBudget.requireActive();
+            finalTextLength += paragraph.getText().length();
+        }
+        for (XWPFParagraph paragraph : paragraphs) {
+            DocumentResourceBudget.requireActive();
             String text = paragraph.getText();
             int matches = countMatches(text, findText);
             matchCount += matches;
@@ -220,23 +192,31 @@ public class EditDocumentTool {
         }
         if (matchCount == 0) throw new IllegalArgumentException("未找到精确替换的原文；本次请求的全部修改均未提交");
         if (findText.equals(replaceText)) return false;
-        for (XWPFParagraph paragraph : paragraphs)
+        for (XWPFParagraph paragraph : paragraphs) {
+            DocumentResourceBudget.requireActive();
             found = replaceParagraphText(paragraph, findText, replaceText) || found;
+        }
         return found;
     }
 
     private static int countMatches(String text, String target) {
+        DocumentResourceBudget.requireActive();
         int count = 0;
-        for (int at = text.indexOf(target); at >= 0; at = text.indexOf(target, at + target.length())) count++;
+        for (int at = text.indexOf(target); at >= 0; at = text.indexOf(target, at + target.length())) {
+            DocumentResourceBudget.requireActive();
+            count++;
+        }
         return count;
     }
 
     /** Exact replacements across ordinary w:r/w:t runs, preserving unaffected runs and run formatting. */
     private static boolean replaceParagraphText(XWPFParagraph paragraph, String find, String replacement) {
+        DocumentResourceBudget.requireActive();
         String text = paragraph.getText();
         if (find.isEmpty() || !text.contains(find) || find.equals(replacement)) return false;
         var children = paragraph.getCTP().getDomNode().getChildNodes();
         for (int i = 0; i < children.getLength(); i++) {
+            DocumentResourceBudget.requireActive();
             String local = children.item(i).getLocalName();
             if (!"r".equals(local) && !"pPr".equals(local))
                 throw new IllegalArgumentException("匹配段落包含域、超链接、书签或修订结构，当前仅支持普通文本 run 的精确替换");
@@ -245,9 +225,11 @@ public class EditDocumentTool {
         StringBuilder plain = new StringBuilder();
         int[] starts = new int[runs.size()];
         for (int i = 0; i < runs.size(); i++) {
+            DocumentResourceBudget.requireActive();
             starts[i] = plain.length();
             var nodes = runs.get(i).getCTR().getDomNode().getChildNodes();
             for (int j = 0; j < nodes.getLength(); j++) {
+                DocumentResourceBudget.requireActive();
                 String local = nodes.item(j).getLocalName();
                 if (!"t".equals(local) && !"rPr".equals(local))
                     throw new IllegalArgumentException("匹配段落含制表符、换行、图形或域，当前不支持安全替换");
@@ -256,43 +238,73 @@ public class EditDocumentTool {
         }
         if (!plain.toString().equals(text)) throw new IllegalArgumentException("段落包含非普通文本结构，拒绝有损替换");
         List<Integer> matches = new ArrayList<>();
-        for (int at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length())) matches.add(at);
+        for (int at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length())) {
+            DocumentResourceBudget.requireActive();
+            matches.add(at);
+        }
         for (int m = matches.size() - 1; m >= 0; m--) {
+            DocumentResourceBudget.requireActive();
             int from = matches.get(m), to = from + find.length();
             int startRun = 0, endRun = runs.size() - 1;
-            while (startRun + 1 < runs.size() && starts[startRun + 1] <= from) startRun++;
-            while (endRun > startRun && starts[endRun] >= to) endRun--;
+            while (startRun + 1 < runs.size() && starts[startRun + 1] <= from) {
+                DocumentResourceBudget.requireActive();
+                startRun++;
+            }
+            while (endRun > startRun && starts[endRun] >= to) {
+                DocumentResourceBudget.requireActive();
+                endRun--;
+            }
             String first = runs.get(startRun).text();
             String last = runs.get(endRun).text();
             String prefix = first.substring(0, from - starts[startRun]);
             String suffix = last.substring(to - starts[endRun]);
             setRunText(runs.get(startRun), prefix + replacement + (startRun == endRun ? suffix : ""));
-            for (int i = startRun + 1; i < endRun; i++) setRunText(runs.get(i), "");
+            for (int i = startRun + 1; i < endRun; i++) {
+                DocumentResourceBudget.requireActive();
+                setRunText(runs.get(i), "");
+            }
             if (startRun != endRun) setRunText(runs.get(endRun), suffix);
         }
         return true;
     }
 
     private static void setRunText(XWPFRun run, String text) {
-        while (run.getCTR().sizeOfTArray() > 0) run.getCTR().removeT(0);
+        while (run.getCTR().sizeOfTArray() > 0) {
+            DocumentResourceBudget.requireActive();
+            run.getCTR().removeT(0);
+        }
+        DocumentResourceBudget.requireActive();
         run.setText(text);
     }
 
     private static List<XWPFParagraph> wordParagraphs(XWPFDocument document) {
         List<XWPFParagraph> paragraphs = new ArrayList<>();
         collectParagraphs(document.getBodyElements(), paragraphs, 0);
-        for (var header : document.getHeaderList()) collectParagraphs(header.getBodyElements(), paragraphs, 0);
-        for (var footer : document.getFooterList()) collectParagraphs(footer.getBodyElements(), paragraphs, 0);
+        for (var header : document.getHeaderList()) {
+            DocumentResourceBudget.requireActive();
+            collectParagraphs(header.getBodyElements(), paragraphs, 0);
+        }
+        for (var footer : document.getFooterList()) {
+            DocumentResourceBudget.requireActive();
+            collectParagraphs(footer.getBodyElements(), paragraphs, 0);
+        }
         return paragraphs;
     }
 
     private static void collectParagraphs(List<IBodyElement> elements, List<XWPFParagraph> out, int depth) {
+        DocumentResourceBudget.requireActive();
         if (depth > 32) throw new IllegalArgumentException("Word 表格嵌套超过上限 32");
         for (IBodyElement element : elements) {
+            DocumentResourceBudget.requireActive();
             if (element instanceof XWPFParagraph paragraph) out.add(paragraph);
             else if (element instanceof XWPFTable table)
-                for (XWPFTableRow row : table.getRows())
-                    for (XWPFTableCell cell : row.getTableCells()) collectParagraphs(cell.getBodyElements(), out, depth + 1);
+                for (XWPFTableRow row : table.getRows()) {
+                    DocumentResourceBudget.requireActive();
+                    for (XWPFTableCell cell : row.getTableCells()) {
+                        DocumentResourceBudget.requireActive();
+                        collectParagraphs(cell.getBodyElements(), out, depth + 1);
+                    }
+                }
             if (out.size() > DocumentResourceBudget.MAX_BLOCKS) throw new IllegalArgumentException("Word 段落数超过上限");
         }
     }
@@ -300,6 +312,7 @@ public class EditDocumentTool {
     private static void validateWordWork(XWPFDocument document) {
         long runs = 0, chars = 0;
         for (XWPFParagraph paragraph : wordParagraphs(document)) {
+            DocumentResourceBudget.requireActive();
             runs += paragraph.getRuns().size();
             chars += paragraph.getText().length();
             if (runs > DocumentResourceBudget.MAX_RUNS || chars > DocumentResourceBudget.MAX_CONTENT_CHARS)
@@ -341,6 +354,7 @@ public class EditDocumentTool {
         // Work on a snapshot because removing a paragraph mutates its parent's element list.
         List<XWPFParagraph> paragraphs = wordParagraphs(document);
         for (int i = paragraphs.size() - 1; i >= 0; i--) {
+            DocumentResourceBudget.requireActive();
             XWPFParagraph paragraph = paragraphs.get(i);
             if (paragraph.getText().contains(content)) {
                 if (paragraph.getBody() instanceof XWPFTableCell cell) {
@@ -388,29 +402,9 @@ public class EditDocumentTool {
     }
 
     /**
-     * 编辑PowerPoint
-     */
-    private String editPptx(Path path, EditDocumentParams params) {
-        // PowerPoint编辑逻辑类似Word
-        // 这里简化处理，实际应用中需要完整的实现
-        return "{\"success\":false,\"error\":\"PowerPoint编辑功能正在开发中\"}";
-    }
-
-    /**
-     * 编辑Excel
-     */
-    private String editXlsx(Path path, EditDocumentParams params) {
-        // Excel编辑逻辑
-        // 这里简化处理，实际应用中需要完整的实现
-        return "{\"success\":false,\"error\":\"Excel编辑功能正在开发中\"}";
-    }
-
-    /**
      * 编辑文本文件
      */
-    private String editText(Path path, EditDocumentParams params) {
-        try {
-            byte[] original = DocumentResourceBudget.readStableFile(path);
+    private byte[] editText(byte[] original, EditDocumentParams params) throws Exception {
             String content = DocumentResourceBudget.decodeText(original);
             DocumentResourceBudget.requireText(content, "待编辑文本");
             String before = content;
@@ -443,21 +437,11 @@ public class EditDocumentTool {
                         content = smartEditText(content, params.getInstruction(), params.getNewContent());
                 }
             }
-            if (content.equals(before)) return failure("未找到需要修改的内容或新旧内容相同，未写入文件");
+            if (content.equals(before)) throw new IllegalArgumentException("未找到需要修改的内容或新旧内容相同，未写入文件");
             DocumentResourceBudget.requireText(content, "文本编辑结果");
             
-            // 同样走原子替换：Files.writeString 默认先截断，写一半失败会留下半个文件。
             final byte[] payload = content.getBytes(StandardCharsets.UTF_8);
-            DocumentResourceBudget.writeUnchanged(path, original, out -> out.write(payload));
-            
-            return String.format(
-                    "{\"success\":true,\"path\":\"%s\",\"message\":\"文本文件修改成功\"}",
-                    BuiltinTools.jsonEscape(path.toString().replace("\\", "/"))
-            );
-            
-        } catch (Exception e) {
-            return failure("文本文件编辑失败: " + e.getMessage());
-        }
+            return DocumentResourceBudget.serialize(out -> out.write(payload));
     }
 
     /**
@@ -489,6 +473,7 @@ public class EditDocumentTool {
     }
 
     private static String boundedReplace(String content, String find, String replacement) {
+        DocumentResourceBudget.requireActive();
         if (!content.contains(find)) throw new IllegalArgumentException("未找到需要替换或删除的原文；本次请求的全部修改均未提交");
         long finalSize = content.length() + (long) countMatches(content, find) * (replacement.length() - find.length());
         if (finalSize > DocumentResourceBudget.MAX_CONTENT_CHARS)
@@ -496,24 +481,12 @@ public class EditDocumentTool {
         return content.replace(find, replacement);
     }
 
-    private static String failure(String message) {
-        return ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT, message, false).legacyText();
-    }
-
-    /**
-     * 编辑HTML文件
-     */
-    private String editHtml(Path path, EditDocumentParams params) {
-        // HTML编辑逻辑
-        // 这里简化处理，实际应用中需要完整的实现
-        return editText(path, params);
-    }
-
     /**
      * 检测文件格式
      */
     private String detectFormat(String path) {
-        String lower = path.toLowerCase();
+        if (path == null || path.isBlank()) throw new IllegalArgumentException("缺少文档 path 参数");
+        String lower = path.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".docx")) return "docx";
         else if (lower.endsWith(".pptx")) return "pptx";
         else if (lower.endsWith(".xlsx")) return "xlsx";
@@ -523,10 +496,4 @@ public class EditDocumentTool {
         else return "txt";
     }
 
-    /**
-     * 解析文件路径
-     */
-    private Path resolvePath(String path) {
-        return BuiltinTools.resolveOutputPath(path);
-    }
 }

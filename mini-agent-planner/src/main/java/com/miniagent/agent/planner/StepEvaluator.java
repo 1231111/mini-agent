@@ -14,7 +14,9 @@ import com.miniagent.agent.tool.CommandSemantics;
 import com.miniagent.agent.tool.PathGuard;
 import com.miniagent.agent.tool.ToolResult;
 import com.miniagent.agent.tool.ToolStatus;
-import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxProofRef;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
+import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -94,7 +96,7 @@ public class StepEvaluator {
     private final LlmJudgeTodoValidator llmJudge;
     private final boolean sourceEvidenceRequired;
     @Autowired(required = false)
-    private ContainerSandboxExecutor sandboxExecutor;
+    private ManagedSandboxValidationVerifier managedSandboxValidationVerifier;
     @Autowired(required = false)
     private ModelCallControl modelCallControl;
 
@@ -136,7 +138,12 @@ public class StepEvaluator {
                 commandReceipts);
     }
 
-    record CommandReceipt(String toolName, String arguments, ToolResult result) {}
+    record CommandReceipt(String toolName, String arguments, ToolResult result,
+                          ManagedSandboxProofRef sandboxProof) {
+        CommandReceipt(String toolName, String arguments, ToolResult result) {
+            this(toolName, arguments, result, null);
+        }
+    }
 
     private EvalResult evaluate(TaskNode node, String toolResult, String evidence,
                                 boolean structuredSuccess) {
@@ -316,7 +323,7 @@ public class StepEvaluator {
                 CommandReceipt receipt = recordedCommandReceipt(n);
                 if (receipt == null) return GraphEval.fail(n.id(), "command_success 缺少持久化工具回执");
                 receipt = new CommandReceipt(receipt.toolName(), receipt.arguments(),
-                        ToolResult.success(n.output()));
+                        ToolResult.success(n.output()), receipt.sandboxProof());
                 ev = evaluate(n, n.output(), n.output(), true, acceptedSnapshot, List.of(receipt));
             } else {
                 ev = evaluate(n, n.output(), n.output(), n.toolStatus() == ToolStatus.SUCCESS, acceptedSnapshot);
@@ -447,9 +454,8 @@ public class StepEvaluator {
             return reject("代码测试验收必须来自 sandbox_exec；宿主 exec_command 回执未绑定当前源码快照");
         }
         if (receipt != null && "sandbox_exec".equals(receipt.toolName())
-                && (sandboxExecutor == null || !sandboxExecutor.verifyCurrentReceipt(
-                        receipt.result().legacyText(), expectedCommand))) {
-            return reject("沙箱测试回执未通过身份、签名、隔离配置或当前源码快照核验；请对交付版本重新运行测试");
+                && !verifyManagedSandboxReceipt(receipt, expectedCommand)) {
+            return reject("沙箱测试缺少可复核的托管隔离完成凭据或当前源码快照已变化；请对交付版本重新运行测试");
         }
         return checked;
     }
@@ -462,9 +468,17 @@ public class StepEvaluator {
         String command = receipt.path("command").asText("");
         if (StringUtils.isBlank(toolName) || StringUtils.isBlank(command)) return null;
         try {
+            ManagedSandboxProofRef proof = null;
+            if ("sandbox_exec".equals(toolName)) {
+                String proofJson = node.outputBindings() == null ? null : node.outputBindings().get("__sandbox_proof");
+                if (proofJson != null) {
+                    try { proof = ManagedSandboxProofRef.fromJsonStrict(proofJson); }
+                    catch (RuntimeException malformed) { return null; }
+                }
+            }
             return new CommandReceipt(toolName,
                     PlannerStateJson.MAPPER.writeValueAsString(java.util.Map.of("command", command)),
-                    ToolResult.success(node.output()));
+                    ToolResult.success(node.output()), proof);
         } catch (Exception ignored) {
             return null;
         }
@@ -623,6 +637,27 @@ public class StepEvaluator {
 
     private static String normalizeCommand(String command) {
         return command == null ? "" : command.replace("\r\n", "\n").trim();
+    }
+
+    /** Only the managed verifier can turn a proof selector into current acceptance evidence. */
+    private boolean verifyManagedSandboxReceipt(CommandReceipt receipt, String expectedCommand) {
+        if (receipt == null || receipt.result() == null || managedSandboxValidationVerifier == null) return false;
+        ManagedSandboxProofRef reference = receipt.sandboxProof();
+        if (reference == null && receipt.result().sandboxCompletion() != null) {
+            try { reference = ManagedSandboxProofRef.from(receipt.result().sandboxCompletion()); }
+            catch (RuntimeException invalid) { return false; }
+        }
+        if (reference == null || reference.outcome() != ManagedSandboxProofRef.Outcome.SUCCESS
+                || !SandboxValidationContext.matches(reference.identity())) return false;
+        try { return managedSandboxValidationVerifier.verify(reference, expectedCommand); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+
+    /** Returns an internal selector only from an unforgeable managed completion capability. */
+    public static String managedSandboxProofJson(ToolResult result) {
+        if (result == null || result.sandboxCompletion() == null) return null;
+        try { return ManagedSandboxProofRef.from(result.sandboxCompletion()).toJson(); }
+        catch (RuntimeException invalid) { return null; }
     }
 
     private static EvalResult checkCommand(String evidence, boolean structuredSuccess) {

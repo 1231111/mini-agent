@@ -16,6 +16,9 @@ import com.miniagent.agent.core.RunScope;
 import com.miniagent.agent.core.TaskExecutionContext;
 import com.miniagent.agent.core.ExecutionControl;
 import com.miniagent.agent.sandbox.ContainerSandboxExecutor;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxProofRef;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
+import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
 import com.miniagent.agent.tool.WorkspaceContext;
 import com.miniagent.common.context.OwnerContext;
 import org.slf4j.Logger;
@@ -123,11 +126,11 @@ public class TaskTodoStore {
     }
 
     private final Map<String, List<TodoItem>> todos = new ConcurrentHashMap<>();
-    /** Verified sandbox receipts for legacy code tasks; never populated from model evidence. */
+    /** Managed sandbox proof selectors for code tasks; never populated from model evidence. */
     private final Map<String, CodeValidationState> codeValidation = new ConcurrentHashMap<>();
 
-    /** The verifier is deliberately optional for legacy/unit-test deployments. */
-    private ContainerSandboxExecutor sandboxExecutor;
+    /** Missing managed authority keeps code validation closed. */
+    private ManagedSandboxValidationVerifier managedSandboxValidationVerifier;
     private ExecutionControl validationExecutionControl;
 
     private static final class CodeValidationState {
@@ -139,7 +142,7 @@ public class TaskTodoStore {
         SandboxValidationProof sandboxProof;
     }
 
-    private record SandboxValidationProof(String receipt, String command, long revision,
+    private record SandboxValidationProof(ManagedSandboxProofRef reference, String command, long revision,
                                           Long ownerId, String tenantId, String sessionId, long taskId,
                                           String runToken, com.miniagent.agent.core.ExecutionTurnContext.Scope execution) { }
     /**
@@ -212,9 +215,15 @@ public class TaskTodoStore {
         this.scopeRegistry = scopeRegistry;
     }
 
-    @Autowired(required = false)
+    /** Compatibility hook only; legacy HMAC receipts never authorize code acceptance. */
+    @Deprecated
     public void setSandboxExecutor(ContainerSandboxExecutor sandboxExecutor) {
-        this.sandboxExecutor = sandboxExecutor;
+        // Deliberately ignored. The managed verifier resolves the original durable operation.
+    }
+
+    @Autowired(required = false)
+    public void setManagedSandboxValidationVerifier(ManagedSandboxValidationVerifier verifier) {
+        this.managedSandboxValidationVerifier = verifier;
     }
 
     @Autowired(required = false)
@@ -1472,15 +1481,16 @@ public class TaskTodoStore {
                 && run.taskId() == TaskExecutionContext.currentTaskId()
                 && run.executionRunToken() != null && !run.executionRunToken().isBlank()
                 && Objects.equals(run.executionRunToken(), TaskExecutionContext.currentRunToken());
-        if (!currentIdentity || result == null || !result.isSuccess() || sandboxExecutor == null
+        if (!currentIdentity || result == null || !result.isSuccess() || result.sandboxCompletion() == null
+                || managedSandboxValidationVerifier == null
                 || !CodeValidationPolicy.isTestCommandForModules(command, state.changedModules, state.unknownAffectedModule)
-                || !sandboxExecutor.verifyCurrentReceipt(result.legacyText(), command)) {
+                || !verifyManagedCompletion(result, command)) {
             recordCodeValidationFailure(run.sessionId());
             return;
         }
         state.validatedRevision = state.revision;
         state.command = command.trim();
-        state.sandboxProof = new SandboxValidationProof(result.legacyText(), command, state.revision,
+        state.sandboxProof = new SandboxValidationProof(ManagedSandboxProofRef.from(result.sandboxCompletion()), command, state.revision,
                 run.owner().userId(), run.owner().tenantId(), run.sessionId(), run.taskId(), run.executionRunToken(), run.execution());
     }
 
@@ -1510,13 +1520,27 @@ public class TaskTodoStore {
                 && proof.taskId() == TaskExecutionContext.currentTaskId()
                 && Objects.equals(proof.runToken(), TaskExecutionContext.currentRunToken())
                 && validationExecutionCurrent(proof)
-                && sandboxExecutor != null
-                && sandboxExecutor.verifyCurrentReceipt(proof.receipt(), proof.command());
+                && verifyManagedReference(proof.reference(), proof.command());
         if (!current) {
             // Invalidate permanently: switching the context or files back must not revive an old receipt.
             recordCodeValidationFailure(sessionId);
         }
         return current;
+    }
+
+    private boolean verifyManagedCompletion(ToolResult result, String command) {
+        try { return managedSandboxValidationVerifier != null && result != null
+                && result.sandboxCompletion() != null
+                && SandboxValidationContext.matches(result.sandboxCompletion().request().identity())
+                && managedSandboxValidationVerifier.verify(result.sandboxCompletion(), command); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+
+    private boolean verifyManagedReference(ManagedSandboxProofRef reference, String command) {
+        try { return managedSandboxValidationVerifier != null && reference != null
+                && SandboxValidationContext.matches(reference.identity())
+                && managedSandboxValidationVerifier.verify(reference, command); }
+        catch (RuntimeException unavailable) { return false; }
     }
 
     private boolean validationExecutionCurrent(SandboxValidationProof proof) {

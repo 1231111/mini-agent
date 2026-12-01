@@ -100,6 +100,23 @@ class LocalFileEffectObserverTest {
     }
 
     @Test
+    void nativeLinuxRejectsAnActualHardlinkAlias() throws Exception {
+        assumeTrue(isLinux(), "native Linux descriptor acceptance requires a Linux host");
+        Path root = Files.createDirectory(temp.resolve("workspace"));
+        Path target = root.resolve("result.txt");
+        Files.writeString(target, "original");
+        AuthorizedWorkspace workspace = AuthorizedWorkspace.pin("owner-17", root);
+        EffectContract contract = contract(workspace, "result.txt", true,
+                sha256("desired".getBytes(StandardCharsets.UTF_8)));
+        LocalFileEffectObserver observer = observer(workspace);
+        assertThat(observer.capture(contract).observed()).isTrue();
+        Files.createLink(temp.resolve("outside-alias.txt"), target);
+        Snapshot linked = observer.capture(contract);
+        assertThat(linked.observed()).isFalse();
+        assertThat(linked.failureCode()).isEqualTo("TARGET_LINK_COUNT_UNSAFE");
+    }
+
+    @Test
     void ownerMismatchAndResolverFailureAreIndeterminate() throws Exception {
         Path root = Files.createDirectory(temp.resolve("workspace"));
         AuthorizedWorkspace workspace = AuthorizedWorkspace.pin("owner-17", root);

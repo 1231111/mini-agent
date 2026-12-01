@@ -36,6 +36,19 @@ export function parseAutonomousArguments(args) {
     return options;
 }
 
+/** Parse both the legacy TAP summary and the Node 20+ human-readable summary. */
+export function parseNodeTestSummary(output) {
+    const text = String(output ?? '');
+    const value = label => Number(
+        new RegExp(`^(?:#|ℹ)\\s+${label}\\s+(\\d+)\\s*$`, 'm').exec(text)?.[1] ?? 0);
+    const tests = value('tests');
+    const passed = value('pass');
+    const failed = value('fail');
+    const skipped = value('skipped');
+    return { tests, passed, failed, skipped,
+        complete: tests > 0 && passed + failed + skipped === tests };
+}
+
 function selectIds(value) {
     const ids = value === undefined ? CASE_IDS : value.split(',');
     requireValue(ids.length > 0 && new Set(ids).size === ids.length && ids.every(id => CASE_IDS.includes(id)), 'INVALID_CASE_IDS');
@@ -137,9 +150,9 @@ export function verifyBackendJarSnapshot(artifact) {
         && artifact.sourceSha256 === artifact.snapshotSha256, 'AUTONOMOUS_JAR_SNAPSHOT_CHANGED');
 }
 
-/** Live backend execution is unavailable until a supported non-Docker sandbox exists. */
+/** Fail closed until the selected local-VM guest, artifact CAS and validation channel are installed. */
 export async function createAutonomousBackend() {
-    throw new Error('DOCKER_SANDBOX_RETIRED: autonomous backend acceptance is unavailable until a supported non-Docker sandbox exists');
+    throw new Error('LOCAL_VM_BACKEND_UNAVAILABLE');
 }
 export async function runAutonomousAcceptance(options) {
     requireValue(options.live ? options['allow-paid'] === true : options.mechanical || options.fixture, 'EVAL_MODE_REQUIRED');
@@ -160,19 +173,20 @@ export async function runAutonomousAcceptance(options) {
             const result = await controlledProcess(process.execPath, ['--test', path.join(repository, 'scripts/agent-eval/autonomous-harness.test.mjs')],
                 { timeoutMs: 120000, maxBytes: MAX_BYTES });
             fs.writeFileSync(path.join(evidence, 'mechanical-tests.tap'), result.output + result.stderr, { mode: 0o600 });
-            report.status = result.exitCode === 0 && !result.timedOut && !result.outputTruncated ? 'PASS' : 'FAIL';
+            const summary = parseNodeTestSummary(result.output + result.stderr);
+            report.status = result.exitCode === 0 && result.processExited && !result.spawnFailed
+                && !result.timedOut && !result.cancelled && !result.outputTruncated
+                && summary.complete && summary.failed === 0 && summary.skipped === 0 ? 'PASS' : 'FAIL';
+            if (!summary.complete) report.errors.push('MECHANICAL_TEST_SUMMARY_INCOMPLETE');
             report.mechanical = { exitCode: result.exitCode, processExited: result.processExited, timedOut: result.timedOut,
-                tests: Number(/^# tests (\d+)$/m.exec(result.output)?.[1] ?? 0),
-                passed: Number(/^# pass (\d+)$/m.exec(result.output)?.[1] ?? 0),
-                failed: Number(/^# fail (\d+)$/m.exec(result.output)?.[1] ?? 0),
-                skipped: Number(/^# skipped (\d+)$/m.exec(result.output)?.[1] ?? 0),
+                tests: summary.tests, passed: summary.passed, failed: summary.failed, skipped: summary.skipped,
                 report: 'evidence/mechanical-tests.tap', outputSha256: digest(result.output + result.stderr), realModelRequests: 0 };
             return finish();
         }
         const ids = selectIds(options.ids);
         report.status = 'NOT_RUN';
-        report.errors.push('DOCKER_SANDBOX_RETIRED');
-        report.cases = ids.map(id => ({ id, status: 'NOT_RUN', reasons: ['DOCKER_SANDBOX_RETIRED'] }));
+        report.errors.push('LOCAL_VM_BACKEND_UNAVAILABLE');
+        report.cases = ids.map(id => ({ id, status: 'NOT_RUN', reasons: ['LOCAL_VM_BACKEND_UNAVAILABLE'] }));
         return finish();
     } catch (error) {
         report.status = 'FAIL'; report.errors.push(/^[A-Z0-9_]+$/.test(error?.message) ? error.message : 'AUTONOMOUS_HARNESS_FAILED');

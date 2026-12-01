@@ -7,6 +7,8 @@ import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.impl.LyriaMusicParams;
 import com.miniagent.agent.tool.impl.MiniMaxMusicParams;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.config.storage.ControlledMediaPublisher;
+import com.miniagent.common.context.OwnerContext;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +36,8 @@ class MusicOutcomeContractTest {
     private final MediaStorage storage = mock(MediaStorage.class);
 
     @BeforeEach void startServer() throws Exception {
+        OwnerContext.setCurrentUser(7L);
+        OwnerContext.setCurrentTenant("tenant-test");
         http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         http.createContext("/", exchange -> {
             exchange.getRequestBody().readAllBytes();
@@ -46,6 +50,7 @@ class MusicOutcomeContractTest {
         http.start(); baseUrl = "http://127.0.0.1:" + http.getAddress().getPort();
     }
     @AfterEach void stopServer() { http.stop(0); }
+    @AfterEach void clearOwner() { OwnerContext.clearCurrentUser(); OwnerContext.clearCurrentTenant(); }
 
     @Test void minimaxProcessingPreservesTaskAndRequestIdsWithoutResubmission() throws Exception {
         body.set("{\"base_resp\":{\"status_code\":0},\"data\":{\"status\":1,\"task_id\":\"music-task-9\"}}");
@@ -55,6 +60,22 @@ class MusicOutcomeContractTest {
         assertThat(result.path("providerRequestId").asText()).isEqualTo("provider-request-23");
         assertThat(result.path("providerState").asText()).isEqualTo("processing");
         assertThat(calls.get()).isEqualTo(1); verifyNoInteractions(storage);
+    }
+
+    @Test void missingPublisherStopsBeforeAnyPaidProviderCall() {
+        MiniMaxMusicService service = minimax();
+        ReflectionTestUtils.setField(service, "mediaPublisher", null);
+        assertThat(ToolResult.fromLegacy(service.generate(minimaxParams(true))).errorCode())
+                .isEqualTo(com.miniagent.agent.tool.ToolErrorCode.DEPENDENCY_UNAVAILABLE);
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test void missingOwnerStopsBeforeAnyPaidProviderCall() {
+        OwnerContext.clearCurrentUser();
+        OwnerContext.clearCurrentTenant();
+        assertThat(ToolResult.fromLegacy(lyria().generate(lyriaParams())).errorCode())
+                .isEqualTo(com.miniagent.agent.tool.ToolErrorCode.PERMISSION_DENIED);
+        assertThat(calls.get()).isZero();
     }
 
     @Test void ambiguousLyricsResponseStopsBeforeTheMusicPost() throws Exception {
@@ -111,6 +132,8 @@ class MusicOutcomeContractTest {
         ReflectionTestUtils.setField(service, "apiKey", "local-fixture-key");
         ReflectionTestUtils.setField(service, "baseUrl", baseUrl);
         ReflectionTestUtils.setField(service, "mediaStorage", storage);
+        ReflectionTestUtils.setField(service, "mediaPublisher",
+                (ControlledMediaPublisher) artifact -> storage.saveGenerated(artifact.bytes(), artifact.filename()));
     }
     private static MiniMaxMusicParams minimaxParams(boolean instrumental) {
         MiniMaxMusicParams params = new MiniMaxMusicParams(); params.setPrompt("local test");

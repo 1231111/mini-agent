@@ -46,4 +46,19 @@ node scripts/verify-data-integration-reports.mjs --evidence-dir .verify/_data-in
 
 本轮证据子目录以 `0700` 模式创建；实际权限仍取决于宿主操作系统。报告读取与脱敏逐级拒绝 symlink/junction，并重新核对根目录和报告文件身份。脱敏只处理选定四个类的 XML 和文本报告，不递归改写任意输出树。任何清理或报告最终化失败都会使本轮状态为失败。
 
+可选的双应用进程验收使用同一轮全新 MySQL/Redis 测试容器：
+
+```powershell
+node scripts/run-data-integration.mjs --app-jar mini-agent-app/target/mini-agent-app-0.0.1-SNAPSHOT.jar --java "C:/Program Files/Eclipse Adoptium/jdk-21.0.11.10-hotspot/bin/java.exe"
+```
+
+此选项要求显式提供 fat JAR 和 JDK，不读取用户的应用配置或生产凭据。它在两个独立 Java 进程、两个独立 home 与 loopback 端口上启动应用，使用本轮随机 MySQL schema、Redis 测试服务和临时签名密钥；模型 URL 固定到本机拒绝 trap。它检查 A 创建的用户与会话能被 B 使用，B 注销的 Redis 会话会在 A 被拒绝，强制结束 A 后 B 仍能服务，并重启 A 验证共享数据恢复。每次结果写入 `two-app-processes/report.json` 并包含 fat JAR 摘要；模型请求数必须为零，子进程必须确认退出，否则整轮失败。用户名、密码和 token 不写入报告。
+
+```powershell
+node scripts/run-data-integration.mjs --help
+node --test scripts/test-data-integration.mjs
+```
+
+双进程验收**不**证明任务 claim 原子性、过期 worker fencing、MySQL/Redis 实例故障转移、任务继续执行、VM 清理、生产 TLS/密钥部署或备份恢复；它也不代替上述专用验收。基础数据套件默认仍只测数据库客户端，需显式传入 `--app-jar` 与 `--java` 才会启动应用。
+
 该套件证明受测 MySQL/Redis 行为，不能替代真实 sandbox provider、Windows/macOS/Linux 隔离验收、外部副作用权威读回、模型任务质量/费用评测或生产故障演练。它不产生工业 GA 认证。

@@ -13,6 +13,7 @@ import com.miniagent.agent.permission.PermissionContext;
 import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.permission.SessionPermissionStore;
 import com.miniagent.agent.tool.BuiltinTools;
+import com.miniagent.agent.tool.FileChangeLedger;
 import com.miniagent.agent.tool.ToolRegistry;
 import com.miniagent.agent.tool.ToolStatus;
 import com.miniagent.agent.tool.WorkspaceContext;
@@ -27,8 +28,13 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -41,7 +47,9 @@ class ToolPipelineFileEffectIntegrationTest {
     private SessionPermissionStore permissions;
     private RecordingJournal journal;
     private ToolPipeline pipeline;
+    private ToolExecutionGuards guards;
     private RunScope scope;
+    private FileChangeLedger ledger;
 
     @BeforeEach void setUp() {
         OwnerContext.setCurrentUser(5L);
@@ -52,8 +60,10 @@ class ToolPipelineFileEffectIntegrationTest {
         PermissionContext.force(SESSION, PermissionMode.ACCEPT_EDITS, ConfirmPolicy.AUTO, true);
         scope = RunScope.capture().withSession(SESSION);
         registry = new ToolRegistry();
+        ledger = new FileChangeLedger();
         BuiltinTools builtin = new BuiltinTools();
         ReflectionTestUtils.setField(builtin, "registry", registry);
+        ReflectionTestUtils.setField(builtin, "fileChangeLedger", ledger);
         ReflectionTestUtils.invokeMethod(builtin, "registerFileTools");
         controls = new ExecutionControl(60_000L, 100, 100_000L);
         controls.start(SESSION);
@@ -61,7 +71,7 @@ class ToolPipelineFileEffectIntegrationTest {
         permissions.setMode(SESSION, PermissionMode.ACCEPT_EDITS);
         permissions.setConfirmPolicy(SESSION, ConfirmPolicy.AUTO);
         journal = new RecordingJournal(new AgentDataPaths(root.toString()));
-        ToolExecutionGuards guards = new ToolExecutionGuards(registry, new AgentToolsProperties());
+        guards = new ToolExecutionGuards(registry, new AgentToolsProperties());
         pipeline = new ToolPipeline(controls, new ToolHookChain(List.of()), permissions, journal, guards,
                 registry, new ExecPolicyService("allow", "", permissions));
         pipeline.setLocalFileEffectObserver(new LocalFileEffectObserver(
@@ -125,6 +135,173 @@ class ToolPipelineFileEffectIntegrationTest {
         assertThat(journal.preCount).isEqualTo(1);
     }
 
+    @Test void preparationDeadlineReturnsBeforeUncooperativeObserverAndFencesItsLateCompletion() throws Exception {
+        BlockingPreObserver observer = new BlockingPreObserver();
+        pipeline.setLocalFileEffectObserver(observer);
+        FutureTask<ToolInvocation> call = new FutureTask<>(() -> pipeline.invoke(
+                ToolRequest.of(scope, "write_file", "{\"path\":\"late-prepare.txt\",\"content\":\"blocked\"}", 1, "run-1")
+                        .withExecutionBudget(1)));
+        Thread.ofVirtual().start(call);
+        try {
+            assertThat(observer.entered.await(5, TimeUnit.SECONDS)).isTrue();
+            ToolInvocation result = call.get(5, TimeUnit.SECONDS);
+            assertThat(result.result().status()).isEqualTo(ToolStatus.TIMEOUT);
+            assertThat(observer.deadlineBound).isTrue();
+            assertThat(guards.hasActiveHandlers(SESSION)).isTrue();
+            assertThat(journal.preCount).isZero();
+            assertThat(root.resolve("late-prepare.txt")).doesNotExist();
+        } finally {
+            observer.release.countDown();
+            awaitWorkerExit();
+        }
+        assertThat(journal.preCount).isZero();
+        assertThat(journal.postCount).isZero();
+        assertThat(root.resolve("late-prepare.txt")).doesNotExist();
+    }
+
+    @Test void cancellationDuringPreparationFencesItsLateCompletionBeforeDurablePreCommit() throws Exception {
+        BlockingPreObserver observer = new BlockingPreObserver();
+        pipeline.setLocalFileEffectObserver(observer);
+        FutureTask<ToolInvocation> call = new FutureTask<>(() -> invoke(
+                "{\"path\":\"cancelled-prepare.txt\",\"content\":\"blocked\"}"));
+        Thread.ofVirtual().start(call);
+        try {
+            assertThat(observer.entered.await(5, TimeUnit.SECONDS)).isTrue();
+            controls.cancel(SESSION);
+            ToolInvocation result = call.get(5, TimeUnit.SECONDS);
+            assertThat(result.result().status()).isEqualTo(ToolStatus.CANCELLED);
+            assertThat(guards.hasActiveHandlers(SESSION)).isTrue();
+            assertThat(journal.preCount).isZero();
+        } finally {
+            observer.release.countDown();
+            awaitWorkerExit();
+        }
+        assertThat(journal.preCount).isZero();
+        assertThat(journal.postCount).isZero();
+        assertThat(root.resolve("cancelled-prepare.txt")).doesNotExist();
+    }
+
+    @Test void timeoutDuringDurablePreCommitKeepsBothReceiptsRunningAndCannotDispatchWhenCommitReturns() throws Exception {
+        journal.blockPre = true;
+        FutureTask<ToolInvocation> call = new FutureTask<>(() -> pipeline.invoke(
+                ToolRequest.of(scope, "write_file", "{\"path\":\"late-commit.txt\",\"content\":\"blocked\"}", 1, "run-1")
+                        .withExecutionBudget(1)));
+        Thread.ofVirtual().start(call);
+        try {
+            assertThat(journal.preEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            ToolInvocation result = call.get(5, TimeUnit.SECONDS);
+            assertThat(result.result().status()).isEqualTo(ToolStatus.UNKNOWN);
+            assertThat(journal.unresolved()).hasSize(2)
+                    .allSatisfy(entry -> assertThat(entry.status()).isEqualTo(ActionExecutionStatus.RUNNING));
+            assertThat(root.resolve("late-commit.txt")).doesNotExist();
+        } finally {
+            journal.preRelease.countDown();
+            awaitWorkerExit();
+        }
+        assertThat(journal.preCount).isEqualTo(1);
+        assertThat(journal.postCount).isZero();
+        assertThat(journal.unresolved()).hasSize(2)
+                .allSatisfy(entry -> assertThat(entry.status()).isEqualTo(ActionExecutionStatus.RUNNING));
+        assertThat(root.resolve("late-commit.txt")).doesNotExist();
+    }
+
+    @Test void undoRetainsHistoryUntilTheMatchingDurableTerminalsHaveCommitted() throws Exception {
+        Path target = seedUndo();
+        pipeline.setLocalFileEffectObserver(new AppliedUndoObserver());
+        journal.beforePost = () -> {
+            assertThat(Files.exists(target)).isTrue();
+            assertThat(ledger.capture(target).accepted()).isFalse();
+            assertThat(ReflectionTestUtils.getField(ledger, "globalRetainedCount")).isEqualTo(1);
+        };
+        ToolInvocation result = invokeUndo(10);
+        assertThat(result.result().isSuccess()).isTrue();
+        assertThat(journal.postCount).isEqualTo(1);
+        assertThat(Files.readString(target)).isEqualTo("old");
+        assertThat(ReflectionTestUtils.getField(ledger, "globalRetainedCount")).isEqualTo(0);
+        assertThat(ledger.capture(target).accepted()).isTrue();
+    }
+
+    @Test void failedDurableUndoCompletionRetainsHistoryAndFenceDespiteAppliedReadback() throws Exception {
+        Path target = seedUndo();
+        pipeline.setLocalFileEffectObserver(new AppliedUndoObserver());
+        journal.failPost = true;
+        ToolInvocation result = invokeUndo(10);
+        assertThat(result.result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(Files.readString(target)).isEqualTo("old");
+        assertThat(ledger.capture(target).accepted()).isFalse();
+        assertThat(ReflectionTestUtils.getField(ledger, "globalRetainedCount")).isEqualTo(1);
+        assertThat(journal.unresolved()).hasSize(2);
+        assertThat(invokeUndo(10).result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(journal.preCount).isEqualTo(1);
+    }
+
+    @Test void authoritativeUndoReadbackArrivingAfterTimeoutCannotReleaseHistoryOrFence() throws Exception {
+        Path target = seedUndo();
+        AppliedUndoObserver observer = new AppliedUndoObserver();
+        observer.blockPost = true;
+        pipeline.setLocalFileEffectObserver(observer);
+        FutureTask<ToolInvocation> call = new FutureTask<>(() -> invokeUndo(1));
+        Thread.ofVirtual().start(call);
+        try {
+            assertThat(observer.postEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(call.get(5, TimeUnit.SECONDS).result().status()).isEqualTo(ToolStatus.UNKNOWN);
+            assertThat(Files.readString(target)).isEqualTo("old");
+            assertThat(ledger.capture(target).accepted()).isFalse();
+        } finally {
+            observer.postRelease.countDown();
+            awaitWorkerExit();
+        }
+        assertThat(journal.postCount).isZero();
+        assertThat(ledger.capture(target).accepted()).isFalse();
+        assertThat(ReflectionTestUtils.getField(ledger, "globalRetainedCount")).isEqualTo(1);
+        assertThat(journal.unresolved()).hasSize(2)
+                .allSatisfy(entry -> assertThat(entry.status()).isEqualTo(ActionExecutionStatus.RUNNING));
+    }
+
+    @Test void localUndoCompletionFailureDoesNotRewriteAlreadyCommittedSuccessfulTerminals() throws Exception {
+        Path target = seedUndo();
+        pipeline.setLocalFileEffectObserver(new AppliedUndoObserver());
+        // Simulate local bookkeeping becoming unavailable while persistence commits.
+        journal.beforePost = () -> ((java.util.Map<?, ?>) ReflectionTestUtils.getField(ledger, "changes")).clear();
+        ToolInvocation result = invokeUndo(10);
+        assertThat(result.result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(Files.readString(target)).isEqualTo("old");
+        assertThat(ledger.capture(target).accepted()).isFalse();
+        assertThat(journal.latest(journal.preEvidence.operationKey())).isPresent()
+                .get().satisfies(entry -> assertThat(entry.status()).isEqualTo(ActionExecutionStatus.SUCCEEDED));
+        assertThat(journal.latest(journal.preEvidence.effectKey())).isPresent()
+                .get().satisfies(entry -> assertThat(entry.status()).isEqualTo(ActionExecutionStatus.SUCCEEDED));
+        assertThat(journal.postCount).isEqualTo(1);
+    }
+
+    private Path seedUndo() throws Exception {
+        Path target = root.resolve("undo.txt");
+        Files.writeString(target, "old");
+        var before = ledger.capture(target);
+        assertThat(before.accepted()).isTrue();
+        Files.writeString(target, "new");
+        ledger.record(before, "new".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return target;
+    }
+
+    private ToolInvocation invokeUndo(long seconds) {
+        return pipeline.invoke(ToolRequest.of(scope, "undo_last_file_change", "{}", 1, "undo-run")
+                .withExecutionBudget(seconds));
+    }
+
+    private void awaitWorkerExit() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (guards.hasActiveHandlers(SESSION) && System.nanoTime() < deadline) Thread.sleep(10);
+        assertThat(guards.hasActiveHandlers(SESSION)).isFalse();
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        for (;;) {
+            try { latch.await(); return; }
+            catch (InterruptedException ignored) { /* Deliberately emulate an uncooperative preparer/storage call. */ }
+        }
+    }
+
     private ToolInvocation invoke(String arguments) {
         return pipeline.invoke(ToolRequest.of(scope, "write_file", arguments, 1, "run-1"));
     }
@@ -135,6 +312,10 @@ class ToolPipelineFileEffectIntegrationTest {
         int postCount;
         boolean failPre;
         boolean failPost;
+        boolean blockPre;
+        Runnable beforePost = () -> { };
+        final CountDownLatch preEntered = new CountDownLatch(1);
+        final CountDownLatch preRelease = new CountDownLatch(1);
         ActionEffectEvidence preEvidence;
 
         RecordingJournal(AgentDataPaths paths) {
@@ -153,6 +334,10 @@ class ToolPipelineFileEffectIntegrationTest {
         @Override public void recordEffectPre(ActionEffectEvidence evidence) {
             preCount++;
             evidence.requirePreObservation();
+            if (blockPre) {
+                preEntered.countDown();
+                awaitUninterruptibly(preRelease);
+            }
             if (failPre) throw new IllegalStateException("simulated durable pre-evidence failure");
             preEvidence = evidence;
         }
@@ -160,11 +345,64 @@ class ToolPipelineFileEffectIntegrationTest {
                                                         ActionEffectEvidence evidence) {
             postCount++;
             evidence.requireTerminals(operation, effect);
+            beforePost.run();
             if (failPost) throw new IllegalStateException("simulated transactional post failure");
             delegate.append(operation);
             delegate.append(effect);
         }
         @Override public void close() { delegate.close(); }
+    }
+
+    /** Trusted protocol fixture only; does not certify the native writer or observer. */
+    private final class AppliedUndoObserver implements EffectObserver {
+        boolean blockPost;
+        private int captures;
+        final CountDownLatch postEntered = new CountDownLatch(1);
+        final CountDownLatch postRelease = new CountDownLatch(1);
+        @Override public String observerId() { return "applied-undo-fixture"; }
+        @Override public Authority authority() { return Authority.AUTHORITATIVE; }
+        @Override public Snapshot capture(EffectContract contract) {
+            if (++captures > 1 && blockPost) {
+                postEntered.countDown();
+                awaitUninterruptibly(postRelease);
+            }
+            try {
+                Path target = root.resolve(contract.relativeTarget());
+                boolean exists = Files.exists(target);
+                byte[] content = exists ? Files.readAllBytes(target) : new byte[0];
+                return new Snapshot(observerId(), contract.workspace().ownerId(), contract.intentDigest(),
+                        contract.observationNonce(), contract.workspace().rootIdentity(), "b".repeat(64), "c".repeat(64),
+                        true, exists, exists ? "fixture-file" : "", content.length,
+                        exists ? Files.getLastModifiedTime(target).toMillis() : 0,
+                        exists ? HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content)) : "",
+                        "", System.nanoTime());
+            } catch (Exception failure) { throw new IllegalStateException(failure); }
+        }
+        @Override public EffectObservation classify(EffectContract contract, Snapshot before, Snapshot after) {
+            boolean applied = after.exists() == contract.expectedPostExists()
+                    && (!after.exists() || after.contentSha256().equals(contract.expectedPostSha256()));
+            return new EffectObservation(applied ? Outcome.APPLIED : Outcome.INDETERMINATE,
+                    Authority.AUTHORITATIVE, before, after, applied ? "FIXTURE_APPLIED" : "FIXTURE_UNCONFIRMED");
+        }
+    }
+
+    private static final class BlockingPreObserver implements EffectObserver {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        volatile boolean deadlineBound;
+        @Override public String observerId() { return "blocking-pre-observer"; }
+        @Override public Authority authority() { return Authority.NON_AUTHORITATIVE; }
+        @Override public Snapshot capture(EffectContract contract) {
+            deadlineBound = com.miniagent.agent.tool.ToolExecutionDeadline.current() != null;
+            entered.countDown();
+            awaitUninterruptibly(release);
+            return new Snapshot(observerId(), contract.workspace().ownerId(), contract.intentDigest(),
+                    contract.observationNonce(), contract.workspace().rootIdentity(), "a".repeat(64),
+                    "b".repeat(64), false, false, "", 0, 0, "", "OBSERVER_UNAVAILABLE", System.nanoTime());
+        }
+        @Override public EffectObservation classify(EffectContract contract, Snapshot before, Snapshot after) {
+            throw new AssertionError("A stopped preparation cannot reach post observation");
+        }
     }
 
     /** Throws only when the real write has completed and the pipeline requests a post snapshot. */

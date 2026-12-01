@@ -8,6 +8,8 @@ import com.miniagent.agent.tool.impl.SongGenerateParams;
 import com.miniagent.agent.security.GuardedHttpClient;
 import com.miniagent.agent.security.GuardedMediaDownloader;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.config.storage.ControlledMediaPublisher;
+import com.miniagent.common.context.OwnerContext;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -82,6 +84,8 @@ public class SongGenerationService {
 
     @Autowired
     private MediaStorage mediaStorage;
+    @Autowired(required = false)
+    private ControlledMediaPublisher mediaPublisher;
     @Autowired
     private GuardedMediaDownloader mediaDownloader;
 
@@ -106,6 +110,13 @@ public class SongGenerationService {
         if (params == null) {
             return errorJson(ToolErrorCode.INVALID_ARGUMENT, "参数为空",
                     "请带上 prompt / lyrics / taskId 之一重试");
+        }
+        if (mediaPublisher == null) {
+            return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "音频交付能力未配置，已在付费生成前拒绝请求", "");
+        }
+        if (OwnerContext.currentUserId() == null || OwnerContext.currentTenantId() == null
+                || OwnerContext.currentTenantId().isBlank()) {
+            return errorJson(ToolErrorCode.PERMISSION_DENIED, "音频生成需要已认证的用户和租户上下文", "");
         }
         if (StringUtils.isBlank(apiKey)) {
             return errorJson(ToolErrorCode.PERMISSION_DENIED, "生歌 API Key 未配置",
@@ -316,7 +327,12 @@ public class SongGenerationService {
                 + ThreadLocalRandom.current().nextInt(10000) + ".mp3";
         String url;
         try {
-            url = mediaStorage.saveGenerated(audio, filename);
+            if (mediaPublisher == null) {
+                return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                        "音频已生成但没有受控交付能力，禁止重新生成", "请先部署受控媒体发布器");
+            }
+            url = mediaPublisher.publish(ControlledMediaPublisher.MediaArtifact.capture(
+                    audio, filename, "generated-audio"));
         } catch (IllegalStateException noOwner) {
             return errorJson(ToolErrorCode.INTERNAL_ERROR, "无法落盘：缺少登录用户上下文",
                     noOwner.getMessage());

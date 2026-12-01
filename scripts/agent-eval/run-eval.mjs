@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { assessRun, createRun, digest, gitProvenance, modelIdentityFingerprint, selectCases } from './quality-gate.mjs';
 import { supervisedAdapter } from './supervised-adapter.mjs';
+import { miniAgentAdapterPreflight } from './miniagent-adapter.mjs';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 
 export function parseArguments(args) {
@@ -47,6 +48,24 @@ export async function runEvaluation(options) {
     const adapterPath = fs.realpathSync(options.adapter);
     const provenance = { git: gitProvenance(repository), modelIdentitySha256,
         adapterSha256: digest(fs.readFileSync(adapterPath)), nodeVersion: process.version };
+    const builtInAdapter = fs.realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'miniagent-adapter.mjs'));
+    if (adapterPath === builtInAdapter) {
+        const preflight = miniAgentAdapterPreflight(process.env, identity);
+        if (preflight.status !== 'READY') {
+            const run = createRun(options.output ?? path.join(repository, '.verify', '_agent-eval'), options['run-id']);
+            const report = { schemaVersion: 1, kind: 'MINI_AGENT_LIVE_EVALUATION_PREFLIGHT',
+                status: preflight.status, mode: 'not-run', runId: run.runId, releaseEligible: false, pass: false,
+                closedLoopPass: false, loopSummary: { casesWithTrace: 0, casesWithoutTrace: manifest.cases.length,
+                    failureEvents: 0, recoveryEvents: 0, replanEvents: 0, casesContinuedAfterFailure: 0,
+                    casesRecovered: 0, casesVerifiedAfterRecovery: 0, closedLoopPass: false },
+                expected: manifest.cases.length, completed: 0, errors: [preflight.reason],
+                ...(preflight.missing.length ? { missingConfiguration: preflight.missing } : {}),
+                realModelRequests: 0, manifestSha256: digest(manifest), provenance };
+            const reportPath = path.join(run.directory, 'report.json');
+            fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), { mode: 0o600, flag: 'wx' });
+            return { report, reportPath };
+        }
+    }
     const run = createRun(options.output ?? path.join(repository, '.verify', '_agent-eval'), options['run-id']);
     const nonces = {}, captures = [], artifactIdentities = {};
     let harness, worker, mode = 'unverified';
@@ -103,7 +122,7 @@ export async function runEvaluation(options) {
     }
     const report = assessRun(manifest, captures, { ...run, mode, nonces, artifactIdentities, provenance });
     if (gitProvenance(repository).workingTreeSha256 !== provenance.git.workingTreeSha256) {
-        report.errors.push('WORKTREE_CHANGED_DURING_RUN'); report.pass = false; report.releaseEligible = false;
+        report.errors.push('WORKTREE_CHANGED_DURING_RUN'); report.pass = false; report.status = 'FAIL'; report.releaseEligible = false;
     }
     // Whitelisted summaries only: no prompts, source bodies, form fields, SSE logs or credentials.
     fs.writeFileSync(path.join(run.directory, 'report.json'), JSON.stringify(report, null, 2), { mode: 0o600 });
@@ -114,9 +133,10 @@ export async function runEvaluation(options) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const { report, reportPath } = await runEvaluation(parseArguments(process.argv.slice(2)));
-        console.log(`EVAL ${report.pass ? 'PASS' : 'FAIL'} completed=${report.completed}/${report.expected}`);
+        const status = report.status ?? (report.pass ? 'PASS' : 'FAIL');
+        console.log(`EVAL ${status} completed=${report.completed}/${report.expected}`);
         console.log(`REPORT=${reportPath}`);
-        process.exitCode = report.pass ? 0 : 1;
+        process.exitCode = report.pass ? 0 : status === 'NOT_RUN' ? 2 : 1;
     } catch (error) {
         console.error(/^[A-Z_]+$/.test(error?.message) ? error.message : 'EVAL_PREFLIGHT_FAILED');
         process.exitCode = 2;

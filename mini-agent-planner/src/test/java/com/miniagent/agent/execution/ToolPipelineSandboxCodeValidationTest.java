@@ -6,6 +6,7 @@ import com.miniagent.agent.core.*;
 import com.miniagent.agent.hook.*;
 import com.miniagent.agent.permission.*;
 import com.miniagent.agent.sandbox.*;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxValidationVerifier;
 import com.miniagent.agent.todo.TaskTodoStore;
 import com.miniagent.agent.tool.*;
 import com.miniagent.agent.tool.impl.SandboxExecParams;
@@ -21,8 +22,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
-/** Real receipt signer/verifier and pipeline; only the container control plane is mechanical. */
+/** Legacy sandbox receipts exercise the pipeline's fail-closed boundary; only managed capabilities may validate code. */
 class ToolPipelineSandboxCodeValidationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SESSION = "direct-sandbox-validation";
@@ -32,6 +35,7 @@ class ToolPipelineSandboxCodeValidationTest {
     private String previousData;
     private Path workspace;
     private ContainerSandboxExecutor executor;
+    private ManagedSandboxValidationVerifier managedVerifier;
     private ControlPlane runtime;
     private ExecutionControl controls;
     private TaskTodoStore todos;
@@ -65,10 +69,12 @@ class ToolPipelineSandboxCodeValidationTest {
         properties.setReceiptSigningKey("direct-contract-signing-key-with-more-than-32-characters");
         runtime = new ControlPlane();
         executor = new ContainerSandboxExecutor(properties, runtime);
+        managedVerifier = mock(ManagedSandboxValidationVerifier.class);
         controls = new ExecutionControl(60_000L, 100, 100_000L);
         controls.start(SESSION, null, 7L, RUN);
         todos = new TaskTodoStore(data.resolve("todos").toString());
         todos.setSandboxExecutor(executor);
+        todos.setManagedSandboxValidationVerifier(managedVerifier);
         todos.setValidationExecutionControl(controls);
         todos.recordCodeChange(SESSION, "main.py");
         journal = new TestJournal();
@@ -95,24 +101,28 @@ class ToolPipelineSandboxCodeValidationTest {
         Thread.interrupted();
     }
 
-    @Test void originalSignedHandlerCompletionSatisfiesDirectCodeValidation() {
+    @Test void legacySignedHandlerCompletionCannotAuthorizeDirectCodeValidation() {
         ToolInvocation invocation = invoke(pipeline(List.of()), COMMAND, 1);
         assertThat(invocation.result().isSuccess()).as(invocation.text()).isTrue();
         assertThat(executor.verifyCurrentReceipt(invocation.text(), COMMAND)).isTrue();
-        assertThat(todos.hasPendingCodeValidation(SESSION)).isFalse();
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        verifyNoInteractions(managedVerifier);
         assertThat(handlerCalls).hasValue(1);
     }
 
-    @Test void verifiedSandboxSuccessCanBeRepeatedAcrossTurnsForRevalidation() {
+    @Test void repeatedLegacySandboxSuccessesNeverCreateManagedValidationProof() {
         ToolPipeline pipeline = pipeline(List.of());
+        // A legacy handler may report success, but supplies no managed capability
+        // or replay authority for the same effect on the next turn.
         assertThat(invoke(pipeline, COMMAND, 1).result().isSuccess()).isTrue();
-        assertThat(invoke(pipeline, COMMAND, 2).result().isSuccess()).isTrue();
-        assertThat(handlerCalls).hasValue(2);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(invoke(pipeline, COMMAND, 2).result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(handlerCalls).hasValue(1);
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
     }
 
-    @Test void realSignedFailureEditThenRealSignedSuccessClosesTheValidationContract() throws Exception {
+    @Test void legacySignedFailureAndSuccessRemainPendingUntilManagedProofExists() throws Exception {
         runtime.exitCode = 1;
         ToolInvocation failed = invoke(pipeline(List.of()), COMMAND, 1);
         assertThat(failed.result().isSuccess()).isFalse();
@@ -122,8 +132,10 @@ class ToolPipelineSandboxCodeValidationTest {
         todos.recordCodeChange(SESSION, "main.py");
         runtime.exitCode = 0;
         ToolInvocation succeeded = invoke(pipeline(List.of()), COMMAND, 2);
-        assertThat(succeeded.result().isSuccess()).as(succeeded.text()).isTrue();
-        assertThat(todos.hasPendingCodeValidation(SESSION)).isFalse();
+        assertThat(succeeded.result().status()).isEqualTo(ToolStatus.UNKNOWN);
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        verifyNoInteractions(managedVerifier);
     }
 
     @Test void unsignedOrTamperedJsonCannotBecomeValidationEvenIfItSaysExitZero() throws Exception {
@@ -148,12 +160,12 @@ class ToolPipelineSandboxCodeValidationTest {
         assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
     }
 
-    @Test void unrelatedModuleTestsCannotValidateChangedModule() {
+    @Test void legacySignedUnrelatedModuleTestsCannotValidateChangedModule() {
         todos.recordCodeChange(SESSION, "mini-agent-app/src/main/java/App.java");
         invoke(pipeline(List.of()), "mvn -pl mini-agent-tools test", 1);
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
         invoke(pipeline(List.of()), "mvn test", 2);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
     }
 
     @Test void aPostHookCannotSubstituteAValidReceiptForAnUnsignedHandlerResult() {
@@ -170,7 +182,8 @@ class ToolPipelineSandboxCodeValidationTest {
     @Test void journalDeduplicationNeverCreatesAFreshValidationProof() {
         ToolPipeline pipeline = pipeline(List.of());
         invoke(pipeline, COMMAND, 1);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
+        assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
         todos.recordCodeChange(SESSION, "main.py");
         assertThat(invoke(pipeline, COMMAND, 1).result().status()).isEqualTo(ToolStatus.UNKNOWN);
         assertThat(handlerCalls).hasValue(1);
@@ -184,23 +197,25 @@ class ToolPipelineSandboxCodeValidationTest {
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
     }
 
-    @Test void laterFailedAttemptWithTerminalJournalFailureInvalidatesEarlierProof() {
+    @Test void aLaterJournalFailureCannotPromoteOrReplayLegacyEvidence() {
         assertThat(invoke(pipeline(List.of()), COMMAND, 1).result().isSuccess()).isTrue();
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
 
         runtime.exitCode = 1;
         journal.failAppend = true;
         ToolInvocation failed = invoke(pipeline(List.of()), COMMAND, 2);
 
         assertThat(failed.result().status()).isEqualTo(ToolStatus.UNKNOWN);
-        assertThat(handlerCalls).hasValue(2);
+        // The unresolved first attempt quarantines the effect; no second
+        // legacy dispatch is admitted merely because its journal append failed.
+        assertThat(handlerCalls).hasValue(1);
         assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
     }
 
-    @Test void boundaryExceptionInvalidatesAnEarlierSandboxProof() {
+    @Test void boundaryExceptionCannotPromoteAnEarlierLegacySandboxResult() {
         invoke(pipeline(List.of()), COMMAND, 1);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         ToolExecutionGuards failingBoundary = new ToolExecutionGuards(registry, new AgentToolsProperties()) {
             @Override public <T> T executeGuarded(com.miniagent.agent.tool.ToolDescriptor descriptor,
                                                   String arguments, String session, ToolInvocationBudget budget,
@@ -211,15 +226,15 @@ class ToolPipelineSandboxCodeValidationTest {
         ToolInvocation failed = invoke(pipeline(List.of(), failingBoundary), COMMAND, 2);
         assertThat(failed.result().isSuccess()).isFalse();
         assertThat(handlerCalls).hasValue(1);
-        // Identity, source and controls remain valid; only the failed new attempt can invalidate it.
+        // A failed new boundary cannot turn the earlier legacy result into a managed proof.
         assertThat(controls.stopReason(SESSION)).isEqualTo(ExecutionControl.StopReason.NONE);
         assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
     }
 
-    @Test void finalGateRechecksCurrentSourceAndInvalidatesTheProofPermanently() throws Exception {
+    @Test void sourceChangesAndRestorationCannotPromoteALegacyReceipt() throws Exception {
         invoke(pipeline(List.of()), COMMAND, 1);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         Files.writeString(workspace.resolve("main.py"), "answer = -1\n");
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
         Files.writeString(workspace.resolve("main.py"), "answer = 42\n");
@@ -235,7 +250,7 @@ class ToolPipelineSandboxCodeValidationTest {
             TaskExecutionContext.set(17L);
             TaskExecutionContext.bindRun(RUN);
             invoke(pipeline, COMMAND, boundary + 1);
-            assertThat(todos.isCodeValidationSatisfied(SESSION)).as("before boundary %s", boundary).isTrue();
+            assertThat(todos.isCodeValidationSatisfied(SESSION)).as("before boundary %s", boundary).isFalse();
             switch (boundary) {
                 case 0 -> OwnerContext.setCurrentUser(8L);
                 case 1 -> OwnerContext.setCurrentTenant("another-tenant");
@@ -255,7 +270,7 @@ class ToolPipelineSandboxCodeValidationTest {
         controls.start(SESSION, null, 7L, nextRun);
         TaskExecutionContext.bindRun(nextRun);
         invoke(pipeline(List.of()), COMMAND, 2);
-        assertThat(todos.isCodeValidationSatisfied(SESSION)).isTrue();
+        assertThat(todos.isCodeValidationSatisfied(SESSION)).isFalse();
         controls.start(SESSION, null, 7L, "third-run-token");
         assertThat(todos.hasPendingCodeValidation(SESSION)).isTrue();
     }

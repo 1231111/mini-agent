@@ -164,13 +164,40 @@ public class AgentLoop {
     public static final String RESOURCE_QUOTA_EXCEEDED = "RESOURCE_EXCEEDED";
     public static final String STEP_SEGMENT_DONE = "本步已完成。";
     private static final int FAIL_REPEAT_ABORT = 3;
+    private static final int MAX_RUNTIME_TOOL_RECEIPTS = 256;
     private static final int MAX_LEGACY_ASSISTANT_CONTEXT_CHARS = 8_000;
+
+    /** Trusted in-process pairing for one actual command call; never serialized into chat text. */
+    public record RuntimeToolReceipt(String callId, String toolName, String arguments,
+                                     ToolResult result, String visibleText) {
+        public RuntimeToolReceipt(String callId, String toolName, String arguments, ToolResult result) {
+            this(callId, toolName, arguments, result, result == null ? "" : result.rawText());
+        }
+
+        public RuntimeToolReceipt {
+            callId = Objects.requireNonNullElse(callId, "");
+            toolName = Objects.requireNonNullElse(toolName, "");
+            arguments = Objects.requireNonNullElse(arguments, "");
+            Objects.requireNonNull(result, "runtime tool result is required");
+            visibleText = Objects.requireNonNullElse(visibleText, "");
+        }
+    }
 
     public record LoopOutcome(String text, String endReason, List<ChatMessage> messages,
                               List<String> toolsInvoked, ToolErrorCode lastErrorCode,
                               ToolResult lastToolResult,
                               ExecutionControl.StopReason controlStopReason,
-                              boolean unknownOutcome) {
+                              boolean unknownOutcome,
+                              @com.fasterxml.jackson.annotation.JsonIgnore
+                              List<RuntimeToolReceipt> runtimeToolReceipts) {
+        public LoopOutcome(String text, String endReason, List<ChatMessage> messages,
+                           List<String> toolsInvoked, ToolErrorCode lastErrorCode,
+                           ToolResult lastToolResult, ExecutionControl.StopReason controlStopReason,
+                           boolean unknownOutcome) {
+            this(text, endReason, messages, toolsInvoked, lastErrorCode, lastToolResult,
+                    controlStopReason, unknownOutcome, List.of());
+        }
+
         public LoopOutcome(String text, String endReason, List<ChatMessage> messages,
                            List<String> toolsInvoked, ToolErrorCode lastErrorCode,
                            ToolResult lastToolResult) {
@@ -189,6 +216,13 @@ public class AgentLoop {
             lastErrorCode = lastErrorCode == null ? ToolErrorCode.NONE : lastErrorCode;
             controlStopReason = controlStopReason == null
                     ? ExecutionControl.StopReason.NONE : controlStopReason;
+            runtimeToolReceipts = boundedRuntimeReceipts(runtimeToolReceipts);
+        }
+
+        private static List<RuntimeToolReceipt> boundedRuntimeReceipts(List<RuntimeToolReceipt> receipts) {
+            if (receipts == null || receipts.isEmpty()) return List.of();
+            int start = Math.max(0, receipts.size() - MAX_RUNTIME_TOOL_RECEIPTS);
+            return receipts.subList(start, receipts.size()).stream().filter(Objects::nonNull).toList();
         }
 
         public boolean successful() {
@@ -585,6 +619,7 @@ public class AgentLoop {
         /** 最近一次调用是否走流式。决定 {@code lastTtftMillis} 的 0 是「没有首 token」还是「概念上不存在」。 */
         boolean lastLlmStreaming = false;
         final Set<String> toolsInvoked = new LinkedHashSet<>();
+        final List<RuntimeToolReceipt> runtimeToolReceipts = new ArrayList<>();
         ToolErrorCode lastErrorCode = ToolErrorCode.NONE;
         ToolResult lastToolResult;
         ToolResult lastActionResult;
@@ -677,6 +712,21 @@ public class AgentLoop {
                 lastToolResult = result;
             }
             lastErrorCode = lastToolResult == null ? ToolErrorCode.NONE : lastToolResult.errorCode();
+        }
+
+        void recordRuntimeToolReceipt(String callId, String toolName, String arguments, ToolResult result) {
+            recordRuntimeToolReceipt(callId, toolName, arguments, result,
+                    result == null ? "" : result.rawText());
+        }
+
+        void recordRuntimeToolReceipt(String callId, String toolName, String arguments,
+                                      ToolResult result, String visibleText) {
+            if (!"sandbox_exec".equals(toolName) || result == null
+                    || (result.sandboxCompletion() == null && result.sandboxFailure() == null)) return;
+            if (callId == null || callId.isBlank()) return;
+            runtimeToolReceipts.add(new RuntimeToolReceipt(callId, toolName, arguments, result, visibleText));
+            if (runtimeToolReceipts.size() > MAX_RUNTIME_TOOL_RECEIPTS)
+                runtimeToolReceipts.subList(0, runtimeToolReceipts.size() - MAX_RUNTIME_TOOL_RECEIPTS).clear();
         }
 
         void noteToolFinished(String name, String args, ToolResult result,
@@ -806,7 +856,8 @@ public class AgentLoop {
                 state.lastErrorCode,
                 state.lastToolResult,
                 state.controlStopReason,
-                state.unknownOutcome);
+                state.unknownOutcome,
+                List.copyOf(state.runtimeToolReceipts));
     }
 
     private static final String TOOL_HISTORY_VALIDATION_WARNING = "【上下文安全】本次请求前发现工具调用历史不完整或配对有歧义，"
@@ -3199,6 +3250,7 @@ public class AgentLoop {
                     bindings.get(toolIdOf(tc)), structuredResult,
                     timings.get(index) == null ? 0L : timings.get(index).elapsedMillis(), resultForContext);
             state.pendingObservations.add(new ToolObservationProjector.Observation(name, toolIdOf(tc), structuredResult));
+            state.recordRuntimeToolReceipt(toolIdOf(tc), name, args, structuredResult, resultForContext);
             messages.add(ToolExecutionResultMessage.from(
                     toolIdOf(tc), name, resultForContext));
         }
@@ -3315,6 +3367,7 @@ public class AgentLoop {
         recordToolOutcome(state, name, args, result, binding, structuredResult,
                 timing == null ? 0L : timing.elapsedMillis(), resultForContext);
         state.pendingObservations.add(new ToolObservationProjector.Observation(name, toolIdOf(tc), structuredResult));
+        state.recordRuntimeToolReceipt(toolIdOf(tc), name, args, structuredResult, resultForContext);
         messages.add(ToolExecutionResultMessage.from(
                 toolIdOf(tc), name, resultForContext));
     }

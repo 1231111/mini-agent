@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { appSmokeSchemaForRun, closeServerBounded, createStartupCapture, hashFileStable, summarizeStartupOutput,
+    validateMultiInstanceInputs, waitForAppHealthy, waitForStartupGroup } from './multi-instance-app-smoke.mjs';
 import { discoverDataTests, mavenArguments, parseArguments, pinDirectory, prepareDataManifest, readDataManifest,
     redact, runProcess, sanitizeDataReports, validateDataReports, validateLocalDockerEndpoint,
     validateOwnedContainer } from './run-data-integration.mjs';
@@ -46,6 +50,114 @@ test('CLI image and timeout options accept explicit operator settings and reject
         ['--timeout-ms=1'], ['--timeout-ms=Infinity'], ['--redis-image=x;whoami'], ['--unknown']]) {
         assert.throws(() => parseArguments(argv));
     }
+});
+
+test('optional app-process acceptance requires an explicit built JAR and JDK and fails closed on invalid paths', t => {
+    const root = fixture(t), jar = path.join(root, 'app.jar'), java = path.join(root, 'java.exe');
+    fs.writeFileSync(jar, 'fixture'); fs.writeFileSync(java, 'fixture');
+    const configured = parseArguments(['--app-jar', jar, '--java', java, '--app-start-timeout-ms', '30000']);
+    assert.equal(configured.appJar, fs.realpathSync(jar));
+    assert.equal(configured.appJava, fs.realpathSync(java));
+    assert.equal(configured.appTimeoutMs, 30000);
+    assert.throws(() => parseArguments(['--app-jar', jar]), /MULTI_INSTANCE_JAVA_REQUIRED/);
+    assert.throws(() => parseArguments(['--java', java]), /MULTI_INSTANCE_JAR_REQUIRED/);
+    assert.throws(() => parseArguments(['--app-jar', jar, '--java', java, '--app-start-timeout-ms', '1']),
+        /INVALID_MULTI_INSTANCE_TIMEOUT/);
+});
+
+test('two-process smoke accepts only explicitly disposable schema and loopback service coordinates', t => {
+    const root = fixture(t), jar = path.join(root, 'app.jar'), java = path.join(root, 'java.exe');
+    fs.writeFileSync(jar, 'fixture'); fs.writeFileSync(java, 'fixture');
+    const inputs = { jar, java, mysqlPort: 33061, redisPort: 36379,
+        mysqlPassword: 'temporary-test-password-1', redisPassword: 'temporary-test-password-2',
+        schema: 'miniagent_data_test_1234567890abcdef1234567890abcdef', timeoutMs: 30000 };
+    assert.equal(validateMultiInstanceInputs(inputs).schema, inputs.schema);
+    assert.throws(() => validateMultiInstanceInputs({ ...inputs, schema: 'mini_agent' }),
+        /MULTI_INSTANCE_DISPOSABLE_SCHEMA_REQUIRED/);
+    assert.throws(() => validateMultiInstanceInputs({ ...inputs, mysqlPort: 0 }),
+        /MULTI_INSTANCE_MYSQL_PORT_INVALID/);
+    assert.throws(() => validateMultiInstanceInputs({ ...inputs, redisPassword: '' }),
+        /MULTI_INSTANCE_REDIS_CREDENTIAL_REQUIRED/);
+    assert.match(appSmokeSchemaForRun(runId), /^miniagent_data_test_[a-f0-9]{32}$/);
+    assert.equal(appSmokeSchemaForRun(runId), appSmokeSchemaForRun(runId));
+    assert.notEqual(appSmokeSchemaForRun(runId), 'miniagent_data_test_' + runId.replaceAll('-', ''));
+});
+
+test('app startup capture is bounded and emits only fixed classifications and allow-listed exceptions', () => {
+    const capture = createStartupCapture(1024);
+    const secret = 'temporary-database-password-9';
+    capture.append('old '.repeat(1000));
+    capture.append(`APPLICATION FAILED TO START BeanCreationException ${secret} `
+        + 'org.springframework.beans.factory.BeanCreationException: NoSuchBeanDefinitionException');
+    const summary = summarizeStartupOutput(capture, [secret]);
+    assert.equal(summary.outputTruncated, true);
+    assert.ok(summary.retainedBytes <= 1024);
+    assert.ok(summary.capturedBytes > summary.retainedBytes);
+    assert.ok(summary.failureCodes.includes('SPRING_REQUIRED_BEAN_MISSING'));
+    assert.ok(summary.exceptions.includes('BeanCreationException'));
+    assert.equal(JSON.stringify(summary).includes(secret), false);
+    assert.equal(Object.hasOwn(summary, 'text'), false);
+    capture.clear();
+    assert.equal(capture.snapshot().bytes, 0);
+});
+
+test('Hibernate startup differences retain only bounded schema identifiers and type structure', () => {
+    const capture = createStartupCapture();
+    capture.append('Schema-validation: missing table [agent_test_table]\n'
+        + 'Schema-validation: missing column [new_column] in table [agent_test_table]\n'
+        + 'Schema-validation: wrong column type encountered in column [duration] in table [agent_test_table]; '
+        + 'found [int (Types#INTEGER)], but expecting [bigint (Types#BIGINT)]\n'
+        + 'password=should-never-appear arbitrary exception body');
+    const summary = summarizeStartupOutput(capture);
+    assert.deepEqual(summary.schemaDifferences, [
+        { kind: 'MISSING_TABLE', table: 'agent_test_table' },
+        { kind: 'MISSING_COLUMN', table: 'agent_test_table', column: 'new_column' },
+        { kind: 'WRONG_COLUMN_TYPE', table: 'agent_test_table', column: 'duration',
+            foundType: 'int (Types#INTEGER)', expectedType: 'bigint (Types#BIGINT)' }
+    ]);
+    assert.equal(JSON.stringify(summary).includes('should-never-appear'), false);
+});
+
+test('healthy polling aborts its in-flight fetch and readiness peer failure cancels siblings', async () => {
+    const controller = new AbortController();
+    let fetchStarted = false;
+    const child = { exitCode: null, signalCode: null };
+    const polling = waitForAppHealthy(child, 8080, { timeoutMs: 30000, signal: controller.signal,
+        fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+            fetchStarted = true;
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }) });
+    while (!fetchStarted) await delay(1);
+    controller.abort();
+    await assert.rejects(polling, /MULTI_INSTANCE_CANCELLED/);
+
+    const groupController = new AbortController();
+    let siblingCancelled = false;
+    await assert.rejects(waitForStartupGroup([
+        async () => { throw new Error('MULTI_INSTANCE_APP_EXITED_DURING_STARTUP'); },
+        async () => new Promise((_resolve, reject) => groupController.signal.addEventListener('abort', () => {
+            siblingCancelled = true; reject(new Error('sibling stopped'));
+        }, { once: true }))
+    ], groupController), /MULTI_INSTANCE_APP_EXITED_DURING_STARTUP/);
+    assert.equal(siblingCancelled, true);
+});
+
+test('trap shutdown is bounded and stable JAR hashing detects changes', async t => {
+    const root = fixture(t), jar = path.join(root, 'app.jar');
+    fs.writeFileSync(jar, 'known app bytes');
+    const digest = hashFileStable(jar);
+    assert.equal(digest, hashFileStable(jar));
+    fs.appendFileSync(jar, 'changed');
+    assert.notEqual(digest, hashFileStable(jar));
+
+    const server = http.createServer((_request, _response) => { });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    assert.equal(await closeServerBounded(server, 1000), true);
+    assert.equal(server.listening, false);
+
+    const stalled = { listening: true, close() { }, unrefCalled: false, unref() { this.unrefCalled = true; } };
+    assert.equal(await closeServerBounded(stalled, 5), false);
+    assert.equal(stalled.unrefCalled, true);
 });
 
 test('test selection discovers the shipped simple methods and isolates Maven reports by module', () => {
@@ -90,6 +202,53 @@ test('another nonce, old file timestamp, or failed run summary cannot be replaye
     assert.throws(() => validateDataReports(selected, root, { manifest }), /STALE_DATA_TEST_REPORT/);
     report(root); fs.writeFileSync(path.join(root, 'summary.json'), JSON.stringify({ runId, status: 'FAIL' }));
     assert.throws(() => validateDataReports(selected, root, { manifest }), /DATA_RUN_ALREADY_FAILED/);
+});
+
+test('optional two-app acceptance must match its safely read report, run ID, complete checks and JAR identity', t => {
+    const root = fixture(t), manifest = manifestFor();
+    report(root);
+    const appDirectory = path.join(root, 'two-app-processes');
+    fs.mkdirSync(appDirectory);
+    const checks = ['two-independent-app-processes-healthy', 'mysql-registration-on-process-a',
+        'mysql-user-and-redis-session-shared-across-processes', 'mysql-conversation-shared-across-processes',
+        'redis-session-revocation-shared-across-processes', 'process-a-killed-and-exit-confirmed',
+        'process-b-kept-serving-shared-state-after-a-killed', 'process-a-restarted-and-recovered-mysql-redis-state',
+        'zero-external-model-requests'].map(name => ({ name, status: 'PASS' }));
+    const app = { schemaVersion: 1, runId, mode: 'two-app-processes-shared-mysql-redis', status: 'PASS',
+        releaseEligible: false, databaseSchema: appSmokeSchemaForRun(runId), checks,
+        scope: ['cross-process MySQL user and conversation persistence',
+            'cross-process Redis-backed session validation and revocation',
+            'one application process killed and restarted while its peer remains available', 'zero external model requests'],
+        processesExited: true, modelRequests: 0, appJarSha256: 'a'.repeat(64), finalAppJarSha256: 'a'.repeat(64), jarUnchanged: true };
+    const summary = { runId, status: 'PASS', mode: 'local-disposable-data-and-two-app-process-integration',
+        appDatabaseSchema: app.databaseSchema, twoAppProcessAcceptance: { status: 'PASS', releaseEligible: false,
+            evidence: 'two-app-processes/report.json', checks: checks.length,
+            appJarSha256: app.appJarSha256, finalAppJarSha256: app.finalAppJarSha256, jarUnchanged: true } };
+    const save = (nextApp = app, nextSummary = summary) => {
+        fs.writeFileSync(path.join(appDirectory, 'report.json'), JSON.stringify(nextApp));
+        fs.writeFileSync(path.join(root, 'summary.json'), JSON.stringify(nextSummary));
+    };
+    save();
+    assert.equal(validateDataReports(selected, root, { manifest, requireCompleted: true }).tests, 2);
+    for (const change of [{ status: 'FAIL' }, { runId: 'aaaaaaaa-abcd-1234-abcd-123456789abc' },
+        { checks: checks.slice(1) }, { processesExited: false }, { modelRequests: 1 },
+        { finalAppJarSha256: 'b'.repeat(64) }, { jarUnchanged: false }, { releaseEligible: true }, { scope: [] }]) {
+        save({ ...app, ...change });
+        assert.throws(() => validateDataReports(selected, root, { manifest, requireCompleted: true }),
+            /MULTI_INSTANCE_REPORT_NOT_PASSED/);
+    }
+    save(app, { ...summary, twoAppProcessAcceptance: undefined });
+    assert.throws(() => validateDataReports(selected, root, { manifest, requireCompleted: true }),
+        /MULTI_INSTANCE_ACCEPTANCE_REPORT_REQUIRED/);
+    save(app, { ...summary, status: 'RUNNING' });
+    assert.throws(() => validateDataReports(selected, root, { manifest, requireCompleted: true }), /DATA_RUN_ALREADY_FAILED/);
+    save();
+    const outside = fixture(t), externalDirectory = path.join(outside, 'two-app-processes');
+    fs.mkdirSync(externalDirectory);
+    fs.writeFileSync(path.join(externalDirectory, 'report.json'), JSON.stringify(app));
+    fs.rmSync(appDirectory, { recursive: true });
+    fs.symlinkSync(externalDirectory, appDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => validateDataReports(selected, root, { manifest, requireCompleted: true }), /UNSAFE_DATA_REPORT_LINK/);
 });
 
 test('XML comments and CDATA cannot supply the document root or missing direct testcase elements', t => {

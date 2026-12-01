@@ -27,6 +27,18 @@ class SandboxProviderContractTest {
     private static final Set<SandboxCapability> CAPABILITIES = Set.of(SandboxCapability.values());
 
     @Test
+    void anUnsignedProviderRejectionAfterInvocationCannotGrantSafeReplay() {
+        FakeProvider provider = new FakeProvider(descriptor());
+        provider.submission = new SandboxSubmission(SandboxSubmission.Disposition.REJECTED_BEFORE_DISPATCH,
+                null, NOW, "CLAIMED_REJECTION");
+        SandboxProviderRegistry selected = registry("runner-service", List.of(registration(provider)));
+        SandboxSubmission result = selected.submit(request());
+        assertThat(result.disposition()).isEqualTo(SandboxSubmission.Disposition.UNKNOWN_AFTER_DISPATCH);
+        assertThat(result.rejectionCode()).isNull();
+        assertThat(provider.submitCalls).isEqualTo(1);
+    }
+
+    @Test
     void noProviderUnknownProviderAndDuplicateProviderFailClosed() {
         assertThatThrownBy(() -> registry(null, List.of(registration()))).isInstanceOf(SandboxProviderUnavailableException.class);
         assertThatThrownBy(() -> registry("unregistered", List.of(registration()))).isInstanceOf(SandboxProviderUnavailableException.class);

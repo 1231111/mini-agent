@@ -41,6 +41,42 @@ public final class AtomicFiles {
      * @throws IOException 写入或移动失败；此时临时文件已被清理，目标未被触碰
      */
     public static void write(Path target, ContentWriter writer) throws IOException {
+        write(target, writer, true);
+    }
+
+    /**
+     * Compatibility publication into an existing parent. Does not create
+     * directories and requires an atomic replacement. This is not a descriptor-
+     * relative security boundary; callers still need their own authorization.
+     */
+    public static void writeExistingParent(Path target, ContentWriter writer) throws IOException {
+        write(target, writer, false);
+    }
+
+    /**
+     * Publish a new file into an existing parent without replacing a target.
+     * A same-directory hard link claims the name atomically; providers without
+     * link support fail closed. This remains a compatibility pathname primitive.
+     */
+    public static void writeNewExistingParent(Path target, ContentWriter writer) throws IOException {
+        writeNew(target, writer, Files::delete);
+    }
+
+    @FunctionalInterface
+    interface TemporaryUnlink { void unlink(Path temporary) throws IOException; }
+
+    static void writeNewExistingParent(Path target, ContentWriter writer, TemporaryUnlink cleanup) throws IOException {
+        writeNew(target, writer, cleanup);
+    }
+
+    /** The target name may already exist; callers must reconcile rather than retry publication. */
+    public static final class PublicationOutcomeUnknownException extends IOException {
+        private PublicationOutcomeUnknownException(Throwable cause) {
+            super("OUTCOME_UNKNOWN: target publication completed but temporary cleanup was not confirmed", cause);
+        }
+    }
+
+    private static void write(Path target, ContentWriter writer, boolean createParents) throws IOException {
         if (target == null) {
             throw new IllegalArgumentException("写入目标不能为空");
         }
@@ -52,7 +88,9 @@ public final class AtomicFiles {
         if (dir == null) {
             throw new IOException("写入目标没有父目录，无法做原子替换: " + absolute);
         }
-        Files.createDirectories(dir);
+        if (createParents) Files.createDirectories(dir);
+        else if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(dir))
+            throw new IOException("写入目标的父目录必须预先存在且为普通目录");
 
         Path tmp = Files.createTempFile(dir, "." + absolute.getFileName() + ".", ".tmp");
         try {
@@ -61,9 +99,36 @@ public final class AtomicFiles {
                 writer.writeTo(out);
                 out.flush();
             }
-            move(tmp, absolute);
+            if (createParents) move(tmp, absolute);
+            else Files.move(tmp, absolute, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException | RuntimeException e) {
             deleteQuietly(tmp);
+            throw e;
+        }
+    }
+
+    private static void writeNew(Path target, ContentWriter writer, TemporaryUnlink cleanup) throws IOException {
+        if (target == null || writer == null) throw new IllegalArgumentException("写入目标和内容不能为空");
+        Path absolute = target.toAbsolutePath().normalize();
+        Path dir = absolute.getParent();
+        if (dir == null || !Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(dir)) throw new IOException("写入目标的父目录必须预先存在且为普通目录");
+        Path tmp = Files.createTempFile(dir, "." + absolute.getFileName() + ".", ".tmp");
+        boolean published = false;
+        try {
+            try (OutputStream out = Files.newOutputStream(tmp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                writer.writeTo(out);
+                out.flush();
+            }
+            // ATOMIC_MOVE is allowed to replace an existing target even without
+            // REPLACE_EXISTING. A hard-link name claim must instead fail if the
+            // target already exists, including when another writer wins a race.
+            Files.createLink(absolute, tmp);
+            published = true;
+            cleanup.unlink(tmp);
+        } catch (IOException | RuntimeException e) {
+            deleteQuietly(tmp);
+            if (published) throw new PublicationOutcomeUnknownException(e);
             throw e;
         }
     }

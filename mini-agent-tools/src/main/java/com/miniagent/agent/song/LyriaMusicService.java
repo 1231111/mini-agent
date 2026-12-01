@@ -7,6 +7,8 @@ import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.tool.impl.LyriaMusicParams;
 import com.miniagent.agent.security.GuardedMediaDownloader;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.config.storage.ControlledMediaPublisher;
+import com.miniagent.common.context.OwnerContext;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -47,6 +49,8 @@ public class LyriaMusicService {
 
     @Autowired
     private MediaStorage mediaStorage;
+    @Autowired(required = false)
+    private ControlledMediaPublisher mediaPublisher;
 
     @Value("${lyria.music.api-key:${GEMINI_API_KEY:}}")
     private String apiKey;
@@ -61,6 +65,13 @@ public class LyriaMusicService {
         if (params == null || StringUtils.isBlank(params.getPrompt())) {
             return errorJson(ToolErrorCode.INVALID_ARGUMENT, "缺少 prompt",
                     "请描述风格、情绪或主题");
+        }
+        if (mediaPublisher == null) {
+            return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "音频交付能力未配置，已在付费生成前拒绝请求", "");
+        }
+        if (OwnerContext.currentUserId() == null || OwnerContext.currentTenantId() == null
+                || OwnerContext.currentTenantId().isBlank()) {
+            return errorJson(ToolErrorCode.PERMISSION_DENIED, "音频生成需要已认证的用户和租户上下文", "");
         }
         if (StringUtils.isBlank(apiKey)) {
             return errorJson(ToolErrorCode.PERMISSION_DENIED, "Gemini API Key 未配置",
@@ -100,7 +111,11 @@ public class LyriaMusicService {
         String filename = "lyria_" + System.currentTimeMillis() + "_"
                 + ThreadLocalRandom.current().nextInt(10000) + "." + ext;
         try {
-            String url = mediaStorage.saveGenerated(bytes, filename);
+            if (mediaPublisher == null) {
+                return outcome.unknown("delivery_failed", "音频已生成但没有受控交付能力；禁止重新生成");
+            }
+            String url = mediaPublisher.publish(ControlledMediaPublisher.MediaArtifact.capture(
+                    bytes, filename, "generated-audio"));
             log.info("Lyria 生歌已落盘: {}（{} 字节）", url, bytes.length);
             return "![生成的歌曲](" + url + ")";
         } catch (IllegalStateException noOwner) {

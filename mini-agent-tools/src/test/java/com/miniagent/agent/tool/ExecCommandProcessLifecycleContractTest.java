@@ -43,6 +43,10 @@ class ExecCommandProcessLifecycleContractTest {
                       Files.writeString(receipt, ProcessHandle.current().pid() + "," + child.pid());
                     } else Files.writeString(receipt, Long.toString(ProcessHandle.current().pid()));
                     if (mode.equals("normal")) { java.lang.System.out.println("completed"); return; }
+                    if (mode.equals("long") || mode.equals("long-timeout")) {
+                      java.lang.System.out.println("x".repeat(12000) + "FINAL_OUTPUT_MARKER");
+                      if (mode.equals("long")) return;
+                    }
                     if (mode.equals("failure")) { java.lang.System.out.println("fixture failure"); java.lang.System.exit(7); }
                     if (mode.equals("overflow")) {
                       byte[] bytes = new byte[8192]; java.util.Arrays.fill(bytes, (byte)'x');
@@ -118,6 +122,25 @@ class ExecCommandProcessLifecycleContractTest {
         assertThat(invoke("normal", "normal.pid", 10)).startsWith("exit_code=0\n").contains("completed");
         assertProcessesExited(workspace.resolve("normal.pid"));
         assertThat(drainerCount()).isLessThanOrEqualTo(before);
+    }
+
+    @Test void longOutputKeepsTheBoundedTailWithoutAnUndeclaredWorkspaceArchive() throws Exception {
+        String result = invoke("long", "long.pid", 10);
+        assertThat(result).startsWith("exit_code=0\n").contains("输出过长已截断", "FINAL_OUTPUT_MARKER")
+                .doesNotContain("输出过长已落盘");
+        assertThat(result.length()).isLessThan(6500);
+        assertThat(workspace.resolve("_tool-output")).doesNotExist();
+        assertProcessesExited(workspace.resolve("long.pid"));
+    }
+
+    @Test void timedOutLongOutputReportsTruncationWithoutAnUndeclaredPartialArchive() throws Exception {
+        JsonNode result = JSON.readTree(invoke("long-timeout", "long-timeout.pid", 1));
+        assertThat(result.path("errorCode").asText()).isEqualTo("TIMEOUT");
+        assertThat(result.path("output_truncated").asBoolean()).isTrue();
+        assertThat(result.path("partial_output").asText()).endsWith("FINAL_OUTPUT_MARKER\r\n");
+        assertThat(result.has("partial_output_path")).isFalse();
+        assertThat(workspace.resolve("_tool-output")).doesNotExist();
+        assertProcessesExited(workspace.resolve("long-timeout.pid"));
     }
 
     @Test void nonzeroExitAndArgumentErrorsUseValidStructuredFailures() throws Exception {

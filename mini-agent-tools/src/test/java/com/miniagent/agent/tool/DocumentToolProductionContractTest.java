@@ -2,10 +2,15 @@ package com.miniagent.agent.tool;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.impl.*;
+import com.miniagent.agent.effect.EffectContract;
+import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.LocalFileEffectObserver;
+import com.miniagent.common.context.OwnerContext;
 import org.apache.poi.xslf.usermodel.XMLSlideShow;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -29,16 +34,26 @@ class DocumentToolProductionContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     @TempDir Path workspace;
 
-    @AfterEach void clearContext() { WorkspaceContext.clearAll(); }
+    @BeforeEach void authenticatedContext() {
+        OwnerContext.setCurrentUser(7L);
+        OwnerContext.setCurrentTenant("3");
+        WorkspaceContext.setSessionOverride("document-contract");
+        WorkspaceContext.setRootOverride(workspace);
+    }
+
+    @AfterEach void clearContext() {
+        WorkspaceContext.clearAll(); OwnerContext.clearCurrentUser(); OwnerContext.clearCurrentTenant();
+    }
 
     @Test
     void wordContainsDefinedHeadingsRealListsSingleParagraphPropertiesAndPageField() throws Exception {
         WorkspaceContext.setRootOverride(workspace);
         WriteDocxParams params = new WriteDocxParams();
         params.setPath("nested/report.docx");
+        Files.createDirectory(workspace.resolve("nested"));
         params.setContent("# Heading\nbody\n- bullet\n1. first\n3. third");
         params.setAddHeaderFooter(true);
-        assertSuccess(new WriteDocxTool().handle(params));
+        assertSuccess(writeDocx(params));
         Path path = workspace.resolve("nested/report.docx");
         try (var in = Files.newInputStream(path); var doc = new XWPFDocument(in)) {
             assertThat(doc.getStyles().styleExist("Heading1")).isTrue();
@@ -69,7 +84,7 @@ class DocumentToolProductionContractTest {
         params.setPath("html.docx");
         params.setHtmlContent("<html><head><title>hidden</title></head><body><h1>Heading</h1><p>before &amp; <strong>bold</strong></p>"
                 + "<ul><li>one</li><li>two</li></ul><p>after</p></body></html>");
-        assertSuccess(new HtmlToDocxTool().handle(params));
+        assertSuccess(renderFixture(params.getPath(), false, original -> new HtmlToDocxTool().renderBytes(params)));
         try (var in = Files.newInputStream(workspace.resolve("html.docx")); var doc = new XWPFDocument(in)) {
             assertThat(doc.getParagraphs().stream().map(p -> p.getText()).filter(s -> !s.isBlank()).toList())
                     .containsExactly("Heading", "before & bold", "one", "two", "after");
@@ -86,13 +101,13 @@ class DocumentToolProductionContractTest {
         WriteDocxParams source = new WriteDocxParams();
         source.setPath("edit.docx");
         source.setContent("original\nremove this\nlast");
-        assertSuccess(new WriteDocxTool().handle(source));
+        assertSuccess(writeDocx(source));
         EditDocumentTool editor = new EditDocumentTool();
         EditDocumentParams change = new EditDocumentParams();
         change.setPath("edit.docx"); change.setInstruction("prepend"); change.setOperation("prepend"); change.setNewContent("first");
-        assertSuccess(ReflectionTestUtils.invokeMethod(editor, "handle", change));
+        assertSuccess(editDocument(change));
         change.setInstruction("delete"); change.setOperation("delete"); change.setNewContent("remove this");
-        assertSuccess(ReflectionTestUtils.invokeMethod(editor, "handle", change));
+        assertSuccess(editDocument(change));
         try (var in = Files.newInputStream(workspace.resolve("edit.docx")); var doc = new XWPFDocument(in)) {
             assertThat(doc.getParagraphs().stream().map(p -> p.getText()).toList()).containsExactly("first", "original", "last");
         }
@@ -104,7 +119,7 @@ class DocumentToolProductionContractTest {
         WriteDocumentTool tool = unifiedTool();
         WriteDocumentParams params = new WriteDocumentParams();
         params.setPath("formula.docx"); params.setContent("a < b"); params.setFontFamily("Arial"); params.setFontSize(17.0);
-        assertSuccess(ReflectionTestUtils.invokeMethod(tool, "handle", params));
+        assertSuccess(renderFixture(params.getPath(), false, original -> tool.renderBytes(params)));
         try (var in = Files.newInputStream(workspace.resolve("formula.docx")); var doc = new XWPFDocument(in)) {
             var run = doc.getParagraphs().get(0).getRuns().get(0);
             assertThat(run.text()).isEqualTo("a < b");
@@ -119,7 +134,7 @@ class DocumentToolProductionContractTest {
         WriteXlsxParams params = new WriteXlsxParams();
         params.setPath("data.xlsx"); params.setHeaders("[\"id\",\"amount\",\"label\"]");
         params.setData("[[9223372036854775807,12.5,\"ok\"]]");
-        assertSuccess(new WriteXlsxTool().handle(params));
+        assertSuccess(renderFixture(params.getPath(), false, original -> new WriteXlsxTool().renderBytes(params)));
         try (var in = Files.newInputStream(workspace.resolve("data.xlsx")); var workbook = new XSSFWorkbook(in)) {
             var sheet = workbook.getSheetAt(0);
             assertThat(sheet.getRow(1).getCell(0).getStringCellValue()).isEqualTo("9223372036854775807");
@@ -134,7 +149,7 @@ class DocumentToolProductionContractTest {
         WritePptxParams params = new WritePptxParams();
         params.setPath("slides.pptx"); params.setSize("standard");
         params.setSlides("[{\"title\":\"Title\",\"content\":\"Body\",\"notes\":\"speaker note\"}]");
-        assertSuccess(new WritePptxTool().handle(params));
+        assertSuccess(renderFixture(params.getPath(), false, original -> new WritePptxTool().renderBytes(params)));
         try (var in = Files.newInputStream(workspace.resolve("slides.pptx")); var slides = new XMLSlideShow(in)) {
             assertThat(slides.getPageSize().getWidth()).isEqualTo(720);
             assertThat(slides.getPageSize().getHeight()).isEqualTo(540);
@@ -259,11 +274,11 @@ class DocumentToolProductionContractTest {
     void outputBudgetAndSerializationFailureNeverReplaceTheOriginalOrLeaveTemporaryFiles() throws Exception {
         Path target = workspace.resolve("original.txt");
         Files.writeString(target, "keep original");
-        assertThatThrownBy(() -> DocumentResourceBudget.write(target,
+        assertThatThrownBy(() -> DocumentResourceBudget.serialize(
                 out -> out.write(new byte[DocumentResourceBudget.MAX_OUTPUT_BYTES + 1])))
                 .isInstanceOf(IOException.class).hasMessageContaining("输出超过上限");
         assertThat(Files.readString(target)).isEqualTo("keep original");
-        assertThatThrownBy(() -> DocumentResourceBudget.write(target, out -> {
+        assertThatThrownBy(() -> DocumentResourceBudget.serialize(out -> {
             out.write("partial".getBytes(StandardCharsets.UTF_8)); throw new IOException("simulated serialization failure");
         })).isInstanceOf(IOException.class).hasMessageContaining("simulated serialization failure");
         assertThat(Files.readString(target)).isEqualTo("keep original");
@@ -275,10 +290,11 @@ class DocumentToolProductionContractTest {
         Path target = workspace.resolve("concurrent.txt");
         Files.writeString(target, "original");
         byte[] before = Files.readAllBytes(target);
-        assertThatThrownBy(() -> DocumentResourceBudget.writeUnchanged(target, before, out -> {
-            out.write("new serialized output".getBytes(StandardCharsets.UTF_8));
+        String result = renderFixture("concurrent.txt", true, original -> {
             Files.writeString(target, "external edit");
-        })).isInstanceOf(IOException.class).hasMessageContaining("外部修改");
+            return "new serialized output".getBytes(StandardCharsets.UTF_8);
+        });
+        assertThat(JSON.readTree(result).path("success").asBoolean()).isFalse();
         assertThat(Files.readString(target)).isEqualTo("external edit");
         try (var files = Files.list(workspace)) { assertThat(files.map(p -> p.getFileName().toString()).toList()).containsExactly("concurrent.txt"); }
     }
@@ -295,7 +311,8 @@ class DocumentToolProductionContractTest {
         Files.writeString(htmlTarget, "existing artifact");
         HtmlToDocxParams html = new HtmlToDocxParams(); html.setPath("existing.docx");
         html.setHtmlContent("<p>x</p>".repeat(DocumentResourceBudget.MAX_BLOCKS + 1));
-        assertThat(JSON.readTree(new HtmlToDocxTool().handle(html)).path("success").asBoolean()).isFalse();
+        assertThat(JSON.readTree(renderFixture(html.getPath(), false,
+                original -> new HtmlToDocxTool().renderBytes(html))).path("success").asBoolean()).isFalse();
         assertThat(Files.readString(htmlTarget)).isEqualTo("existing artifact");
     }
 
@@ -318,7 +335,7 @@ class DocumentToolProductionContractTest {
                 if ("replace".equals(operation)) { change.setFindText("missing"); change.setReplaceText("new text"); }
                 if ("delete".equals(operation)) change.setNewContent("missing");
                 if ("append".equals(operation)) { change.setFindText("missing"); change.setReplaceText("new text"); change.setNewContent("tail"); }
-                String result = ReflectionTestUtils.invokeMethod(new EditDocumentTool(), "handle", change);
+                String result = editDocument(change);
                 assertThat(JSON.readTree(result).path("success").asBoolean()).as(result).isFalse();
                 assertThat(Files.readAllBytes(target)).isEqualTo(original);
             }
@@ -332,7 +349,7 @@ class DocumentToolProductionContractTest {
         EditDocumentParams change = new EditDocumentParams();
         change.setPath("multiple.txt"); change.setInstruction("explicit transaction"); change.setOperation("append");
         change.setNewTitle("new title"); change.setFindText("target"); change.setReplaceText("VALUE"); change.setNewContent("tail");
-        assertSuccess(ReflectionTestUtils.invokeMethod(new EditDocumentTool(), "handle", change));
+        assertSuccess(editDocument(change));
         assertThat(Files.readString(workspace.resolve("multiple.txt"))).isEqualTo("new title\nbody VALUE\n\ntail");
     }
 
@@ -349,7 +366,7 @@ class DocumentToolProductionContractTest {
                 "[[{\"nested\":\"object\"}]]", "[null]", "null");
         for (String invalid : invalidData) {
             WriteXlsxParams params = new WriteXlsxParams(); params.setPath("bounded.xlsx"); params.setData(invalid);
-            String result = new WriteXlsxTool().handle(params);
+            String result = renderFixture(params.getPath(), false, original -> new WriteXlsxTool().renderBytes(params));
             assertThat(JSON.readTree(result).path("success").asBoolean()).as(result).isFalse();
             assertThat(Files.readString(target)).isEqualTo("existing workbook");
         }
@@ -367,17 +384,43 @@ class DocumentToolProductionContractTest {
                 "[{\"content\":{\"nested\":\"object\"}}]", "[{\"content\":[null]}]", "[null]", "null");
         for (String invalid : invalidSlides) {
             WritePptxParams params = new WritePptxParams(); params.setPath("bounded.pptx"); params.setSlides(invalid);
-            String result = new WritePptxTool().handle(params);
+            String result = renderFixture(params.getPath(), false, original -> new WritePptxTool().renderBytes(params));
             assertThat(JSON.readTree(result).path("success").asBoolean()).as(result).isFalse();
             assertThat(Files.readString(target)).isEqualTo("existing slides");
         }
     }
 
-    private String edit(String path, String operation, String find, String replacement, String content) {
+    private String edit(String path, String operation, String find, String replacement, String content) throws Exception {
         EditDocumentParams change = new EditDocumentParams();
         change.setPath(path); change.setInstruction(operation); change.setOperation(operation);
         change.setFindText(find); change.setReplaceText(replacement); change.setNewContent(content);
-        return ReflectionTestUtils.invokeMethod(new EditDocumentTool(), "handle", change);
+        return editDocument(change);
+    }
+
+    private String editDocument(EditDocumentParams params) throws Exception {
+        return renderFixture(params.getPath(), true, original -> new EditDocumentTool().renderBytes(params, original));
+    }
+
+    private String writeDocx(WriteDocxParams params) throws Exception {
+        return renderFixture(params.getPath(), false, original -> new WriteDocxTool().renderBytes(params));
+    }
+
+    /** Fixture publication verifies content semantics, not a native production writer. */
+    private String renderFixture(String path, boolean mustExist, PreparedDocumentEffectSupport.Renderer renderer) throws Exception {
+        ToolRegistry registry = new ToolRegistry();
+        registry.registerPreparedEffect("document-fixture", "fixture", WriteDocumentParams.class,
+                (params, context) -> PreparedDocumentEffectSupport.prepare(context, path, mustExist, renderer));
+        var pin = EffectContract.AuthorizedWorkspace.pin(LocalFileEffectObserver.currentOwnerIdentity(), workspace);
+        var observer = new LocalFileEffectObserver(owner -> pin, DocumentResourceBudget.MAX_INPUT_BYTES);
+        var context = new EffectExecutionContext(false, pin, observer, "a".repeat(64), (contract, before) -> { });
+        var prepared = registry.prepareEffect("document-fixture", "{\"path\":\"fixture\",\"content\":\"fixture\"}", context);
+        if (prepared.rejected()) {
+            String result = prepared.rejectedBeforeDispatch().legacyText();
+            registry.discardPrepared(prepared);
+            return result;
+        }
+        registry.commitPrepared(prepared);
+        return registry.executePrepared(prepared).result().legacyText();
     }
 
     private static byte[] officeZip(String documentXml) throws IOException {

@@ -17,7 +17,8 @@ class FileTargetClaimMetricsTest {
     void storeFailureIsUnknownInsteadOfHealthyZeroAndRecoveryRefreshesCounts() {
         JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:target-metrics-"
                 + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", ""));
-        try (SimpleMeterRegistry registry = new SimpleMeterRegistry()) {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        {
             FileTargetClaimMetrics metrics = new FileTargetClaimMetrics(jdbc, registry,
                     Clock.fixed(Instant.parse("2026-11-30T00:00:00Z"), ZoneOffset.UTC));
             assertThat(registry.get(FileTargetClaimMetrics.AVAILABLE).gauge().value()).isZero();

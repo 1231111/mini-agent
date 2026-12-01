@@ -100,6 +100,9 @@ final class LinuxFileObservationBackend {
     private LinuxFdApi.Metadata regularMetadata(int fd, long maxBytes) throws IOException {
         LinuxFdApi.Metadata metadata = api.stat(fd);
         if (!metadata.regularFile()) throw new LinuxFdApi.Failure("TARGET_NOT_REGULAR_FILE");
+        // A workspace path claim cannot isolate aliases of one physical file.
+        // Do not publish authoritative evidence for linked or unlinked objects.
+        if (metadata.linkCount() != 1) throw new LinuxFdApi.Failure("TARGET_LINK_COUNT_UNSAFE");
         if (metadata.size() < 0 || metadata.size() > maxBytes)
             throw new LinuxFdApi.Failure("TARGET_EXCEEDS_OBSERVATION_LIMIT");
         return metadata;

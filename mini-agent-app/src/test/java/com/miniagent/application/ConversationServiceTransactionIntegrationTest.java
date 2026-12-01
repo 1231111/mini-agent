@@ -102,6 +102,8 @@ class ConversationServiceTransactionIntegrationTest {
     }
 
     private static void seed(JdbcTemplate jdbc) {
+        jdbc.update("INSERT INTO tenants(id,slug,name,enabled,daily_token_limit,daily_user_token_limit,created_at,updated_at)"
+                + " VALUES(3,'test-tenant','Test tenant',TRUE,0,0,CURRENT_TIMESTAMP(6),CURRENT_TIMESTAMP(6))");
         jdbc.execute("CREATE TABLE memory_subject_erasure(tenant_id VARCHAR(64),user_id BIGINT,subject_hash VARCHAR(64),"
                 + "status VARCHAR(32),updated_at DATETIME(6),next_attempt_at DATETIME(6),attempts INT,"
                 + "PRIMARY KEY(tenant_id,user_id))");

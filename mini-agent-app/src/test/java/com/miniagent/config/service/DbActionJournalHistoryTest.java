@@ -302,6 +302,66 @@ class DbActionJournalHistoryTest {
     }
 
     @Test
+    void twoJournalsConcurrentlyAdmitOnlyOneWriteToTheSameTarget() throws Exception {
+        DbActionJournal other = newJournal(dataRoot.resolve("competing-journal"));
+        other.initialize();
+        String target = digest("concurrent-shared-target");
+        ActionJournalKey opA = key("concurrent-target-a"), effA = key("concurrent-target-effect-a");
+        ActionJournalKey opB = new ActionJournalKey("another-session", "another-execution", "edit", "another-key");
+        ActionJournalKey effB = new ActionJournalKey("another-session", "another-execution", "effect", "effect-key");
+        var a = journal.claim(opA, "write_file", digest("concurrent-a"), false);
+        var ae = journal.claimEffect(effA, "write_file", digest("concurrent-effect-a"));
+        var b = other.claim(opB, "edit_file", digest("concurrent-b"), false);
+        var be = other.claimEffect(effB, "edit_file", digest("concurrent-effect-b"));
+        var firstPre = evidenceForTarget(opA, a.entry().attempt(), effA, ae.entry().attempt(), null,
+                EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, target);
+        var secondPre = evidenceForTarget(opB, b.entry().attempt(), effB, be.entry().attempt(), null,
+                EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, target);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> admitTargetWhenReleased(journal, firstPre, ready, start));
+            var second = workers.submit(() -> admitTargetWhenReleased(other, secondPre, ready, start));
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_file_target_claim WHERE target_digest=?",
+                Integer.class, target)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_action_effect_observation", Integer.class)).isOne();
+    }
+
+    private static boolean admitTargetWhenReleased(DbActionJournal instance, ActionEffectEvidence pre,
+                                                    CountDownLatch ready, CountDownLatch start) throws Exception {
+        ready.countDown();
+        if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("target test start timed out");
+        try { instance.recordEffectPre(pre); return true; }
+        catch (IllegalStateException rejected) {
+            assertThat(rejected).hasMessage("ACTION_JOURNAL_FILE_TARGET_BUSY");
+            return false;
+        }
+    }
+
+    @Test
+    void rejectedMissingTargetCommitsTheGlobalBarrierBeforeReturning() {
+        ActionJournalKey operation = key("missing-target"), effect = key("missing-target-effect");
+        var op = journal.claim(operation, "write_file", digest("missing-target-op"), false);
+        var eff = journal.claimEffect(effect, "write_file", digest("missing-target-effect"));
+        assertThatThrownBy(() -> journal.recordEffectPre(evidenceForTarget(operation, op.entry().attempt(), effect,
+                eff.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, "")))
+                .hasMessage("ACTION_JOURNAL_FILE_TARGET_GLOBAL_QUARANTINE");
+        assertThat(jdbc.queryForObject("SELECT quarantined FROM agent_file_target_claim_guard WHERE guard_id=1",
+                Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_file_target_claim WHERE target_digest=?",
+                Integer.class, V58__FileTargetClaims.GLOBAL_QUARANTINE_TARGET)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_action_effect_observation", Integer.class)).isZero();
+        assertThatThrownBy(() -> journal.recordEffectPre(evidenceForTarget(operation, op.entry().attempt(), effect,
+                eff.entry().attempt(), null, EffectObserver.Outcome.INDETERMINATE, "PREPARED", false, digest("valid-target"))))
+                .hasMessage("ACTION_JOURNAL_FILE_TARGET_GLOBAL_QUARANTINE");
+    }
+
+    @Test
     void malformedLegacyTargetIdentityInstallsGlobalQuarantineSentinel() throws Exception {
         ActionJournalKey operation = key("target-malformed-legacy-operation"), effect = key("target-malformed-legacy-effect");
         var operationClaim = journal.claim(operation, "write_file", digest("malformed-op"), false);

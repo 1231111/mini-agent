@@ -14,6 +14,7 @@ const files = [...regressions,
     path.join(repository, 'mini-agent-desktop/test/window-bounds.test.cjs'),
     path.join(repository, 'scripts/flyway-migration-set.test.mjs'),
     path.join(repository, 'scripts/agent-eval/quality-gate.test.mjs'),
+    path.join(repository, 'scripts/agent-eval/miniagent-adapter.test.mjs'),
     path.join(repository, 'scripts/release/release-gate.test.mjs')];
 for (const file of files) {
     if (!fs.statSync(file).isFile()) { console.error('MISSING_REQUIRED_REGRESSION'); process.exit(2); }

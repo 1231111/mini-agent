@@ -55,7 +55,6 @@ public final class LocalProcessSandboxProvider implements SandboxProvider {
     private static final int MAX_OUTPUT_BYTES = 64 * 1024;
     private static final int MAX_REQUEST_BYTES = 32 * 1024;
     private static final int MAX_OPERATION_ID_LENGTH = 128;
-    private static final int MAX_REJECTION_CODE_LENGTH = 128;
     private static final Duration PROCESS_GRACE = Duration.ofMillis(250);
 
     private final SandboxProviderDescriptor descriptor;
@@ -121,11 +120,11 @@ public final class LocalProcessSandboxProvider implements SandboxProvider {
                     || !request.requestDigest().equals(response.path("requestDigest").asText("")))
                 return unknownSubmission();
             String disposition = response.path("disposition").asText(response.path("status").asText(""));
-            if ("REJECTED_BEFORE_DISPATCH".equals(disposition) || "REJECTED".equals(disposition)) {
-                String code = boundedIdentifier(response.path("rejectionCode").asText(
-                        response.path("code").asText("HELPER_REJECTED")), MAX_REJECTION_CODE_LENGTH);
-                return rejected(code);
-            }
+            // A plain helper response arrives after the control process has
+            // started and is not signed dispatch evidence. It cannot authorize
+            // a safe retry, even when it claims to have rejected the request.
+            if ("REJECTED_BEFORE_DISPATCH".equals(disposition) || "REJECTED".equals(disposition))
+                return unknownSubmission();
             if (!"ACCEPTED".equals(disposition)) return unknownSubmission();
             String operationId = boundedIdentifier(response.path("operationId").asText(""), MAX_OPERATION_ID_LENGTH);
             if (operationId == null || !request.requestDigest().equals(response.path("requestDigest").asText("")))

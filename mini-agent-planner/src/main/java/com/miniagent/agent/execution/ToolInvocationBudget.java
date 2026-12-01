@@ -10,7 +10,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Per-invocation handler deadline. Approval, pause checkpoints and lock waits are separate. */
+/** Per-invocation preparation and handler deadline. Approval and resource-lock waits are separate. */
 public final class ToolInvocationBudget {
     private static final ScheduledThreadPoolExecutor DEADLINES = deadlines();
     private final long timeoutSeconds;
@@ -26,7 +26,7 @@ public final class ToolInvocationBudget {
 
     public long timeoutSeconds() { return timeoutSeconds; }
 
-    /** Called on the executing thread only once, immediately before the handler. */
+    /** Called once on the executing thread after admission and locking, before any preparation. */
     public synchronized void start() {
         if (active || deadline != null) throw new IllegalStateException("Tool invocation budget already started");
         handler = Thread.currentThread();
@@ -41,16 +41,30 @@ public final class ToolInvocationBudget {
     }
 
     public synchronized void finish() {
+        expired();
         active = false;
         handler = null;
         if (deadline != null) deadline.cancel(false);
     }
 
-    public synchronized boolean expired() { return expired; }
+    public synchronized boolean expired() {
+        if (active && !expired && operationDeadline != null) {
+            try { operationDeadline.timeoutMillis(0); }
+            catch (ToolExecutionDeadline.Expired elapsed) { expire(); }
+        }
+        return expired;
+    }
 
     /** The loop and journal must report the same contract when this deadline fires. */
     public ToolResult timeoutResult(ToolDescriptor descriptor) {
         return timeoutResult(descriptor, timeoutSeconds);
+    }
+
+    /** Only the pipeline's fenced pre-dispatch boundary may assert this. */
+    public ToolResult timeoutResult(ToolDescriptor descriptor, boolean handlerStarted) {
+        return handlerStarted ? timeoutResult(descriptor)
+                : ToolResult.failure(ToolErrorCode.TIMEOUT,
+                        "工具准备超时（" + timeoutSeconds + "s），未派发执行", true);
     }
 
     public static ToolResult timeoutResult(ToolDescriptor descriptor, long timeoutSeconds) {

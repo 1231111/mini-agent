@@ -217,10 +217,10 @@ export async function createFixtureProvider({ planner = false, model = 'fixture-
 export async function runBackendSmoke(options = {}) {
     const output = path.resolve(options.output ?? path.join(repository, '.verify', '_autonomous-backend-smoke'));
     fs.mkdirSync(output, { recursive: true });
-    const directory = fs.mkdtempSync(path.join(output, 'retired-'));
+    const directory = fs.mkdtempSync(path.join(output, 'vm-unavailable-'));
     fs.writeFileSync(path.join(directory, '.gitignore'), '*\n');
-    const report = { schemaVersion: 1, mode: 'retired-backend', status: 'NOT_RUN', releaseEligible: false,
-        realModelRequests: 0, checks: [], errors: ['DOCKER_SANDBOX_RETIRED'],
+    const report = { schemaVersion: 1, mode: 'local-vm-unavailable', status: 'NOT_RUN', releaseEligible: false,
+        realModelRequests: 0, checks: [], errors: ['LOCAL_VM_BACKEND_UNAVAILABLE'],
         provenance: { git: gitProvenance(repository), smokeSha256: digest(fs.readFileSync(fileURLToPath(import.meta.url))) } };
     report.completedAt = new Date().toISOString();
     const reportPath = path.join(directory, 'report.json');
@@ -230,7 +230,7 @@ export async function runBackendSmoke(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const { report, reportPath } = await runBackendSmoke(parseBackendSmokeArguments(process.argv.slice(2)));
-        console.log(`AUTONOMOUS_BACKEND_SMOKE ${report.status} checks=${report.checks.length} mode=retired releaseEligible=false`);
+        console.log(`AUTONOMOUS_BACKEND_SMOKE ${report.status} checks=${report.checks.length} mode=local-vm-unavailable releaseEligible=false`);
         console.log(`REPORT=${reportPath}`); process.exitCode = report.status === 'NOT_RUN' ? 2 : report.status === 'PASS' ? 0 : 1;
     } catch (error) { console.error(/^[A-Z0-9_]+$/.test(error?.message) ? error.message : 'BACKEND_SMOKE_PREFLIGHT_FAILED'); process.exitCode = 2; }
 }

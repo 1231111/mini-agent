@@ -6,13 +6,160 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { captureFileSnapshot, createPrivateSnapshotDirectory } from './release-file-snapshot.mjs';
 
 const verifier = fileURLToPath(new URL('./verify-release.mjs', import.meta.url));
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const DAY = 86400000;
 
+function withSnapshotFile(t, name = 'release.bin', bytes = 'signed release bytes') {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-release-snapshot-test-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  return { root, file, bytes: Buffer.from(bytes) };
+}
+
+test('snapshot digest and captured bytes remain the same after the candidate path changes', t => {
+  const source = withSnapshotFile(t), snapshot = captureFileSnapshot(source.file,
+    { maximumBytes: 1024, errorCode: 'RELEASE_FILE_INVALID' });
+  try {
+    fs.writeFileSync(source.file, 'replacement after freeze');
+    assert.deepEqual(snapshot.bytes, source.bytes);
+    assert.equal(snapshot.sha256, hash(source.bytes));
+    assert.throws(() => snapshot.verifyCurrent(), /RELEASE_FILE_INVALID/);
+  } finally { snapshot.close(); }
+});
+
+test('large-file hashes bind the private frozen copy of the exact captured stream', t => {
+  const source = withSnapshotFile(t), directory = createPrivateSnapshotDirectory();
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const snapshot = captureFileSnapshot(source.file, { maximumBytes: 1024,
+    errorCode: 'RELEASE_FILE_INVALID', snapshotDirectory: directory, keepBytes: false });
+  try {
+    fs.writeFileSync(source.file, 'different candidate bytes');
+    assert.equal(snapshot.bytes, undefined);
+    assert.deepEqual(fs.readFileSync(snapshot.snapshotPath), source.bytes);
+    assert.equal(hash(fs.readFileSync(snapshot.snapshotPath)), snapshot.sha256);
+  } finally { snapshot.close(); }
+});
+
+test('path exchange after inspection is rejected before candidate bytes can be trusted', t => {
+  const source = withSnapshotFile(t);
+  assert.throws(() => captureFileSnapshot(source.file, { maximumBytes: 1024,
+    errorCode: 'RELEASE_FILE_INVALID', onCheckpoint(phase) {
+      if (phase !== 'before-open') return;
+      fs.renameSync(source.file, source.file + '.original');
+      fs.writeFileSync(source.file, 'replacement raced with open');
+    } }), /RELEASE_FILE_INVALID/);
+});
+
+test('POSIX FIFO substitution is rejected without blocking on open', { skip: process.platform === 'win32' }, t => {
+  const source = withSnapshotFile(t);
+  const helperUrl = new URL('./release-file-snapshot.mjs', import.meta.url).href;
+  const script = `
+    import fs from 'node:fs';
+    import { execFileSync } from 'node:child_process';
+    import { captureFileSnapshot } from ${JSON.stringify(helperUrl)};
+    const filename = ${JSON.stringify(source.file)};
+    try {
+      captureFileSnapshot(filename, { maximumBytes: 1024, errorCode: 'RELEASE_FILE_INVALID',
+        onCheckpoint(phase) {
+          if (phase !== 'before-open') return;
+          fs.unlinkSync(filename);
+          execFileSync('mkfifo', [filename], { timeout: 2000 });
+        } });
+      process.exitCode = 1;
+    } catch (error) {
+      process.exitCode = error.message === 'RELEASE_FILE_INVALID' ? 0 : 2;
+    }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script],
+    { timeout: 5000, encoding: 'utf8' });
+  assert.equal(result.error, undefined, 'FIFO open must not block');
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('replacement of a parent directory after inspection is rejected', t => {
+  const source = withSnapshotFile(t, path.join('parent', 'release.bin'));
+  const parent = path.dirname(source.file);
+  assert.throws(() => captureFileSnapshot(source.file, { maximumBytes: 1024,
+    errorCode: 'RELEASE_FILE_INVALID', onCheckpoint(phase) {
+      if (phase !== 'before-open') return;
+      fs.renameSync(parent, parent + '.original');
+      fs.mkdirSync(parent);
+      fs.writeFileSync(source.file, 'replacement parent bytes');
+    } }), /RELEASE_FILE_INVALID/);
+});
+
+test('parent directory replacement after the file handle is opened is rejected', t => {
+  const source = withSnapshotFile(t, path.join('parent', 'release.bin'));
+  const parent = path.dirname(source.file);
+  let exchanged = false, denied = false, snapshot;
+  try {
+    snapshot = captureFileSnapshot(source.file, { maximumBytes: 1024,
+      errorCode: 'RELEASE_FILE_INVALID', onCheckpoint(phase) {
+        if (phase !== 'after-open') return;
+        try { fs.renameSync(parent, parent + '.original'); }
+        catch (error) {
+          assert.ok(process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code));
+          denied = true; return;
+        }
+        fs.mkdirSync(parent);
+        fs.writeFileSync(source.file, 'replacement parent after open');
+        exchanged = true;
+      } });
+    assert.equal(denied, true, 'a replacement that succeeds must never yield a snapshot');
+    assert.deepEqual(snapshot.bytes, source.bytes);
+  } catch (error) {
+    assert.match(error.message, /RELEASE_FILE_INVALID/);
+    assert.equal(exchanged, true);
+  } finally { snapshot?.close(); }
+});
+
+test('in-place file mutation during capture is rejected by descriptor version checks', t => {
+  const source = withSnapshotFile(t, 'release.bin', 'initial bytes');
+  let changed = false, denied = false;
+  assert.throws(() => captureFileSnapshot(source.file, { maximumBytes: 1024,
+    errorCode: 'RELEASE_FILE_INVALID', onCheckpoint(phase) {
+      if (phase === 'after-chunk' && !changed && !denied) {
+        try { fs.writeFileSync(source.file, 'mutated bytes'); changed = true; }
+        catch (error) {
+          assert.ok(process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code));
+          denied = true;
+        }
+      }
+    } }), /RELEASE_FILE_INVALID/);
+  assert.equal(changed || denied, true);
+});
+
+test('symbolic links and Windows directory junctions are rejected', t => {
+  const source = withSnapshotFile(t);
+  const alias = path.join(source.root, 'alias');
+  let linkCreated = true;
+  try { fs.symlinkSync(source.file, alias, 'file'); } catch { linkCreated = false; }
+  if (linkCreated) assert.throws(() => captureFileSnapshot(alias,
+    { maximumBytes: 1024, errorCode: 'RELEASE_FILE_INVALID' }), /RELEASE_FILE_INVALID/);
+
+  const linkDir = path.join(source.root, 'linked-parent');
+  let junctionCreated = true;
+  try { fs.symlinkSync(source.root, linkDir, process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch { junctionCreated = false; }
+  if (!junctionCreated) return t.skip('host does not allow creating a symlink/junction fixture');
+  assert.throws(() => captureFileSnapshot(path.join(linkDir, path.basename(source.file)),
+    { maximumBytes: 1024, errorCode: 'RELEASE_FILE_INVALID' }), /RELEASE_FILE_INVALID/);
+});
+
+test('hard-linked release files are rejected', t => {
+  const source = withSnapshotFile(t), alias = path.join(source.root, 'second-link');
+  try { fs.linkSync(source.file, alias); } catch { return t.skip('host filesystem does not allow hard links'); }
+  assert.throws(() => captureFileSnapshot(source.file,
+    { maximumBytes: 1024, errorCode: 'RELEASE_FILE_INVALID' }), /RELEASE_FILE_INVALID/);
+});
+
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-release-test-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-release-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const release = path.join(root, 'release');
   fs.mkdirSync(path.join(release, 'reports'), { recursive: true });
@@ -216,6 +363,11 @@ test('signed paths cannot escape manifest directory', t => {
 });
 test('duplicate file entries are rejected', t => {
   const f = fixture(t); f.manifest.files.push({ ...f.manifest.files[0] }); f.signOnly(); fails(f, 'RELEASE_FILE_DUPLICATE');
+});
+test('manifests with too many release file handles are rejected before capture', t => {
+  const f = fixture(t); f.manifest.files = Array.from({ length: 257 }, (_, index) => ({
+    path: 'file-' + index + '.bin', sha256: 'a'.repeat(64), bytes: 0 }));
+  f.signOnly(); fails(f, 'RELEASE_MANIFEST_INVALID');
 });
 test('both scan kinds must be covered exactly once', t => {
   const f = fixture(t); f.manifest.scanReports[1] = { ...f.manifest.scanReports[0] };

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { businessValidators, hasValidator } from './quality-gate.mjs';
+import { businessValidators, hasValidator, summarizeLoopResults } from './quality-gate.mjs';
 import { verify, createPublicKey } from 'node:crypto';
 
 function canonical(value) {
@@ -16,12 +16,30 @@ export function attestationPayload(report) {
 }
 
 /** Read-only verification. Never retries cases or contacts an agent/model. */
-export function verifyReport(report, { requireLive = false, commit, manifestSha256,
+export function verifyReport(report, { requireLive = false, requireClosedLoop = false, commit, manifestSha256,
     adapterSha256, targetSha256, trustedPublicKey } = {}) {
     if (report?.schemaVersion !== 1 || !Number.isSafeInteger(report.expected) || report.expected < 1
         || report.completed !== report.expected || !Array.isArray(report.errors) || report.errors.length
         || !Array.isArray(report.results) || report.results.length !== report.expected
         || new Set(report.results.map(r => r.id)).size !== report.expected) return false;
+    if (!report.loopSummary || JSON.stringify(report.loopSummary) !== JSON.stringify(summarizeLoopResults(report.results))
+        || report.closedLoopPass !== report.loopSummary.closedLoopPass) return false;
+    if (requireClosedLoop && report.closedLoopPass !== true) return false;
+    for (const result of report.results) {
+        const loop = result.loop;
+        if (!loop) continue;
+        const uiVerified = result.checks?.some(check => check.type === 'ui-artifact' && check.pass === true) === true;
+        const recovered = loop.traceObserved === true && loop.failureEvents > 0 && loop.recoveryEvents > 0
+            && loop.continuedAfterFailure === true && loop.continuedAfterRecovery === true && loop.completed === true;
+        if (typeof loop.traceObserved !== 'boolean' || typeof loop.completed !== 'boolean'
+            || typeof loop.continuedAfterFailure !== 'boolean' || typeof loop.continuedAfterRecovery !== 'boolean'
+            || loop.uiVerified !== uiVerified || loop.recovered !== recovered
+            || loop.verifiedAfterRecovery !== (recovered && uiVerified)
+            || !['stepCount', 'toolCalls', 'failureEvents', 'recoveryEvents', 'replanEvents'].every(key =>
+                Number.isSafeInteger(loop[key]) && loop[key] >= 0 && loop[key] <= 100000)
+            || (loop.traceObserved ? loop.traceFailure !== null || loop.stepCount === 0
+                : typeof loop.traceFailure !== 'string' || !/^[A-Z][A-Z0-9_]{2,80}$/.test(loop.traceFailure))) return false;
+    }
     if (!report.provenance?.git?.commit || typeof report.provenance.git.dirty !== 'boolean'
         || !/^[a-f0-9]{64}$/.test(report.provenance.modelIdentitySha256)
         || !/^[a-f0-9]{64}$/.test(report.manifestSha256)) return false;
@@ -55,6 +73,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         while (args.length) {
             const flag = args.shift();
             if (flag === '--require-live') options.requireLive = true;
+            else if (flag === '--require-closed-loop') options.requireClosedLoop = true;
             else if (flag === '--commit' && args.length) options.commit = args.shift();
             else if (flag === '--manifest-sha256' && args.length) options.manifestSha256 = args.shift();
             else if (flag === '--adapter-sha256' && args.length) options.adapterSha256 = args.shift();

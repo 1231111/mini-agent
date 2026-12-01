@@ -52,7 +52,7 @@ public final class ToolExecutionDeadline {
     }
 
     public static final class Expired extends RuntimeException {
-        public Expired() { super("工具执行预算已耗尽，未启动新的浏览器观察"); }
+        public Expired() { super("工具执行预算已耗尽，已停止新的操作"); }
     }
 
     @FunctionalInterface

@@ -384,6 +384,10 @@ agent:
     terminal-retention-days: 3650
     purge-cron: "0 20 3 * * *"
   tools:
+    local-vm:
+      # Requires host-pinned helper/evidence/trust files and durable state;
+      # enabling registration does not bypass production readiness.
+      enabled: ${MINI_AGENT_LOCAL_VM_ENABLED:false}
     # Shared servers isolate files by authenticated owner. Desktop explicitly opts into host access.
     local-filesystem-access: false
     # 默认执行策略，三档：block=禁止 / ask=需会话批准 / allow=免批。

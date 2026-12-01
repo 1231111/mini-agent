@@ -9,6 +9,7 @@ import com.miniagent.agent.web.MultimodalMedia;
 import com.miniagent.config.entity.FileUpload;
 import com.miniagent.config.repository.FileUploadRepository;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.common.io.AtomicFiles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
@@ -20,17 +21,22 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.Objects;
 import java.util.Locale;
 import java.util.regex.Pattern;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 
 @Service
 public class FileStorageService {
@@ -96,28 +102,70 @@ public class FileStorageService {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("file content required");
         }
-        long size = file.getSize();
-        if (size > maxUploadSizeBytes) {
+        if (userId == null || userId <= 0) {
+            throw new IllegalArgumentException("userId required");
+        }
+        long reportedSize = file.getSize();
+        if (reportedSize < 0 || reportedSize > maxUploadSizeBytes) {
             throw new IllegalArgumentException("file exceeds configured size limit");
         }
+        Path staging = null;
+        StagedSnapshot stagedSnapshot = null;
+        BasicFileAttributes initialStagingIdentity = null;
+        DirectorySnapshot ownerSnapshot = null;
         try {
+            Path ownerDir = ensureOwnerDirectory(userId);
+            ownerSnapshot = directorySnapshot(ownerDir);
+            staging = Files.createTempFile(ownerDir, ".upload-staging-", ".tmp");
+            initialStagingIdentity = Files.readAttributes(staging, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            long actualSize;
+            MessageDigest inputDigest = sha256();
+            try (InputStream in = new java.security.DigestInputStream(file.getInputStream(), inputDigest);
+                    var out = Files.newOutputStream(staging,
+                    StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                actualSize = copyBounded(in, out, maxUploadSizeBytes);
+            }
+            if (actualSize <= 0 || actualSize > maxUploadSizeBytes)
+                throw new IllegalArgumentException("file exceeds configured size limit");
+            stagedSnapshot = snapshotStaged(staging, actualSize);
+            if (!stagedSnapshot.sha256().equals(HexFormat.of().formatHex(inputDigest.digest())))
+                throw new IOException("staged upload differs from the bounded input stream");
             UploadContentInspector.Inspection inspection;
-            try (InputStream probe = file.getInputStream()) {
+            try (InputStream probe = Files.newInputStream(staging, LinkOption.NOFOLLOW_LINKS)) {
                 inspection = UploadContentInspector.inspect(originalFilename, mimeType, readHead(probe));
             }
             requireAccepted(inspection);
-            scanIfRequired(file.getInputStream());
-            Path filePath = prepareStoredPath(userId, originalFilename);
-            try (InputStream in = file.getInputStream()) {
-                Files.copy(in, filePath, StandardCopyOption.REPLACE_EXISTING);
+            scanIfRequired(new BoundedScanInput(Files.newInputStream(staging, LinkOption.NOFOLLOW_LINKS), actualSize));
+            verifyStaging(staging, stagedSnapshot);
+            requireDirectorySnapshot(ownerDir, ownerSnapshot);
+            Path filePath = allocateStoredPath(ownerDir, originalFilename);
+            publishStaged(staging, filePath, stagedSnapshot, ownerSnapshot);
+            try {
+                return persistUpload(userId, sessionId, originalFilename, mimeType,
+                        filePath, actualSize);
+            } catch (RuntimeException metadataFailure) {
+                throw new IllegalStateException("OUTCOME_UNKNOWN: upload bytes were published but metadata persistence failed; reconcile before retrying",
+                        metadataFailure);
             }
-            return persistUpload(userId, sessionId, originalFilename, mimeType,
-                    filePath, size);
+        } catch (AtomicFiles.PublicationOutcomeUnknownException unknown) {
+            throw new IllegalStateException(unknown.getMessage(), unknown);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
             log.error("Failed to save file for user {}", userId, e);
             throw new RuntimeException("File save failed: " + e.getMessage(), e);
+        } finally {
+            if (staging != null) {
+                try {
+                    if (ownerSnapshot != null) requireDirectorySnapshot(staging.getParent(), ownerSnapshot);
+                    BasicFileAttributes actual = Files.readAttributes(staging, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (initialStagingIdentity != null && sameIdentity(initialStagingIdentity, actual))
+                        Files.deleteIfExists(staging);
+                    else log.warn("上传临时文件身份变化，保留以供核验: {}", staging);
+                } catch (IOException cleanup) {
+                    log.warn("上传临时文件清理失败，结果需核验: {}", staging, cleanup);
+                }
+            }
         }
     }
 
@@ -134,7 +182,8 @@ public class FileStorageService {
             if (data.length > maxUploadSizeBytes) {
                 throw new IllegalArgumentException("file exceeds configured size limit");
             }
-            boolean withinExtractionLimit = data.length <= maxExtractBytes;
+            data = toUtf8IfText(data, originalFilename, mimeType);
+            if (data.length > maxUploadSizeBytes) throw new IllegalArgumentException("file exceeds configured size limit");
             UploadContentInspector.Inspection inspection = UploadContentInspector.inspect(
                     originalFilename, mimeType, data);
             requireAccepted(inspection);
@@ -142,47 +191,17 @@ public class FileStorageService {
             if (baseDir == null) {
                 throw new IllegalStateException("file storage is not initialized");
             }
-            Path userDir = baseDir.resolve(String.valueOf(userId));
-            userDir = userDir.toAbsolutePath().normalize();
-            Path storageRoot = baseDir.toAbsolutePath().normalize();
-            if (!userDir.startsWith(storageRoot)) {
-                throw new IllegalArgumentException("invalid user storage path");
+            Path userDir = ensureOwnerDirectory(userId);
+            Path filePath = allocateStoredPath(userDir, originalFilename);
+            publishBytes(filePath, data);
+            try {
+                return persistUpload(userId, sessionId, originalFilename, mimeType, filePath, data.length);
+            } catch (RuntimeException metadataFailure) {
+                throw new IllegalStateException("OUTCOME_UNKNOWN: upload bytes were published but metadata persistence failed; reconcile before retrying",
+                        metadataFailure);
             }
-            Files.createDirectories(userDir);
-
-            String ext = safeExtension(originalFilename);
-            String storedFilename = UUID.randomUUID().toString().substring(0, 8)
-                    + "_" + System.currentTimeMillis() + ext;
-
-            // 文本类只做编码归一到 UTF-8，保留原扩展名（不再强行改成 .txt）
-            if (isTextFile(originalFilename, mimeType)) {
-                data = toUtf8(data);
-            }
-
-            Path filePath = userDir.resolve(storedFilename);
-            Files.write(filePath, data);
-
-            FileUpload fileUpload = new FileUpload();
-            fileUpload.setUserId(userId);
-            fileUpload.setOriginalFilename(originalFilename);
-            fileUpload.setStoredFilename(storedFilename);
-            fileUpload.setMimeType(mimeType);
-            fileUpload.setFileSize((long) data.length);
-            fileUpload.setFilePath(filePath.toAbsolutePath().toString());
-            fileUpload.setSessionId(sessionId);
-
-            // 上传即提取：Office/PDF/大文本写侧车；音视频走原生多模态，跳过抽文本
-            if (!MultimodalMedia.isNativeMedia(originalFilename, mimeType) && withinExtractionLimit) {
-                try {
-                    String sidecar = uploadedDocumentService.extractAndWriteSidecar(
-                            userId, filePath, originalFilename, mimeType);
-                    fileUpload.setExtractedTextPath(sidecar);
-                } catch (Exception e) {
-                    log.warn("上传后文本提取失败（文件已保存）: {}", originalFilename, e);
-                }
-            }
-
-            return fileUploadRepository.save(fileUpload);
+        } catch (AtomicFiles.PublicationOutcomeUnknownException unknown) {
+            throw new IllegalStateException(unknown.getMessage(), unknown);
         } catch (RuntimeException e) {
             throw e;
         } catch (Exception e) {
@@ -191,23 +210,180 @@ public class FileStorageService {
         }
     }
 
-    private Path prepareStoredPath(Long userId, String originalFilename) throws IOException {
-        if (userId == null || userId <= 0) {
-            throw new IllegalArgumentException("userId required");
-        }
-        if (baseDir == null) {
-            throw new IllegalStateException("file storage is not initialized");
-        }
-        Path userDir = baseDir.resolve(String.valueOf(userId)).toAbsolutePath().normalize();
-        Path storageRoot = baseDir.toAbsolutePath().normalize();
-        if (!userDir.startsWith(storageRoot)) {
-            throw new IllegalArgumentException("invalid user storage path");
-        }
-        Files.createDirectories(userDir);
-        String storedFilename = UUID.randomUUID().toString().substring(0, 8)
-                + "_" + System.currentTimeMillis() + safeExtension(originalFilename);
-        return userDir.resolve(storedFilename);
+    private Path ensureOwnerDirectory(Long userId) throws IOException {
+        if (userId == null || userId <= 0) throw new IllegalArgumentException("userId required");
+        if (baseDir == null) throw new IllegalStateException("file storage is not initialized");
+        Path root = baseDir.toAbsolutePath().normalize();
+        DirectorySnapshot rootSnapshot = directorySnapshot(root);
+        Path owner = root.resolve(Long.toString(userId)).normalize();
+        if (!owner.getParent().equals(root)) throw new IOException("invalid owner path");
+        try { Files.createDirectory(owner); }
+        catch (java.nio.file.FileAlreadyExistsException exists) { /* validate below */ }
+        requireDirectorySnapshot(root, rootSnapshot);
+        directorySnapshot(owner);
+        return owner;
     }
+
+    /** Package-private name hook permits deterministic collision tests without changing production randomness. */
+    String storedFilename(String originalFilename) { return UUID.randomUUID() + safeExtension(originalFilename); }
+
+    private Path allocateStoredPath(Path owner, String originalFilename) throws IOException {
+        directorySnapshot(owner);
+        Path target = owner.resolve(storedFilename(originalFilename)).normalize();
+        if (!target.getParent().equals(owner)) throw new IOException("invalid upload filename");
+        return target;
+    }
+
+    private void publishBytes(Path target, byte[] bytes) throws IOException {
+        final byte[] frozen = bytes.clone();
+        DirectorySnapshot parent = directorySnapshot(target.getParent());
+        AtomicFiles.writeNewExistingParent(target, out -> {
+            requireDirectorySnapshot(target.getParent(), parent);
+            out.write(frozen);
+            requireDirectorySnapshot(target.getParent(), parent);
+        });
+        verifyPublishedSize(target, frozen.length);
+    }
+
+    private void publishStaged(Path staging, Path target, StagedSnapshot expected,
+                               DirectorySnapshot parent) throws IOException {
+        AtomicFiles.writeNewExistingParent(target, out -> {
+            requireDirectorySnapshot(target.getParent(), parent);
+            verifyStaging(staging, expected);
+            MessageDigest digest = sha256();
+            try (InputStream in = Files.newInputStream(staging, LinkOption.NOFOLLOW_LINKS)) {
+                long count = copyBounded(new java.security.DigestInputStream(in, digest), out, maxUploadSizeBytes);
+                if (count != expected.attributes().size()
+                        || !HexFormat.of().formatHex(digest.digest()).equals(expected.sha256()))
+                    throw new IOException("staged upload changed during publication");
+            }
+            requireDirectorySnapshot(target.getParent(), parent);
+            if (!sameVersion(expected.attributes(), Files.readAttributes(staging, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS))) throw new IOException("staged upload identity changed");
+        });
+        verifyPublishedSize(target, expected.attributes().size());
+    }
+
+    private static void verifyPublishedSize(Path target, long expectedSize) throws IOException {
+        try {
+            if (Files.size(target) != expectedSize) throw new IOException("published size differs");
+        } catch (IOException | RuntimeException unconfirmed) {
+            throw new IOException("OUTCOME_UNKNOWN: upload publication could not be verified; reconcile before retrying", unconfirmed);
+        }
+    }
+
+    private static long copyBounded(InputStream input, OutputStream output, long limit) throws IOException {
+        if (limit <= 0) throw new IOException("upload limit must be positive");
+        byte[] buffer = new byte[8192];
+        long count = 0;
+        while (true) {
+            int n = input.read(buffer, 0, (int) Math.min(buffer.length, limit - count + 1));
+            if (n < 0) return count;
+            if (n == 0) continue;
+            count += n;
+            if (count > limit) throw new IOException("file exceeds configured size limit");
+            output.write(buffer, 0, n);
+        }
+    }
+
+    /** The scanner cannot consume a growing staged file past the frozen input size. */
+    private static final class BoundedScanInput extends java.io.FilterInputStream {
+        private long remaining;
+        BoundedScanInput(InputStream input, long size) { super(input); remaining = size; }
+        @Override public int read() throws IOException {
+            int value = in.read();
+            if (value < 0) return -1;
+            if (remaining == 0) throw new IOException("staged upload grew during malware scan");
+            remaining--;
+            return value;
+        }
+        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+            java.util.Objects.checkFromIndexSize(offset, length, bytes.length);
+            if (length == 0) return 0;
+            int count = in.read(bytes, offset, (int) Math.min(length, remaining + 1));
+            if (count < 0) return -1;
+            if (count > remaining) throw new IOException("staged upload grew during malware scan");
+            remaining -= count;
+            return count;
+        }
+        @Override public long skip(long count) throws IOException {
+            if (count <= 0) return 0;
+            byte[] scratch = new byte[(int) Math.min(8192, count)];
+            long skipped = 0;
+            while (skipped < count) {
+                int read = read(scratch, 0, (int) Math.min(scratch.length, count - skipped));
+                if (read < 0) break;
+                skipped += read;
+            }
+            return skipped;
+        }
+        @Override public int available() throws IOException { return (int) Math.min(in.available(), remaining); }
+        @Override public boolean markSupported() { return false; }
+        @Override public void mark(int readLimit) { }
+        @Override public void reset() throws IOException { throw new IOException("scan stream is forward only"); }
+    }
+
+    private static StagedSnapshot snapshotStaged(Path path, long expectedSize) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.isSymbolicLink() || attributes.size() != expectedSize)
+            throw new IOException("staged upload is not a stable regular file");
+        String hash = hashStaged(path, expectedSize);
+        if (!sameVersion(attributes, Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)))
+            throw new IOException("staged upload changed while hashing");
+        return new StagedSnapshot(attributes, hash);
+    }
+
+    private static void verifyStaging(Path path, StagedSnapshot expected) throws IOException {
+        StagedSnapshot actual = snapshotStaged(path, expected.attributes().size());
+        if (!sameVersion(expected.attributes(), actual.attributes()) || !expected.sha256().equals(actual.sha256()))
+            throw new IOException("staged upload changed after inspection or scan");
+    }
+
+    private static String hashStaged(Path path, long expectedSize) throws IOException {
+        MessageDigest hash = sha256();
+        try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            long size = copyBounded(new java.security.DigestInputStream(in, hash), OutputStream.nullOutputStream(), expectedSize);
+            if (size != expectedSize) throw new IOException("staged upload size changed while hashing");
+        }
+        return HexFormat.of().formatHex(hash.digest());
+    }
+
+    private static MessageDigest sha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    private static boolean sameVersion(BasicFileAttributes before, BasicFileAttributes after) {
+        return after.isRegularFile() && !after.isSymbolicLink() && before.size() == after.size()
+                && Objects.equals(before.fileKey(), after.fileKey())
+                && before.lastModifiedTime().equals(after.lastModifiedTime())
+                && before.creationTime().equals(after.creationTime());
+    }
+
+    private static boolean sameIdentity(BasicFileAttributes before, BasicFileAttributes after) {
+        return after.isRegularFile() && !after.isSymbolicLink()
+                && Objects.equals(before.fileKey(), after.fileKey())
+                && before.creationTime().equals(after.creationTime());
+    }
+
+    private static DirectorySnapshot directorySnapshot(Path directory) throws IOException {
+        Path canonical = directory.toAbsolutePath().normalize();
+        BasicFileAttributes attributes = Files.readAttributes(canonical, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isDirectory() || attributes.isSymbolicLink() || !canonical.toRealPath().equals(canonical))
+            throw new IOException("upload directory must be an existing unlinked canonical directory");
+        return new DirectorySnapshot(attributes.fileKey(), attributes.creationTime());
+    }
+
+    private static void requireDirectorySnapshot(Path directory, DirectorySnapshot expected) throws IOException {
+        if (!expected.equals(directorySnapshot(directory))) throw new IOException("upload directory identity changed");
+    }
+
+    private byte[] toUtf8IfText(byte[] data, String filename, String mime) {
+        return isTextFile(filename, mime) ? toUtf8(data.clone()) : data.clone();
+    }
+
+    private record DirectorySnapshot(Object fileKey, java.nio.file.attribute.FileTime createdAt) { }
+    private record StagedSnapshot(BasicFileAttributes attributes, String sha256) { }
 
     private FileUpload persistUpload(Long userId, String sessionId, String originalFilename,
                                      String mimeType, Path filePath, long size) {

@@ -116,10 +116,10 @@ export function judgeProcess(result, challenge) {
 
 const pythonDriver = `import contextlib, io, json, pathlib, runpy, sys\npayload=json.load(sys.stdin)\nsource=pathlib.Path('solution.py').read_text(encoding='utf-8')\ncompile(source,'solution.py','exec')\nwith contextlib.redirect_stdout(io.StringIO()):\n    module=runpy.run_path('solution.py',run_name='candidate')\n    solve=module['solve']\n    actual=[solve(item) for item in payload['vectors']]\nprint(json.dumps({'nonce':payload['nonce'],'actual':actual},separators=(',',':')))\n`;
 
-/** Candidate code execution is unavailable until a supported non-Docker sandbox exists. */
+/** Candidate code execution stays disabled until the configured local-VM backend is complete. */
 export async function checkPythonArtifact() {
-    return { pass: false, code: 'DOCKER_SANDBOX_RETIRED', cleanupConfirmed: false, dispatched: false,
-        detail: 'Independent artifact execution is unavailable until a supported non-Docker sandbox exists.' };
+    return { pass: false, code: 'LOCAL_VM_BACKEND_UNAVAILABLE', cleanupConfirmed: false, dispatched: false,
+        detail: 'Independent artifact execution requires the local VM guest, CAS publication and verified result channel.' };
 }
 export function validateSandboxReceipt(receipt, { ownerId, sessionId, workspace, image, success = true } = {}) {
     const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);

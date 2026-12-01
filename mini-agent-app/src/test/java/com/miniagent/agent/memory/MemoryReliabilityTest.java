@@ -143,8 +143,15 @@ class MemoryReliabilityTest {
         transaction.executeWithoutResult(s -> assertThat(worker.rebuild(0).enqueued()).isOne());
         var delete = outbox.findByStatus(AgentMemoryIndexOutboxEntity.Status.PENDING).get(0);
         assertThat(delete.getOperation()).isEqualTo(AgentMemoryIndexOutboxEntity.Operation.DELETE);
+        // Test tombstone delivery when the rebuilt item is eligible. The worker
+        // may legitimately defer a not-yet-due row; do not rely on two wall-clock
+        // samples spanning a database timestamp precision boundary.
+        delete.setNextAttemptAt(LocalDateTime.now().minusMinutes(1));
+        outbox.saveAndFlush(delete);
         when(vector.delete(memory.getId())).thenReturn(true);
         worker.process(delete.getId()); verify(vector).delete(memory.getId());
+        assertThat(outbox.findById(delete.getId()).orElseThrow().getStatus())
+                .isEqualTo(AgentMemoryIndexOutboxEntity.Status.DONE);
     }
 
     @Test void sourceAndUnverifiedMetadataSurviveStorageAndRetrieval() {

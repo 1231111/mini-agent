@@ -112,8 +112,12 @@ class SharedApprovalBusinessClosureTest {
         assertThat(executionNode.awaitAskApproval("session", safe.token(), 1000))
                 .contains(safe.withDecisionSource(SharedAskPersistence.DecisionSource.AUTO_RELEASE));
         assertThat(persistence.load("session", dangerous.token()).orElseThrow().status()).isEqualTo(SharedAskPersistence.Status.PENDING);
-        assertThatThrownBy(() -> approvalNode.alwaysAllow("session", "exec_command")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> approvalNode.alwaysAllow("session", "mcp__external__write")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> approvalNode.alwaysAllow("session", "exec_command"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("LEGACY_STANDING_GRANT_REAUTH_REQUIRED");
+        assertThatThrownBy(() -> approvalNode.alwaysAllow("session", "mcp__external__write"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("LEGACY_STANDING_GRANT_REAUTH_REQUIRED");
         approvalNode.clear("session");
         assertThat(executionNode.awaitAskApproval("session", dangerous.token(), 100)).isEmpty();
     }

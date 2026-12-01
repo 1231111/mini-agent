@@ -20,9 +20,17 @@ export function readAdapterConfiguration(env, identity) {
     catch { throw new Error('EVAL_TARGET_NOT_FILE'); }
     let endpoint;
     try { endpoint = new URL(env.MINI_AGENT_EVAL_MODEL_BASE_URL); } catch { throw new Error('EVAL_INVALID_MODEL_BASE_URL'); }
-    demand(['http:', 'https:'].includes(endpoint.protocol) && !endpoint.username && !endpoint.password
+    const host = endpoint.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const localHttp = host === 'localhost' || host.endsWith('.localhost') || host === '127.0.0.1'
+        || host === '::1';
+    demand(env.MINI_AGENT_EVAL_MODEL_BASE_URL.length <= 2048
+        && ['http:', 'https:'].includes(endpoint.protocol) && (endpoint.protocol === 'https:' || localHttp)
+        && !endpoint.username && !endpoint.password
         && !endpoint.search && !endpoint.hash && !/[\x00-\x20\\]/.test(env.MINI_AGENT_EVAL_MODEL_BASE_URL), 'EVAL_INVALID_MODEL_BASE_URL');
-    demand(typeof env.MINI_AGENT_EVAL_MODEL_API_KEY === 'string' && env.MINI_AGENT_EVAL_MODEL_API_KEY.trim(), 'EVAL_MODEL_KEY_REQUIRED');
+    demand(typeof env.MINI_AGENT_EVAL_MODEL_API_KEY === 'string' && env.MINI_AGENT_EVAL_MODEL_API_KEY.trim()
+        && env.MINI_AGENT_EVAL_MODEL_API_KEY.trim() === env.MINI_AGENT_EVAL_MODEL_API_KEY
+        && env.MINI_AGENT_EVAL_MODEL_API_KEY.length <= 8192 && !/[\x00-\x1f\x7f]/.test(env.MINI_AGENT_EVAL_MODEL_API_KEY),
+    'EVAL_MODEL_KEY_REQUIRED');
     const contextWindowTokens = Number(env.MINI_AGENT_EVAL_CONTEXT_TOKENS ?? 32768);
     demand(Number.isSafeInteger(contextWindowTokens) && contextWindowTokens >= 1024 && contextWindowTokens <= 10000000,
         'EVAL_CONTEXT_WINDOW_INVALID');
@@ -34,6 +42,72 @@ export function readAdapterConfiguration(env, identity) {
         modelId: identity.modelId, contextWindowTokens,
         browserPath: env.PLAYWRIGHT_BROWSERS_PATH || path.join(repository, 'mini-agent-desktop/browsers'),
         fixtureModel: env.MINI_AGENT_EVAL_MODEL_MODE === 'fixture' };
+}
+
+/** Safe local preflight for the built-in live adapter; never returns endpoint or key values. */
+export function miniAgentAdapterPreflight(env, identity) {
+    const required = ['MINI_AGENT_EVAL_JAR', 'MINI_AGENT_EVAL_MODEL_BASE_URL', 'MINI_AGENT_EVAL_MODEL_API_KEY'];
+    const missing = required.filter(name => typeof env?.[name] !== 'string' || !env[name].trim());
+    if (missing.length) return { status: 'NOT_RUN', reason: 'EVAL_CONFIGURATION_REQUIRED', missing };
+    try {
+        readAdapterConfiguration(env, identity);
+        return { status: 'READY', missing: [] };
+    } catch (error) {
+        const reason = /^[A-Z][A-Z0-9_]{2,80}$/.test(error?.message) ? error.message : 'EVAL_CONFIGURATION_INVALID';
+        return { status: 'FAIL', reason, missing: [] };
+    }
+}
+
+const TRACE_PAGE_SIZE = 500;
+const TRACE_MAX_PAGES = 20;
+
+/** Summarize only allow-listed execution fields. Trace content, arguments, prompts, and answers never leave memory. */
+export function summarizeExecutionLoop(steps, { executionId, taskStatus, terminal } = {}) {
+    const empty = reason => ({ schemaVersion: 1, traceObserved: false, traceFailure: reason,
+        stepCount: 0, toolCalls: 0, failureEvents: 0, recoveryEvents: 0, replanEvents: 0,
+        continuedAfterFailure: false, continuedAfterRecovery: false, completed: taskStatus === 'DONE' && terminal === true,
+        uiVerified: false, recovered: false, verifiedAfterRecovery: false });
+    if (typeof executionId !== 'string' || !/^[\w-]{1,100}$/.test(executionId)) return empty('EXECUTION_ID_MISSING');
+    if (!Array.isArray(steps) || steps.length > TRACE_PAGE_SIZE * TRACE_MAX_PAGES) return empty('TRACE_LIMIT_EXCEEDED');
+    if (!steps.length) return empty('TRACE_EMPTY');
+    const ordered = [...steps].sort((a, b) => Number(a?.id) - Number(b?.id));
+    const ids = new Set();
+    for (const step of ordered) {
+        if (!Number.isSafeInteger(Number(step?.id)) || Number(step.id) <= 0 || ids.has(String(step.id))
+            || step.executionId !== executionId || typeof step.stepType !== 'string'
+            || !/^[A-Z][A-Z0-9_]{0,49}$/.test(step.stepType)) return empty('TRACE_IDENTITY_INVALID');
+        ids.add(String(step.id));
+    }
+    const failureTypes = new Set(['TOOL_ERROR', 'LLM_CALL_ERROR', 'LLM_REQUEST_REJECTED', 'ERROR', 'ABORTED']);
+    const recoveryTypes = new Set(['RECOVERY_LOCAL', 'RECOVERY_REPLACE_TOOL', 'RECOVERY_REWRITE_GRAPH', 'RECOVERY_REVISE_GOAL']);
+    const failures = ordered.filter(step => failureTypes.has(step.stepType) || ['FAILURE', 'TIMEOUT'].includes(step.status));
+    const recoveries = ordered.filter(step => recoveryTypes.has(step.stepType));
+    const firstFailure = failures[0];
+    const replans = ordered.filter(step => Number(step.id) > Number(firstFailure?.id ?? Infinity)
+        && ['RECOVERY_REWRITE_GRAPH', 'RECOVERY_REVISE_GOAL'].includes(step.stepType));
+    const continuedAfterFailure = Boolean(firstFailure && ordered.some(step => Number(step.id) > Number(firstFailure.id)
+        && ['LLM_CALL', 'TOOL_CALL', 'TOOL_RESULT'].includes(step.stepType)));
+    const completed = taskStatus === 'DONE' && terminal === true;
+    const recovery = recoveries.find(step => Number(step.id) > Number(firstFailure?.id ?? Infinity));
+    const continuedAfterRecovery = Boolean(recovery && ordered.some(step => Number(step.id) > Number(recovery.id)
+        && ['LLM_CALL', 'TOOL_CALL', 'TOOL_RESULT'].includes(step.stepType)));
+    const recovered = Boolean(continuedAfterRecovery && completed);
+    return { schemaVersion: 1, traceObserved: true, traceFailure: null, stepCount: ordered.length,
+        toolCalls: ordered.filter(step => step.stepType === 'TOOL_CALL').length,
+        failureEvents: failures.length, recoveryEvents: recoveries.length, replanEvents: replans.length,
+        continuedAfterFailure, continuedAfterRecovery, completed, uiVerified: false, recovered, verifiedAfterRecovery: false };
+}
+
+async function collectExecutionTrace(api, executionId, taskStatus, terminal, signal) {
+    const steps = [];
+    for (let page = 0; page < TRACE_MAX_PAGES; page++) {
+        const response = await api(`/api/executions/${encodeURIComponent(executionId)}/steps?page=${page}&size=${TRACE_PAGE_SIZE}`, { signal });
+        demand(Array.isArray(response.data), 'EVAL_TRACE_RESPONSE_INVALID');
+        steps.push(...response.data);
+        demand(steps.length <= TRACE_PAGE_SIZE * TRACE_MAX_PAGES, 'EVAL_TRACE_LIMIT_EXCEEDED');
+        if (response.data.length < TRACE_PAGE_SIZE) return summarizeExecutionLoop(steps, { executionId, taskStatus, terminal });
+    }
+    return { ...summarizeExecutionLoop([], { executionId, taskStatus, terminal }), traceFailure: 'EVAL_TRACE_LIMIT_EXCEEDED' };
 }
 
 /** Completion comes from the runtime outcome AND terminal frame, never answer text or token exhaustion. */
@@ -269,19 +343,35 @@ export async function createHarness({ agentHome, artifactRoot, harnessDir, model
                 await delay(100, undefined, { signal: caseSignal });
             } while (performance.now() < settledBy);
             demand(settled, 'EVAL_TASK_STILL_RUNNING');
-            if (result.status !== 'DONE') return { status: result.status, terminal: result.terminal };
-            const artifact = pickUiArtifact(artifactDir, 'index.html');
-            return { status: 'DONE', terminal: true, delivery: { artifact: { path: artifact.path, sha256: artifact.sha256 } } };
+            if (result.status !== 'DONE') return { status: result.status, terminal: result.terminal, executionId: result.executionId };
+            try {
+                const artifact = pickUiArtifact(artifactDir, 'index.html');
+                return { status: 'DONE', terminal: true, executionId: result.executionId,
+                    delivery: { artifact: { path: artifact.path, sha256: artifact.sha256 } } };
+            } catch {
+                return { status: 'ERROR', terminal: true, executionId: result.executionId, reasonCode: 'EVAL_UI_ARTIFACT_REQUIRED' };
+            }
         },
         async observe({ caseDefinition, result, artifactDir, nonce, signal: caseSignal }) {
             demand(caseDefinition.checks.length === 1 && caseDefinition.checks[0].type === 'ui-artifact', 'EVAL_UNSUPPORTED_BUSINESS_CHECK');
-            demand(sessions.has(caseDefinition.id) && result?.status === 'DONE' && result.terminal === true, 'EVAL_NO_COMPLETED_TASK');
+            demand(sessions.has(caseDefinition.id), 'EVAL_CONVERSATION_REQUIRED');
+            let executionLoop;
+            if (typeof result?.executionId === 'string' && result.executionId) {
+                try { executionLoop = await collectExecutionTrace(api, result.executionId, result.status, result.terminal, caseSignal); }
+                catch { executionLoop = { ...summarizeExecutionLoop([], { executionId: result.executionId,
+                    taskStatus: result.status, terminal: result.terminal }), traceFailure: 'EVAL_TRACE_UNAVAILABLE' }; }
+            } else executionLoop = summarizeExecutionLoop([], { taskStatus: result?.status, terminal: result?.terminal });
+            if (result?.status !== 'DONE' || result.terminal !== true) return { caseId: caseDefinition.id, nonce, executionLoop };
             const artifact = pickUiArtifact(artifactDir, result.delivery?.artifact?.path);
             demand(artifact.sha256 === result.delivery.artifact.sha256, 'EVAL_ARTIFACT_CHANGED');
             const requestFile = path.join(evidence, `${caseDefinition.id}-collector.json`);
             fs.writeFileSync(requestFile, JSON.stringify({ artifactDir, artifact: result.delivery.artifact,
                 check: caseDefinition.checks[0] }), { mode: 0o600, flag: 'wx' });
-            const ui = await collectUi(configuration, requestFile, caseSignal);
-            return { caseId: caseDefinition.id, nonce, ui };
+            try {
+                const ui = await collectUi(configuration, requestFile, caseSignal);
+                return { caseId: caseDefinition.id, nonce, ui, executionLoop };
+            } catch {
+                return { caseId: caseDefinition.id, nonce, uiFailure: 'EVAL_UI_COLLECTOR_FAILED', executionLoop };
+            }
         }, close };
 }

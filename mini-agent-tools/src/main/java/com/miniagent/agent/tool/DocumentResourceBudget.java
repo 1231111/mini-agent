@@ -52,9 +52,12 @@ final class DocumentResourceBudget {
 
     static void requireActive() {
         if (Thread.currentThread().isInterrupted()) throw new IllegalArgumentException("文档操作已取消");
+        ToolExecutionDeadline.Deadline deadline = ToolExecutionDeadline.current();
+        if (deadline != null) deadline.timeoutMillis(0);
     }
 
     static byte[] readStableFile(Path path) throws IOException {
+        requireActive();
         BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!before.isRegularFile() || before.isSymbolicLink()) throw new IOException("文档编辑仅支持普通文件，不跟随符号链接");
         if (before.size() > MAX_INPUT_BYTES) throw new IOException("文档文件超过输入上限 " + MAX_INPUT_BYTES + " 字节");
@@ -65,6 +68,7 @@ final class DocumentResourceBudget {
         if (!after.isRegularFile() || after.isSymbolicLink() || before.size() != after.size()
                 || !before.lastModifiedTime().equals(after.lastModifiedTime()) || !Objects.equals(before.fileKey(), after.fileKey()))
             throw new IOException("文档在读取期间发生变化，请重新读取后重试");
+        requireActive();
         return bytes;
     }
 
@@ -85,6 +89,7 @@ final class DocumentResourceBudget {
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(source))) {
             java.util.zip.ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {
+                requireActive();
                 if (Thread.currentThread().isInterrupted()) throw new IOException("文档解压已取消");
                 if (names.size() >= MAX_ZIP_ENTRIES) throw new IOException("Office ZIP 条目数超过上限 " + MAX_ZIP_ENTRIES);
                 String name = entry.getName();
@@ -96,6 +101,7 @@ final class DocumentResourceBudget {
                 byte[] buffer = new byte[8192];
                 int n;
                 while ((n = zip.read(buffer)) >= 0) {
+                    requireActive();
                     if (Thread.currentThread().isInterrupted()) throw new IOException("文档解压已取消");
                     if (data.size() + n > MAX_ENTRY_BYTES) throw new IOException("Office ZIP 单条目解压超过上限 " + MAX_ENTRY_BYTES + " 字节");
                     expanded += n;
@@ -124,6 +130,8 @@ final class DocumentResourceBudget {
             parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
             parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
             parser.parse(new InputSource(new ByteArrayInputStream(data)), handler);
+        } catch (ToolExecutionDeadline.Expired elapsed) {
+            throw elapsed;
         } catch (Exception invalid) {
             throw new IOException("Office XML 无效或超过安全预算: " + invalid.getMessage(), invalid);
         }
@@ -134,6 +142,7 @@ final class DocumentResourceBudget {
         private int depth;
         @Override public void startDocument() { depth = 0; }
         @Override public void startElement(String uri, String local, String name, org.xml.sax.Attributes attrs) throws SAXException {
+            requireActive();
             if (++elements > MAX_XML_ELEMENTS) throw new SAXException("XML 元素数超过上限 " + MAX_XML_ELEMENTS);
             if (++depth > MAX_XML_DEPTH) throw new SAXException("XML 嵌套深度超过上限 " + MAX_XML_DEPTH);
         }
@@ -141,16 +150,13 @@ final class DocumentResourceBudget {
         @Override public void fatalError(org.xml.sax.SAXParseException e) throws SAXException { throw e; }
     }
 
-    static void write(Path target, AtomicFiles.ContentWriter writer) throws IOException {
-        AtomicFiles.write(target, out -> writer.writeTo(new BoundedOutput(out)));
-    }
-
-    /** Serialize first, then check the source again immediately before committing the temporary file. */
-    static void writeUnchanged(Path target, byte[] original, AtomicFiles.ContentWriter writer) throws IOException {
-        AtomicFiles.write(target, out -> {
-            writer.writeTo(new BoundedOutput(out));
-            requireUnchanged(target, original);
-        });
+    /** Freeze an entire document before crossing the target mutation boundary. */
+    static byte[] serialize(AtomicFiles.ContentWriter writer) throws IOException {
+        requireActive();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        writer.writeTo(new BoundedOutput(bytes));
+        requireActive();
+        return bytes.toByteArray();
     }
 
     private static final class BoundedOutput extends FilterOutputStream {
@@ -159,7 +165,7 @@ final class DocumentResourceBudget {
         @Override public void write(int value) throws IOException { reserve(1); out.write(value); }
         @Override public void write(byte[] data, int start, int length) throws IOException { reserve(length); out.write(data, start, length); }
         private void reserve(int count) throws IOException {
-            if (Thread.currentThread().isInterrupted()) throw new IOException("文档写入已取消");
+            requireActive();
             if (written + count > MAX_OUTPUT_BYTES) throw new IOException("文档输出超过上限 " + MAX_OUTPUT_BYTES + " 字节，原文件保持不变");
             written += count;
         }

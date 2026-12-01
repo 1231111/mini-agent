@@ -236,6 +236,35 @@ class LinuxFileObservationBackendTest {
     }
 
     @Test
+    void hardlinkedAndUnlinkedObjectsCannotProduceAuthoritativeEvidence() throws Exception {
+        for (long links : new long[]{0, 2}) {
+            FakeFdApi api = new FakeFdApi(temp);
+            Node target = api.file("data shared through another path");
+            target.linkCount = links;
+            api.workspace.children.put("result.txt", target);
+            AuthorizedWorkspace workspace = AuthorizedWorkspace.pin("owner", temp, api);
+            Snapshot result = observer(workspace, api).capture(contract(workspace, "result.txt", "desired"));
+            assertThat(result.observed()).isFalse();
+            assertThat(result.failureCode()).isEqualTo("TARGET_LINK_COUNT_UNSAFE");
+            assertThat(api.readObjects).isEmpty();
+            assertThat(api.live).isEmpty();
+        }
+    }
+
+    @Test
+    void linkAddedWhileHashingInvalidatesTheObservation() throws Exception {
+        FakeFdApi api = new FakeFdApi(temp);
+        Node target = api.file("single link initially");
+        api.workspace.children.put("result.txt", target);
+        AuthorizedWorkspace workspace = AuthorizedWorkspace.pin("owner", temp, api);
+        api.beforeRead = call -> { if (call.selected == target) target.linkCount = 2; };
+        Snapshot result = observer(workspace, api).capture(contract(workspace, "result.txt", "desired"));
+        assertThat(result.observed()).isFalse();
+        assertThat(result.failureCode()).isEqualTo("TARGET_LINK_COUNT_UNSAFE");
+        assertThat(api.live).isEmpty();
+    }
+
+    @Test
     void unchangedSyntheticFullSnapshotRemainsIndeterminateAndNeverAllowsRetry() throws Exception {
         FakeFdApi api = new FakeFdApi(temp);
         api.workspace.children.put("result.txt", api.file("unchanged"));
@@ -266,13 +295,14 @@ class LinuxFileObservationBackendTest {
         long inode;
         int mode;
         long mountId = 7;
+        long linkCount = 1;
         byte[] bytes = new byte[0];
         int modifiedNanos = 1;
         int changedNanos = 1;
         final Map<String, Node> children = new HashMap<>();
         LinuxFdApi.Metadata metadata() {
             return new LinuxFdApi.Metadata(8, 1, inode, mode, bytes.length,
-                    1_700_000_000, modifiedNanos, 1_700_000_000, changedNanos, mountId);
+                    1_700_000_000, modifiedNanos, 1_700_000_000, changedNanos, mountId, linkCount);
         }
     }
 

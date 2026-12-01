@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mavenInvocation } from './lib/browser-contracts.mjs';
 import { parseXmlDocument } from './lib/strict-xml.mjs';
+import { appSmokeSchemaForRun, runMultiInstanceAppSmoke } from './multi-instance-app-smoke.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OWNER_LABEL = 'io.miniagent.data-integration.run';
@@ -73,7 +74,8 @@ function sourceIdentity(root) {
 /** Parsing and report validation are exported for tests; importing this file never starts Docker. */
 export function parseArguments(argv, root = repository) {
     const options = { mysqlImage: 'mysql:8.4', redisImage: 'redis:7.4-alpine', timeoutMs: 1_800_000,
-        evidenceParent: path.join(root, '.verify', '_data-integration'), help: false, list: false };
+        evidenceParent: path.join(root, '.verify', '_data-integration'), appJar: null, appJava: null,
+        appTimeoutMs: 120_000, help: false, list: false };
     const seen = new Set();
     for (let index = 0; index < argv.length; index++) {
         const argument = argv[index];
@@ -83,7 +85,8 @@ export function parseArguments(argv, root = repository) {
         }
         const separator = argument.indexOf('=');
         const name = separator < 0 ? argument : argument.slice(0, separator);
-        requireValue(['--mysql-image', '--redis-image', '--timeout-ms', '--evidence-parent'].includes(name),
+        requireValue(['--mysql-image', '--redis-image', '--timeout-ms', '--evidence-parent',
+            '--app-jar', '--java', '--app-start-timeout-ms'].includes(name),
             'UNKNOWN_DATA_INTEGRATION_ARGUMENT');
         requireValue(!seen.has(name), 'DUPLICATE_DATA_INTEGRATION_ARGUMENT'); seen.add(name);
         const value = separator < 0 ? argv[++index] : argument.slice(separator + 1);
@@ -96,8 +99,21 @@ export function parseArguments(argv, root = repository) {
             requireValue(/^\d+$/.test(value) && Number.isSafeInteger(Number(value))
                 && Number(value) >= 60_000 && Number(value) <= 3_600_000, 'INVALID_DATA_INTEGRATION_TIMEOUT');
             options.timeoutMs = Number(value);
+        } else if (name === '--app-start-timeout-ms') {
+            requireValue(/^\d+$/.test(value) && Number.isSafeInteger(Number(value))
+                && Number(value) >= 30_000 && Number(value) <= 300_000, 'INVALID_MULTI_INSTANCE_TIMEOUT');
+            options.appTimeoutMs = Number(value);
+        } else if (name === '--app-jar') {
+            options.appJar = path.resolve(value);
+            requireValue(fs.statSync(options.appJar).isFile() && options.appJar.toLowerCase().endsWith('.jar'),
+                'MULTI_INSTANCE_JAR_REQUIRED');
+        } else if (name === '--java') {
+            options.appJava = path.resolve(value);
+            requireValue(fs.statSync(options.appJava).isFile(), 'MULTI_INSTANCE_JAVA_REQUIRED');
         } else options.evidenceParent = path.resolve(value);
     }
+    requireValue(!options.appJar || options.appJava, 'MULTI_INSTANCE_JAVA_REQUIRED');
+    requireValue(!options.appJava || options.appJar, 'MULTI_INSTANCE_JAR_REQUIRED');
     return options;
 }
 
@@ -150,7 +166,8 @@ export function readDataManifest(root, filename) {
 }
 
 /** Require the exact selected method set, including when a lifecycle assumption produced zero tests. */
-export function validateDataReports(tests, evidenceDir, { layout = 'isolated', manifest, rootPin = pinDirectory(evidenceDir) } = {}) {
+export function validateDataReports(tests, evidenceDir, { layout = 'isolated', manifest,
+    rootPin = pinDirectory(evidenceDir), requireCompleted = false } = {}) {
     requireValue(['isolated', 'module-target'].includes(layout), 'INVALID_DATA_REPORT_LAYOUT');
     requireValue(manifest?.schemaVersion === 1 && /^[a-f0-9-]{36}$/.test(manifest.runId || '')
         && Number.isSafeInteger(manifest.startedAtEpochMillis), 'DATA_RUN_MANIFEST_REQUIRED');
@@ -159,7 +176,13 @@ export function validateDataReports(tests, evidenceDir, { layout = 'isolated', m
     const summaryPath = path.join(rootPin.real, 'summary.json');
     if (fs.existsSync(summaryPath)) {
         const summary = JSON.parse(fs.readFileSync(safeEvidenceFile(rootPin, ['summary.json']), 'utf8'));
-        requireValue(summary.runId === manifest.runId && summary.status !== 'FAIL', 'DATA_RUN_ALREADY_FAILED');
+        requireValue(summary.runId === manifest.runId
+            && (summary.status === 'PASS' || !requireCompleted && summary.status === 'RUNNING'), 'DATA_RUN_ALREADY_FAILED');
+        const requiresApp = summary.mode === 'local-disposable-data-and-two-app-process-integration';
+        requireValue(!requireCompleted || !requiresApp || summary.twoAppProcessAcceptance != null,
+            'MULTI_INSTANCE_ACCEPTANCE_REPORT_REQUIRED');
+        if (summary.twoAppProcessAcceptance != null)
+            validateTwoAppProcessAcceptance(summary, rootPin, manifest);
     }
     let total = 0;
     const classes = [];
@@ -200,6 +223,52 @@ export function validateDataReports(tests, evidenceDir, { layout = 'isolated', m
         classes.push({ className: test.className, module: test.module, tests: cases.length });
     }
     return { classes, tests: total, skipped: 0, failures: 0, errors: 0 };
+}
+
+const APP_SMOKE_SCOPE = [
+    'cross-process MySQL user and conversation persistence',
+    'cross-process Redis-backed session validation and revocation',
+    'one application process killed and restarted while its peer remains available',
+    'zero external model requests'
+];
+const APP_SMOKE_CHECKS = [
+    'two-independent-app-processes-healthy', 'mysql-registration-on-process-a',
+    'mysql-user-and-redis-session-shared-across-processes', 'mysql-conversation-shared-across-processes',
+    'redis-session-revocation-shared-across-processes', 'process-a-killed-and-exit-confirmed',
+    'process-b-kept-serving-shared-state-after-a-killed', 'process-a-restarted-and-recovered-mysql-redis-state',
+    'zero-external-model-requests'
+];
+
+/** Optional app evidence is checked structurally; local unsigned reports are not attestation. */
+export function validateTwoAppProcessAcceptance(summary, rootPin, manifest) {
+    const acceptance = summary?.twoAppProcessAcceptance;
+    requireValue(acceptance && typeof acceptance === 'object' && acceptance.status === 'PASS'
+        && acceptance.releaseEligible === false && acceptance.evidence === 'two-app-processes/report.json',
+    'MULTI_INSTANCE_ACCEPTANCE_SUMMARY_INVALID');
+    requireValue(summary.runId === manifest.runId && /^miniagent_data_test_[a-f0-9]{32}$/.test(summary.appDatabaseSchema || '')
+        && summary.appDatabaseSchema === appSmokeSchemaForRun(manifest.runId), 'MULTI_INSTANCE_SCHEMA_BINDING_INVALID');
+    const filename = safeEvidenceFile(rootPin, ['two-app-processes', 'report.json']);
+    requireValue(fs.statSync(filename).size > 0 && fs.statSync(filename).size <= 512 * 1024,
+        'MULTI_INSTANCE_REPORT_SIZE_INVALID');
+    let report;
+    try { report = JSON.parse(fs.readFileSync(filename, 'utf8')); }
+    catch { throw new Error('MULTI_INSTANCE_REPORT_INVALID'); }
+    requireValue(report && report.schemaVersion === 1
+        && report.mode === 'two-app-processes-shared-mysql-redis' && report.runId === manifest.runId
+        && report.status === 'PASS' && report.releaseEligible === false
+        && report.databaseSchema === summary.appDatabaseSchema
+        && Array.isArray(report.scope) && report.scope.length === APP_SMOKE_SCOPE.length
+        && APP_SMOKE_SCOPE.every((item, index) => report.scope[index] === item)
+        && Array.isArray(report.checks) && report.checks.length === APP_SMOKE_CHECKS.length
+        && report.checks.every((check, index) => check?.name === APP_SMOKE_CHECKS[index] && check.status === 'PASS')
+        && report.processesExited === true && report.modelRequests === 0
+        && /^[a-f0-9]{64}$/.test(report.appJarSha256 || '')
+        && report.appJarSha256 === report.finalAppJarSha256 && report.jarUnchanged === true,
+    'MULTI_INSTANCE_REPORT_NOT_PASSED');
+    requireValue(acceptance.checks === report.checks.length && acceptance.appJarSha256 === report.appJarSha256
+        && acceptance.finalAppJarSha256 === report.finalAppJarSha256 && acceptance.jarUnchanged === true,
+    'MULTI_INSTANCE_ACCEPTANCE_SUMMARY_MISMATCH');
+    return report;
 }
 
 export function validateLocalDockerEndpoint(endpoint) {
@@ -339,8 +408,10 @@ export async function runDataIntegration(options, root = repository) {
     process.once('SIGINT', abort); process.once('SIGTERM', abort);
     const timer = setTimeout(() => controller.abort(new Error('DATA_INTEGRATION_DEADLINE_EXCEEDED')), options.timeoutMs);
     const heartbeat = setInterval(() => console.log('Data integration is running; evidence: ' + evidenceDir), 30_000);
-    const report = { schemaVersion: 1, mode: 'local-disposable-data-integration', runId,
-        startedAt: new Date().toISOString(), status: 'RUNNING', tests, images: {}, containers: [], cleanup: [] };
+    const report = { schemaVersion: 1, mode: options.appJar ? 'local-disposable-data-and-two-app-process-integration'
+            : 'local-disposable-data-integration', runId,
+        startedAt: new Date().toISOString(), status: 'RUNNING', releaseEligible: false,
+        tests, images: {}, containers: [], cleanup: [] };
     const containers = [];
     const dockerEnv = { ...process.env };
     delete dockerEnv.DOCKER_HOST; delete dockerEnv.DOCKER_CONTEXT;
@@ -450,6 +521,29 @@ export async function runDataIntegration(options, root = repository) {
         }
         report.results = validateDataReports(tests, evidenceDir,
             { manifest: readDataManifest(root, safeEvidenceFile(evidencePin, ['manifest.json'])), rootPin: evidencePin });
+        if (options.appJar) {
+            const appSchema = appSmokeSchemaForRun(runId);
+            requireValue(/^miniagent_data_test_[a-f0-9]{32}$/.test(appSchema) && appSchema !== schema,
+                'MULTI_INSTANCE_DISPOSABLE_SCHEMA_REQUIRED');
+            // Ownership is rechecked immediately before this fixed command. The
+            // validated schema appears in one mysql argv value, never shell code.
+            validateOwnedContainer((await inspect(mysql)).actual, mysql);
+            checked(await docker(['exec', mysql.id, 'sh', '-c',
+                'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql --protocol=tcp --host=127.0.0.1 --user=root --batch --skip-column-names "$@"',
+                'miniagent-owned-app-schema', '--execute=CREATE DATABASE `' + appSchema
+                    + '` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci']), 'MULTI_INSTANCE_APP_SCHEMA_CREATE_FAILED');
+            report.appDatabaseSchema = appSchema;
+            save();
+            const appReport = await runMultiInstanceAppSmoke({ jar: options.appJar, java: options.appJava,
+                mysqlPort: mysql.port, redisPort: redis.port, mysqlPassword: passwords.mysql,
+                redisPassword: passwords.redis, schema: appSchema, timeoutMs: options.appTimeoutMs },
+                { evidenceDir, runId, signal: controller.signal });
+            report.twoAppProcessAcceptance = { status: appReport.status, evidence: 'two-app-processes/report.json',
+                checks: appReport.checks.length, failureCode: appReport.failureCode,
+                appJarSha256: appReport.appJarSha256, finalAppJarSha256: appReport.finalAppJarSha256,
+                jarUnchanged: appReport.jarUnchanged, releaseEligible: false };
+            requireValue(appReport.status === 'PASS', appReport.failureCode || 'MULTI_INSTANCE_ACCEPTANCE_FAILED');
+        }
         report.status = 'PASS';
     } catch (error) {
         report.status = 'FAIL';
@@ -497,7 +591,7 @@ export async function runDataIntegration(options, root = repository) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     try {
         const options = parseArguments(process.argv.slice(2));
-        if (options.help) console.log('Usage: node scripts/run-data-integration.mjs [--mysql-image mysql:8.4] [--redis-image redis:7.4-alpine] [--timeout-ms 1800000] [--evidence-parent <directory>] [--list]\nRuns only disposable loopback MySQL/Redis tests. No application endpoints or model credentials are used.');
+        if (options.help) console.log('Usage: node scripts/run-data-integration.mjs [--mysql-image mysql:8.4] [--redis-image redis:7.4-alpine] [--timeout-ms 1800000] [--evidence-parent <directory>] [--app-jar <built-fat-jar> --java <JDK-java-executable> [--app-start-timeout-ms 120000]] [--list]\nThe default runs DB-client integration tests only. --app-jar adds a two-app-process MySQL/Redis smoke on the same disposable loopback services; it does not claim task-claim or stale-worker fencing acceptance. No real model credentials are used.');
         else if (options.list) console.log(JSON.stringify(discoverDataTests(repository), null, 2));
         else process.exitCode = await runDataIntegration(options);
     } catch (error) { console.error(/^[A-Z_]+$/.test(error.message) ? error.message : 'DATA_INTEGRATION_CONFIGURATION_FAILED'); process.exitCode = 2; }

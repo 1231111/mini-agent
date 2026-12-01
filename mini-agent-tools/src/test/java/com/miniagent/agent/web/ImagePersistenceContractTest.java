@@ -47,12 +47,11 @@ class ImagePersistenceContractTest {
     }
 
     @Test
-    void dataUriMustHaveRecognizedBytesAndOnlyKnownPersistedRoutesAreAccepted() {
+    void dataUriMustHaveRecognizedBytesAndProviderSuppliedLocalRoutesAreRejected() {
         ImageGenerationService service = new ImageGenerationService();
         assertThat(service.persistImage("data:image/png;base64,b29wcw==", null)).isNull();
         assertThat(service.persistImage("javascript:alert(1)", null)).isNull();
-        assertThat(service.persistImage("/api/generated-media/1/image.png", null))
-                .isEqualTo("/api/generated-media/1/image.png");
+        assertThat(service.persistImage("/api/generated-media/1/image.png", null)).isNull();
     }
 
     @Test

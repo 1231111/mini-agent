@@ -3,22 +3,16 @@ package com.miniagent.agent.tool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.impl.WriteXlsxParams;
-import com.miniagent.common.io.AtomicFiles;
 import jakarta.annotation.PostConstruct;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.xssf.usermodel.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import java.io.FileOutputStream;
-import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Excel写入工具：支持创建Excel表格
  */
-@Slf4j
 @Component
 public class WriteXlsxTool {
 
@@ -31,31 +25,30 @@ public class WriteXlsxTool {
 
     @PostConstruct
     public void register() {
-        toolRegistry.register(
+        toolRegistry.registerPreparedEffect(
                 "write_xlsx",
                 "写入 Excel 表格（.xlsx），data 用 JSON 二维数组。\n" +
                 "仅在需要【自定义工作表名 sheetName】或【关闭列宽自适应 autoSizeColumns=false】时才用本工具。\n" +
                 "其余情况用 write_document（path 给 .xlsx）——它固定使用工作表名 Sheet1、开启列宽自适应，并支持 headers 指定表头行。",
                 WriteXlsxParams.class,
-                this::handle
+                (params, context) -> PreparedDocumentEffectSupport.prepare(
+                        context, params.getPath(), false, original -> renderBytes(params))
         );
     }
 
-    public String handle(WriteXlsxParams params) {
-        try {
-            DocumentResourceBudget.requireText(params.getHeaders(), "Excel headers JSON");
-            DocumentResourceBudget.requireText(params.getData(), "Excel data JSON");
-            org.apache.poi.ss.util.WorkbookUtil.validateSheetName(params.getSheetNameOrDefault());
-            List<String> headers = params.getHeaders() == null || params.getHeaders().isBlank() ? List.of()
-                    : MAPPER.readValue(params.getHeaders(), new TypeReference<List<String>>() {});
-            List<List<Object>> data = params.getData() == null || params.getData().isBlank() ? List.of()
-                    : MAPPER.readValue(params.getData(), new TypeReference<List<List<Object>>>() {});
-            validateWorkbookInput(headers, data);
-            // 解析路径
-            Path targetPath = resolveXlsxPath(params.getPath());
+    /** Render once in memory; publication is owned by the prepared effect adapter. */
+    byte[] renderBytes(WriteXlsxParams params) throws Exception {
+        DocumentResourceBudget.requireText(params.getHeaders(), "Excel headers JSON");
+        DocumentResourceBudget.requireText(params.getData(), "Excel data JSON");
+        org.apache.poi.ss.util.WorkbookUtil.validateSheetName(params.getSheetNameOrDefault());
+        List<String> headers = params.getHeaders() == null || params.getHeaders().isBlank() ? List.of()
+                : MAPPER.readValue(params.getHeaders(), new TypeReference<List<String>>() {});
+        List<List<Object>> data = params.getData() == null || params.getData().isBlank() ? List.of()
+                : MAPPER.readValue(params.getData(), new TypeReference<List<List<Object>>>() {});
+        validateWorkbookInput(headers, data);
             
-            // 创建Excel工作簿
-            try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+        // 创建Excel工作簿
+        try (XSSFWorkbook workbook = new XSSFWorkbook()) {
             
             // 创建工作表
             XSSFSheet sheet = workbook.createSheet(params.getSheetNameOrDefault());
@@ -77,24 +70,7 @@ public class WriteXlsxTool {
                 autoSizeColumns(sheet);
             }
             
-            // 保存工作簿
-            DocumentResourceBudget.write(targetPath, workbook::write);
-            
-            long fileSize = targetPath.toFile().length();
-            log.info("Excel表格已创建: {} ({} 字节)", targetPath.toAbsolutePath(), fileSize);
-            
-            return String.format(
-                    "{\"success\":true,\"path\":\"%s\",\"size\":%d,\"rows\":%d,\"columns\":%d,\"message\":\"Excel表格创建成功\"}",
-                    BuiltinTools.jsonEscape(targetPath.toString().replace("\\", "/")),
-                    fileSize,
-                    sheet.getLastRowNum() + 1,
-                    sheet.getRow(0) != null ? sheet.getRow(0).getPhysicalNumberOfCells() : 0
-            );
-            }
-            
-        } catch (Exception e) {
-            log.error("创建Excel表格失败", e);
-            return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED, "创建Excel表格失败: " + e.getMessage(), false).legacyText();
+            return DocumentResourceBudget.serialize(workbook::write);
         }
     }
 
@@ -204,10 +180,4 @@ public class WriteXlsxTool {
         }
     }
 
-    /**
-     * 解析Excel文件路径
-     */
-    private Path resolveXlsxPath(String path) {
-        return BuiltinTools.resolveOutputPath(path);
-    }
 }

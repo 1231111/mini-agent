@@ -3,6 +3,8 @@ package com.miniagent.agent.tool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxExecutionCoordinator;
 import com.miniagent.common.MessageConstants;
 
 import java.util.Locale;
@@ -10,7 +12,9 @@ import java.util.Objects;
 
 /** 兼容当前文本协议的结构化工具结果。 */
 public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String message,
-                         JsonNode data, boolean retriable, String evidence, String rawText) {
+                         JsonNode data, boolean retriable, String evidence, String rawText,
+                         @JsonIgnore ManagedSandboxExecutionCoordinator.CompletedExecution sandboxCompletion,
+                         @JsonIgnore ManagedSandboxExecutionCoordinator.VerifiedFailure sandboxFailure) {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     public ToolResult {
@@ -19,6 +23,25 @@ public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String mess
         message = Objects.requireNonNullElse(message, "");
         evidence = Objects.requireNonNullElse(evidence, "");
         rawText = Objects.requireNonNullElse(rawText, "");
+        if (sandboxCompletion != null && status != ToolStatus.SUCCESS)
+            throw new IllegalArgumentException("only a successful managed sandbox result can carry completion authority");
+        if (sandboxFailure != null && status == ToolStatus.SUCCESS)
+            throw new IllegalArgumentException("only a non-success managed sandbox result can carry failure authority");
+        if (sandboxCompletion != null && sandboxFailure != null)
+            throw new IllegalArgumentException("managed sandbox success and failure authority are mutually exclusive");
+    }
+
+    /** Legacy/text results never carry managed execution authority. */
+    public ToolResult(ToolStatus status, ToolErrorCode errorCode, String message,
+                      JsonNode data, boolean retriable, String evidence, String rawText) {
+        this(status, errorCode, message, data, retriable, evidence, rawText, null, null);
+    }
+
+    /** Compatibility constructor for code that already carries the success capability. */
+    public ToolResult(ToolStatus status, ToolErrorCode errorCode, String message,
+                      JsonNode data, boolean retriable, String evidence, String rawText,
+                      ManagedSandboxExecutionCoordinator.CompletedExecution sandboxCompletion) {
+        this(status, errorCode, message, data, retriable, evidence, rawText, sandboxCompletion, null);
     }
 
     public boolean isSuccess() { return status == ToolStatus.SUCCESS; }
@@ -27,6 +50,23 @@ public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String mess
     public static ToolResult success(String rawText) {
         String raw = Objects.requireNonNullElse(rawText, "");
         return new ToolResult(ToolStatus.SUCCESS, ToolErrorCode.NONE, "", data(raw), false, raw, raw);
+    }
+
+    /** The opaque capability can only be issued by the managed coordinator. */
+    public static ToolResult managedSandboxSuccess(String rawText,
+            ManagedSandboxExecutionCoordinator.CompletedExecution completion) {
+        String raw = Objects.requireNonNullElse(rawText, "");
+        return new ToolResult(ToolStatus.SUCCESS, ToolErrorCode.NONE, "", data(raw), false, raw, raw,
+                Objects.requireNonNull(completion, "managed sandbox completion is required"), null);
+    }
+
+    /** A verified, cleaned nonzero execution is visible as an error but never as success. */
+    public static ToolResult managedSandboxFailure(String rawText,
+            ManagedSandboxExecutionCoordinator.VerifiedFailure failure) {
+        String raw = Objects.requireNonNullElse(rawText, "");
+        return new ToolResult(ToolStatus.FAILED, ToolErrorCode.EXECUTION_FAILED,
+                "managed sandbox command exited unsuccessfully", data(raw), false, raw, raw,
+                null, Objects.requireNonNull(failure, "managed sandbox failure proof is required"));
     }
 
     public static ToolResult failure(ToolErrorCode code, String message, boolean retriable) {
@@ -56,7 +96,7 @@ public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String mess
                 : "{\"success\":false,\"status\":\"" + status.name().toLowerCase(Locale.ROOT)
                 + "\",\"errorCode\":\"" + actual + "\",\"error\":"
                 + TextNode.valueOf(msg) + ",\"retriable\":" + retriable + "}";
-        return new ToolResult(status, actual, msg, data(raw), retriable, "", raw);
+        return new ToolResult(status, actual, msg, data(raw), retriable, "", raw, null, null);
     }
 
     public static ToolResult unknown(String message, String rawText) {
@@ -75,7 +115,7 @@ public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String mess
         normalized.put("error", msg);
         normalized.put("retriable", false);
         String raw = normalized.toString();
-        return new ToolResult(ToolStatus.UNKNOWN, ToolErrorCode.OUTCOME_UNKNOWN, msg, data(raw), false, "", raw);
+        return new ToolResult(ToolStatus.UNKNOWN, ToolErrorCode.OUTCOME_UNKNOWN, msg, data(raw), false, "", raw, null, null);
     }
 
     /**
@@ -88,7 +128,7 @@ public record ToolResult(ToolStatus status, ToolErrorCode errorCode, String mess
         String msg = Objects.requireNonNullElse(message, "等待用户处理");
         return new ToolResult(ToolStatus.AWAITING_USER, ToolErrorCode.NONE, msg,
                 data(Objects.requireNonNullElse(rawText, "")), false, "",
-                Objects.requireNonNullElse(rawText, ""));
+                Objects.requireNonNullElse(rawText, ""), null, null);
     }
 
     public static ToolResult fromLegacy(String rawText) {

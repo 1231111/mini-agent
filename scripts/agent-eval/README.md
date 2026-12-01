@@ -12,6 +12,8 @@ CI 在 Windows/Linux 执行已有 Node 客户端回归、窗口边界回归和�
 
 真实任务可能产生模型费用，必须显式启用。没有参数/没有 `-AllowPaid` 时，入口在导入适配器、访问服务器、创建运行目录之前非零退出。
 
+内置适配器缺少 `MINI_AGENT_EVAL_JAR`、`MINI_AGENT_EVAL_MODEL_BASE_URL` 或 `MINI_AGENT_EVAL_MODEL_API_KEY` 时，会写入 `status:NOT_RUN`、缺少的配置名和 `realModelRequests:0`，退出码为 2；此时不启动后端、不发送模型请求。配置值无效时记录固定错误码并失败，报告不包含配置值。外部模型仅允许 HTTPS；本机 loopback 测试服务允许 HTTP。PowerShell 查看变量是否已注入时只列变量名：`Get-ChildItem Env:MINI_AGENT_EVAL_* | Select-Object -ExpandProperty Name`，不要打印变量值。
+
 仓库内置 `miniagent-adapter.mjs`，目前支持**生成自包含 HTML 页面**这一类真实任务。可直接使用下方示例；其他业务需要另行提供经过审查的适配器。
 
 也可以直接调用 `run-eval.mjs --live --allow-paid --manifest ... --adapter ... --model-identity ...`。`-Tier`、`-Category`、`-Ids`、`-SmokeOnly` 支持筛选；请求任何未选中的 ID、重复 ID 或空集合都会失败。退出码：0 全部通过，1 任务/业务/SLO/漏跑失败，2 参数或预检错误。
@@ -39,7 +41,7 @@ $env:MINI_AGENT_EVAL_MODEL_MODE = 'live'
 | 环境变量 | 要求 |
 | --- | --- |
 | `MINI_AGENT_EVAL_JAR` | 必填，实际待测 fat JAR 路径；报告绑定该文件的 SHA256。 |
-| `MINI_AGENT_EVAL_MODEL_BASE_URL` | 必填，测试模型的 HTTP(S) 基础端点；不接受内嵌用户名/密码、查询参数或 fragment。 |
+| `MINI_AGENT_EVAL_MODEL_BASE_URL` | 必填，测试模型的 HTTPS 基础端点；本机 loopback 可用 HTTP。不接受内嵌用户名/密码、查询参数或 fragment。 |
 | `MINI_AGENT_EVAL_MODEL_API_KEY` | 必填，专用测试凭据；不从桌面端配置、个人数据库或其他 Key 变量回退读取。 |
 | `MINI_AGENT_EVAL_MODEL_MODE` | `live`（默认）或 `fixture`。使用本地合成模型服务时必须设为 `fixture`；即使通过也不代表真实模型能力。 |
 | `MINI_AGENT_EVAL_CONTEXT_TOKENS` | 可选，默认 32768，范围 1024～10000000；应与实际模型能力相符。 |
@@ -53,6 +55,10 @@ $env:MINI_AGENT_EVAL_MODEL_MODE = 'live'
 隔离后端使用本次新建的 `agent-home`、数据库、测试账户、JWT、模型加密 Key、端口和浏览器 profile，验证实际生效的端点与模型。桌面控制、命令执行、MCP、向量检索和云端认证被关闭；这条验收路径不能据此证明电脑控制、外部表单提交、新闻真实性或其他业务已经通过。后端当前硬限制为 180 秒、40 次工具调用、30 次迭代，增加 manifest 超时不会自动提高这些限制。
 
 页面证据由另一个 Java 进程通过 `PropertiesLauncher` 启动 `ArtifactUiCollector` 采集；该入口不启动 Spring、不调用模型、不读取个人数据库。采集器校验实际 HTML 哈希、渲染两种视口、保存真实 PNG，并实际操作控件及回读结果。它只允许从案例产物目录加载页面资源，阻止外部网络、WebSocket、弹窗和下载；这些请求会使检查失败。这是功能和布局验收，尚无参考图审美评分、真实供应商用量采集或可信 CI 签名，因此示例未配置费用预算，也不构成发布认证。
+
+每案例还分页读取当前 execution 的后端持久轨迹，最多 10000 条，仅保留工具调用、失败、恢复、重规划、失败后继续和最终完成的计数/布尔值。重复 ID、其他 execution 或超限轨迹不会被计作有效观察；正文、参数、思考和供应商错误不写入报告。`loopSummary.casesVerifiedAfterRecovery` 还要求独立 UI 检查通过，单有最终回答不能成立。`closedLoopPass` 要求声明套件全部业务验收通过，且至少一个案例实际经历失败、重规划、恢复后继续执行并经独立 UI 验收；只有普通 UI 成功或缺少这些轨迹会令它为 false。`verify-report --require-closed-loop`（PowerShell 的 `-RequireClosedLoop`）显式检查这一条件；生产闭环须同时指定 `--require-live` 和 `--require-closed-loop`，保留可信签名和固定输入要求。普通 `--require-live` 仍只检查可信真实模型验收，允许无需恢复的正常案例通过。上述聚合字段仅证明本次样本中观察到的一次恢复；不能代替冻结的完整故障矩阵、代码沙箱验收或生产认证。
+
+该 UI 路径支持 Windows 本机 Java 21/Chromium，但当前 Windows 的受控文件写入后端仍会失败关闭；真实模型能否交付页面须由完整应用测试给出结果。`run-autonomous-acceptance.mjs --live --allow-paid` 的 Python 修复路径仍需本机 VM helper、guest、CAS 与可信独立执行校验器，当前不能以 UI 通过或宿主执行代替。所需外部验收输入仍包括专用模型端点/Key、模型标识与窗口、费用额度、冻结业务/故障样本，以及发布阶段受控 CI 的签名。
 
 ## Manifest 与可插拔业务校验器
 

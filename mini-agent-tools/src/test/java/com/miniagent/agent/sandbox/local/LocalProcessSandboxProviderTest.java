@@ -123,6 +123,9 @@ class LocalProcessSandboxProviderTest {
                     .as("helper response scenario %s", scenario)
                     .isEqualTo(SandboxSubmission.Disposition.UNKNOWN_AFTER_DISPATCH);
         }
+        assertThat(provider("claims-rejected", Duration.ofSeconds(3), null).submit(request()).disposition())
+                .as("an unsigned helper rejection after process start is not proof of non-dispatch")
+                .isEqualTo(SandboxSubmission.Disposition.UNKNOWN_AFTER_DISPATCH);
     }
 
     private LocalProcessSandboxProvider provider(String scenario, Duration timeout, String digestOverride) throws Exception {

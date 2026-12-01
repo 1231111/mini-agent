@@ -2,6 +2,7 @@ package com.miniagent.agent.skill;
 
 import com.miniagent.agent.tool.PathGuard;
 import com.miniagent.common.SafeSegments;
+import com.miniagent.common.io.AtomicFiles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -179,7 +180,8 @@ public class SkillStore {
     // ========== 管理 ==========
 
     @SuppressWarnings("unchecked")
-    public Map<String, Object> createSkill(String name, String description, String content, String category) {
+    /* Package-private compatibility fixtures only. Model-facing mutation must use a prepared publisher. */
+    Map<String, Object> createSkill(String name, String description, String content, String category) {
         Map<String, Object> result = new LinkedHashMap<>();
         String cleanName = sanitizeName(name);
         if (cleanName.isEmpty()) {
@@ -227,8 +229,9 @@ public class SkillStore {
                 return result;
             }
             Files.createDirectories(skillDir);
-            Files.writeString(skillDir.resolve("SKILL.md"), document, StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            assertMutationTarget(skillDir.resolve("SKILL.md"), false, false);
+            AtomicFiles.writeNewExistingParent(skillDir.resolve("SKILL.md"),
+                    out -> out.write(document.getBytes(StandardCharsets.UTF_8)));
             refreshCache();
             result.put("success", true);
             result.put("name", cleanName);
@@ -242,7 +245,7 @@ public class SkillStore {
         return result;
     }
 
-    public Map<String, Object> editSkill(String name, String newContent) {
+    Map<String, Object> editSkill(String name, String newContent) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (newContent == null || newContent.isBlank()) {
             String error = "content 不能为空";
@@ -269,7 +272,9 @@ public class SkillStore {
                 result.put("error", validationError);
                 return result;
             }
-            Files.writeString(skillMd, updated, StandardCharsets.UTF_8);
+            assertMutationTarget(skillMd, true, false);
+            AtomicFiles.writeExistingParent(skillMd,
+                    out -> out.write(updated.getBytes(StandardCharsets.UTF_8)));
             refreshCache();
             result.put("success", true);
             auditResult(result, "EDIT", name, updated, true, null);
@@ -281,7 +286,7 @@ public class SkillStore {
         return result;
     }
 
-    public Map<String, Object> patchSkill(String name, String oldText, String newText) {
+    Map<String, Object> patchSkill(String name, String oldText, String newText) {
         Map<String, Object> result = new LinkedHashMap<>();
         Path skillMd = findSkillMd(name);
         if (Objects.isNull(skillMd)) {
@@ -312,7 +317,9 @@ public class SkillStore {
                 result.put("error", validationError);
                 return result;
             }
-            Files.writeString(skillMd, updated, StandardCharsets.UTF_8);
+            assertMutationTarget(skillMd, true, false);
+            AtomicFiles.writeExistingParent(skillMd,
+                    out -> out.write(updated.getBytes(StandardCharsets.UTF_8)));
             refreshCache();
             auditResult(result, "PATCH", name, updated, true, null);
             result.put("success", true);
@@ -324,7 +331,7 @@ public class SkillStore {
         return result;
     }
 
-    public Map<String, Object> deleteSkill(String name) {
+    Map<String, Object> deleteSkill(String name) {
         Map<String, Object> result = new LinkedHashMap<>();
         Path skillDir = findSkillDir(name);
         if (Objects.isNull(skillDir)) {
@@ -333,7 +340,8 @@ public class SkillStore {
             return result;
         }
         try {
-            deleteRecursively(skillDir);
+            assertMutationTarget(skillDir, true, true);
+            deleteRecursivelyNoFollow(skillDir);
             refreshCache();
             result.put("success", true);
             auditResult(result, "DELETE", name, "", true, null);
@@ -357,6 +365,7 @@ public class SkillStore {
         try (Stream<Path> stream = Files.walk(skillsDir, 3)) {
             stream.filter(p -> p.getFileName().toString().equals("SKILL.md"))
                   .forEach(skillMd -> {
+                      requireActive();
                       Map<String, String> meta = parseMetadata(skillMd);
                       if (Objects.nonNull(meta)) {
                           Path skillDir2 = skillMd.getParent();
@@ -461,15 +470,50 @@ public class SkillStore {
         }
     }
 
-    private static void deleteRecursively(Path dir) throws IOException {
-        if (Files.isDirectory(dir)) {
+    private static void deleteRecursivelyNoFollow(Path dir) throws IOException {
+        requireActive();
+        if (Files.isSymbolicLink(dir)) throw new IOException("skill path contains a symbolic link");
+        if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
             try (Stream<Path> stream = Files.list(dir)) {
                 for (Path child : stream.toList()) {
-                    deleteRecursively(child);
+                    deleteRecursivelyNoFollow(child);
                 }
             }
         }
         Files.deleteIfExists(dir);
+    }
+
+    /** Check every mutation target as a canonical, non-link path under this store. */
+    private void assertMutationTarget(Path target, boolean mustExist, boolean directoryTarget) throws IOException {
+        requireActive();
+        Path root = skillsDir.toAbsolutePath().normalize();
+        if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)
+                || !root.toRealPath().equals(root))
+            throw new SecurityException("skill root is not a canonical directory");
+        Path normalized = target.toAbsolutePath().normalize();
+        if (!normalized.startsWith(root) || normalized.equals(root))
+            throw new SecurityException("skill target is outside the skill root");
+        Path parent = normalized.getParent();
+        if (parent == null || Files.isSymbolicLink(parent) || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)
+                || !parent.toRealPath().equals(parent))
+            throw new SecurityException("skill parent is not a canonical directory");
+        if (mustExist) {
+            boolean validType = directoryTarget
+                    ? Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)
+                    : Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS);
+            if (Files.isSymbolicLink(normalized) || !validType || !normalized.toRealPath().equals(normalized))
+                throw new SecurityException(directoryTarget
+                        ? "skill target is not a canonical directory"
+                        : "skill target is not a canonical regular file");
+        } else if (Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new FileAlreadyExistsException(normalized.toString());
+        }
+    }
+
+    private static void requireActive() {
+        if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("skill mutation cancelled");
+        var deadline = com.miniagent.agent.tool.ToolExecutionDeadline.current();
+        if (deadline != null) deadline.timeoutMillis(0);
     }
 
     /**
@@ -493,12 +537,16 @@ public class SkillStore {
         try {
             synchronized (auditLock) {
                 Path audit = skillsDir.resolve(".skill-audit.jsonl");
+                assertMutationTarget(audit, Files.exists(audit, LinkOption.NOFOLLOW_LINKS), false);
                 if (Files.exists(audit) && Files.size(audit) > MAX_AUDIT_BYTES) {
                     Path rotated = skillsDir.resolve(".skill-audit.jsonl.1");
+                    if (Files.isSymbolicLink(rotated)) throw new IOException("skill audit rotation target is a symbolic link");
                     Files.move(audit, rotated, StandardCopyOption.REPLACE_EXISTING);
                 }
-                Files.writeString(audit, line, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+                try (var out = Files.newOutputStream(audit, StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE, StandardOpenOption.APPEND, LinkOption.NOFOLLOW_LINKS)) {
+                    out.write(line.getBytes(StandardCharsets.UTF_8));
+                }
             }
         } catch (IOException | RuntimeException e) {
             persisted = false;
@@ -511,6 +559,10 @@ public class SkillStore {
         auditView.put("sha256", SkillContentPolicy.sha256(value));
         auditView.put("persisted", persisted);
         result.put("audit", auditView);
+        if (!persisted) {
+            result.put("success", false);
+            result.put("error", "skill mutation may have committed but its audit receipt is unavailable; reconcile before retry");
+        }
     }
 
     private static String jsonEscape(String value) {

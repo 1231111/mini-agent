@@ -9,7 +9,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -23,19 +28,41 @@ public class SandboxHealthIndicator implements HealthIndicator {
     private final SandboxProperties properties;
     private final SandboxRunJournal journal;
     private final SandboxRuntimeProbe runtimeProbe;
+    private final Clock clock;
+    private final Duration probeMaxAge;
 
+    /** Spring wiring keeps the freshness bound configurable and fail-closed. */
+    @Autowired
+    public SandboxHealthIndicator(SandboxProperties properties, SandboxRunJournal journal,
+                                  SandboxRuntimeProbe runtimeProbe,
+                                  @Value("${agent.tools.sandbox.health-probe-max-age-ms:120000}") long probeMaxAgeMs) {
+        this(properties, journal, runtimeProbe, Clock.systemUTC(), Duration.ofMillis(probeMaxAgeMs));
+    }
+
+    /** Compatibility constructor for direct tests and non-Spring callers. */
     public SandboxHealthIndicator(SandboxProperties properties, SandboxRunJournal journal,
                                   SandboxRuntimeProbe runtimeProbe) {
+        this(properties, journal, runtimeProbe, Clock.systemUTC(), Duration.ofMinutes(2));
+    }
+
+    SandboxHealthIndicator(SandboxProperties properties, SandboxRunJournal journal,
+                          SandboxRuntimeProbe runtimeProbe, Clock clock, Duration probeMaxAge) {
         this.properties = properties;
         this.journal = journal;
         this.runtimeProbe = runtimeProbe;
+        this.clock = clock;
+        if (probeMaxAge == null || probeMaxAge.isNegative() || probeMaxAge.isZero())
+            throw new IllegalArgumentException("sandbox probe max age must be positive");
+        this.probeMaxAge = probeMaxAge;
     }
 
     @Override
     public Health health() {
         Map<String, Object> status = status();
-        if (!properties.enabled()) {
-            // Code execution is intentionally unavailable, but the application remains healthy.
+        if ("disabled".equals(properties.getMode()) || properties.isTestOnlyMode()) {
+            // These modes intentionally provide no application execution path.
+            // An unrecognized mode is a configuration failure, not a healthy
+            // disabled backend, including after a runtime configuration change.
             return Health.up().withDetails(status).build();
         }
         return Boolean.TRUE.equals(status.get("executionAvailable"))
@@ -54,11 +81,14 @@ public class SandboxHealthIndicator implements HealthIndicator {
         SandboxRuntimeProbe.ProbeStatus probe = runtimeProbe.status();
         SandboxRunJournal.ReaperStatus reaper = journal.reaperStatus();
         boolean configured = properties.isLinuxBubblewrapMode();
-        boolean available = configured && probe.checked() && probe.available() && !journal.isBlocked();
+        Instant now = clock.instant();
+        boolean probeFresh = probe.isFreshAt(now, probeMaxAge);
+        boolean available = configured && probe.checked() && probe.available() && probeFresh && !journal.isBlocked();
         String reason = !configured ? disabledReason()
                 : journal.isBlocked() ? "cleanup_unconfirmed"
                 : !probe.checked() ? "backend_not_probed"
                 : !probe.available() ? probe.reason()
+                : !probeFresh ? "backend_probe_stale"
                 : "";
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -69,6 +99,8 @@ public class SandboxHealthIndicator implements HealthIndicator {
         result.put("reason", reason);
         result.put("startupProbeChecked", probe.checked());
         result.put("startupProbeAvailable", probe.available());
+        result.put("startupProbeFresh", probeFresh);
+        result.put("startupProbeAgeMs", probe.ageMillisAt(now));
         result.put("startupProbeAt", iso(probe.checkedAt()));
         result.put("startupProbeReason", probe.reason());
         result.put("lastReaperAttemptAt", iso(reaper.lastAttemptAt()));

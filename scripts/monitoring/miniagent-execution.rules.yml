@@ -1,0 +1,34 @@
+groups:
+  - name: miniagent.execution.safety
+    rules:
+      - alert: MiniAgentFileTargetQuarantined
+        expr: miniagent_execution_file_target_claims{state="quarantined"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A file target requires authoritative reconciliation"
+          description: "Keep the target blocked. Verify worker termination and the bound pre/post evidence before resolving it; elapsed time is not release authority."
+      - alert: MiniAgentFileTargetGlobalBlock
+        expr: miniagent_execution_file_target_global_block > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ambiguous file evidence blocks every new prepared write"
+          description: "Preserve the claim guard and receipts. Investigate the migration or invalid target evidence without deleting the safety barrier."
+      - alert: MiniAgentFileTargetStoreUnavailable
+        expr: miniagent_execution_file_target_store_available == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The file-target authority cannot be observed"
+          description: "Claim counts are unknown. Restore database connectivity and confirm a fresh successful observation; do not interpret NaN or a missing series as zero."
+      - alert: MiniAgentFileTargetObservationStale
+        expr: miniagent_execution_file_target_snapshot_age_seconds > 90
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "File-target safety observations are stale"
+          description: "Check database availability and the application scheduler. Separate scrape-target availability alerts are also required."

@@ -274,6 +274,26 @@ function desktopAction(check, result, observation, context) {
 export const businessValidators = Object.freeze({ news, search, 'ui-artifact': uiArtifact,
     'form-receipt': formReceipt, 'browser-action': browserAction, 'desktop-action': desktopAction });
 
+function safeLoopEvidence(value, checks) {
+    if (!value || value.schemaVersion !== 1) return null;
+    const count = key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 100000
+        ? value[key] : 0;
+    const traceObserved = value.traceObserved === true;
+    const completed = value.completed === true;
+    const continuedAfterFailure = value.continuedAfterFailure === true;
+    const continuedAfterRecovery = value.continuedAfterRecovery === true;
+    const failureEvents = count('failureEvents'), recoveryEvents = count('recoveryEvents'), replanEvents = count('replanEvents');
+    const recovered = value.recovered === true && traceObserved && failureEvents > 0 && recoveryEvents > 0
+        && continuedAfterFailure && continuedAfterRecovery && completed;
+    const uiVerified = checks.some(check => check.type === 'ui-artifact' && check.pass === true);
+    const reason = typeof value.traceFailure === 'string' && /^[A-Z][A-Z0-9_]{2,80}$/.test(value.traceFailure)
+        ? value.traceFailure : null;
+    return { traceObserved, traceFailure: traceObserved ? null : reason ?? 'TRACE_UNAVAILABLE',
+        stepCount: count('stepCount'), toolCalls: count('toolCalls'), failureEvents,
+        recoveryEvents, replanEvents, continuedAfterFailure, continuedAfterRecovery, completed, uiVerified, recovered,
+        verifiedAfterRecovery: recovered && uiVerified };
+}
+
 /** Never trust a model's passed/success fields or cached checkResults. Only the harness supplies observation. */
 export function assessCase(definition, capture, context, validators = businessValidators) {
     const checks = [];
@@ -305,7 +325,22 @@ export function assessCase(definition, capture, context, validators = businessVa
         validators[check.type](check, capture ?? {}, capture?.observation ?? {}, context);
     });
     return { id: definition.id, pass: checks.every(check => check.pass), elapsedMs: capture?.elapsedMs ?? null,
-        sloMs: definition.sloMs, evidenceSha256: digest(capture ?? null), checks };
+        sloMs: definition.sloMs, evidenceSha256: digest(capture ?? null), checks,
+        ...(capture?.observation?.executionLoop ? { loop: safeLoopEvidence(capture.observation.executionLoop, checks) } : {}) };
+}
+
+export function summarizeLoopResults(results) {
+    const loopResults = results.map(result => result.loop).filter(Boolean);
+    return { casesWithTrace: loopResults.filter(item => item.traceObserved).length,
+        casesWithoutTrace: results.filter(result => result.loop?.traceObserved !== true).length,
+        failureEvents: loopResults.reduce((sum, item) => sum + item.failureEvents, 0),
+        recoveryEvents: loopResults.reduce((sum, item) => sum + item.recoveryEvents, 0),
+        replanEvents: loopResults.reduce((sum, item) => sum + item.replanEvents, 0),
+        casesContinuedAfterFailure: loopResults.filter(item => item.continuedAfterFailure).length,
+        casesRecovered: loopResults.filter(item => item.recovered).length,
+        casesVerifiedAfterRecovery: loopResults.filter(item => item.verifiedAfterRecovery).length,
+        closedLoopPass: results.length > 0 && results.every(result => result.pass === true)
+            && results.some(result => result.loop?.verifiedAfterRecovery === true && result.loop.replanEvents > 0) };
 }
 
 export function assessRun(manifest, captures, context) {
@@ -322,13 +357,16 @@ export function assessRun(manifest, captures, context) {
             ...context, artifactDir: path.join(context.artifactRoot, definition.id),
             artifactIdentity: context.artifactIdentities?.[definition.id], nonce: context.nonces[definition.id]
         }, context.validators ?? businessValidators));
+    const loopSummary = summarizeLoopResults(results);
+    const pass = errors.length === 0 && results.every(result => result.pass);
     return { schemaVersion: 1, runId: context.runId, mode: context.mode,
         // An adapter's handwritten mode and a clean checkout do not attest a release.
         // A separate trusted CI signer and pinned inputs are required at verification time.
         releaseEligible: false,
         provenance: context.provenance, manifestSha256: digest(manifest),
-        expected: manifest.cases.length, completed: captures.length, errors, results,
-        pass: errors.length === 0 && results.every(result => result.pass) };
+        expected: manifest.cases.length, completed: captures.length, errors, results, loopSummary,
+        closedLoopPass: loopSummary.closedLoopPass,
+        pass, status: pass ? 'PASS' : 'FAIL' };
 }
 
 export function modelIdentityFingerprint(config) {

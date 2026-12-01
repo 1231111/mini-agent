@@ -21,7 +21,28 @@ public final class SandboxRuntimeProbe {
     private volatile ProbeStatus status = new ProbeStatus(false, false, null, "not_checked");
 
     /** Safe probe summary; the failure code never contains command output, paths, or secrets. */
-    public record ProbeStatus(boolean checked, boolean available, Instant checkedAt, String reason) { }
+    public record ProbeStatus(boolean checked, boolean available, Instant checkedAt, String reason) {
+        /** A successful probe is usable only for a bounded interval. */
+        public boolean isFreshAt(Instant now, java.time.Duration maxAge) {
+            if (!checked || checkedAt == null || now == null || maxAge == null || maxAge.isNegative() || maxAge.isZero()) return false;
+            try {
+                java.time.Duration age = java.time.Duration.between(checkedAt, now);
+                return !age.isNegative() && age.compareTo(maxAge) <= 0;
+            } catch (RuntimeException invalidClock) {
+                return false;
+            }
+        }
+
+        public long ageMillisAt(Instant now) {
+            if (checkedAt == null || now == null) return -1;
+            try {
+                java.time.Duration age = java.time.Duration.between(checkedAt, now);
+                return age.isNegative() ? -1 : age.toMillis();
+            } catch (RuntimeException invalidClock) {
+                return -1;
+            }
+        }
+    }
 
     @Autowired
     public SandboxRuntimeProbe(SandboxProperties properties, AgentDataPaths ignoredDataPaths) {
@@ -41,6 +62,10 @@ public final class SandboxRuntimeProbe {
 
     @PostConstruct
     void validateSelectedBackendAtStartup() {
+        // Validate every configured mode before deciding that it is disabled.
+        // A typo or retired backend must fail startup rather than silently
+        // becoming a healthy-looking disabled execution path.
+        properties.requireValid();
         if (!properties.isLinuxBubblewrapMode()) return;
         try {
             verifyAvailable();
@@ -53,13 +78,9 @@ public final class SandboxRuntimeProbe {
     public void verifyAvailable() throws IOException {
         Instant checkedAt = clock.instant();
         try {
-            if ("docker".equalsIgnoreCase(properties.getMode())) {
-                throw new IOException("Docker sandbox mode is retired and unsupported");
-            }
+            validateConfigurationForProbe();
             if (!properties.isLinuxBubblewrapMode())
                 throw new IOException("no production sandbox backend is selected; sandbox_exec remains disabled");
-            try { properties.requireValid(); }
-            catch (IllegalStateException invalid) { throw new IOException(invalid.getMessage(), invalid); }
             linuxBubblewrap.probe(properties);
             status = new ProbeStatus(true, true, checkedAt, "");
         } catch (IOException | RuntimeException unavailable) {
@@ -73,6 +94,11 @@ public final class SandboxRuntimeProbe {
     @Scheduled(fixedDelayString = "${agent.tools.sandbox.health-probe-delay-ms:60000}",
             initialDelayString = "${agent.tools.sandbox.health-probe-delay-ms:60000}")
     public void refreshSelectedBackendStatus() {
+        try { properties.requireValid(); }
+        catch (RuntimeException invalid) {
+            status = new ProbeStatus(true, false, clock.instant(), "backend_configuration_failed");
+            return;
+        }
         if (!properties.isLinuxBubblewrapMode()) return;
         try { verifyAvailable(); }
         catch (IOException | RuntimeException unavailable) {
@@ -82,9 +108,22 @@ public final class SandboxRuntimeProbe {
 
     public ProbeStatus status() { return status; }
 
+    private void validateConfigurationForProbe() throws IOException {
+        try {
+            properties.requireValid();
+        } catch (IllegalStateException invalid) {
+            throw new ConfigurationFailure(invalid.getMessage(), invalid);
+        }
+    }
+
     private static String reasonCode(Throwable failure) {
+        if (failure instanceof ConfigurationFailure) return "backend_configuration_failed";
         if (failure instanceof SecurityException) return "backend_policy_failure";
         if (failure instanceof IOException) return "backend_probe_failed";
         return "backend_configuration_failed";
+    }
+
+    private static final class ConfigurationFailure extends IOException {
+        private ConfigurationFailure(String message, Throwable cause) { super(message, cause); }
     }
 }

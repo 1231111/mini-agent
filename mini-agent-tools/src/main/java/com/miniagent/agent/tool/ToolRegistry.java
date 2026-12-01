@@ -1,6 +1,7 @@
 package com.miniagent.agent.tool;
 
 import com.miniagent.agent.effect.EffectExecutionContext;
+import com.miniagent.agent.effect.EffectObserver;
 import com.miniagent.agent.effect.PreparedToolExecution;
 
 import lombok.extern.slf4j.Slf4j;
@@ -276,12 +277,56 @@ public class ToolRegistry {
         var after = action.observer().capture(action.contract());
         var observation = action.observer().classify(action.contract(), action.before(), after);
         if (!result.isSuccess() && observation.outcome() == com.miniagent.agent.effect.EffectObserver.Outcome.APPLIED) {
-            observation = new com.miniagent.agent.effect.EffectObserver.EffectObservation(
+            observation = new EffectObserver.EffectObservation(
                     com.miniagent.agent.effect.EffectObserver.Outcome.INDETERMINATE,
                     observation.authority(), action.before(), after, "RESULT_UNCONFIRMED");
         }
+        CompletionHandle completion = result.isSuccess()
+                && observation.authority() == EffectObserver.Authority.AUTHORITATIVE
+                && observation.outcome() == EffectObserver.Outcome.APPLIED
+                ? new CompletionHandle(this, action, observation) : null;
         return new PreparedToolExecution(result, action.contract(), action.observer(),
-                action.before(), after, observation);
+                action.before(), after, observation, completion);
+    }
+
+    /**
+     * Complete process-local bookkeeping only after the caller has durably
+     * committed this exact execution's successful paired observations. The
+     * opaque handle binds the original observation; it is not itself durable
+     * proof and does not enable a strict or production writer.
+     */
+    public void acknowledgePreparedCompletion(CompletionHandle handle) {
+        Objects.requireNonNull(handle, "handle");
+        synchronized (handle) {
+            if (handle.registry != this || handle.state != CompletionState.PENDING)
+                throw new IllegalStateException("PREPARED_COMPLETION_HANDLE_INVALID_OR_CONSUMED");
+            // A callback may partly complete before throwing. Never replay it.
+            handle.state = CompletionState.ACKNOWLEDGING;
+        }
+        try {
+            handle.action.finalizeObservation(handle.observation);
+            synchronized (handle) { handle.state = CompletionState.ACKNOWLEDGED; }
+        } catch (RuntimeException | Error failure) {
+            synchronized (handle) { handle.state = CompletionState.FAILED; }
+            throw failure;
+        }
+    }
+
+    private enum CompletionState { PENDING, ACKNOWLEDGING, ACKNOWLEDGED, FAILED }
+
+    /** Registry-issued, one-shot completion capability; exposes no callback. */
+    public static final class CompletionHandle {
+        private final ToolRegistry registry;
+        private final PreparedEffectAction action;
+        private final EffectObserver.EffectObservation observation;
+        private CompletionState state = CompletionState.PENDING;
+
+        private CompletionHandle(ToolRegistry registry, PreparedEffectAction action,
+                                 EffectObserver.EffectObservation observation) {
+            this.registry = registry;
+            this.action = action;
+            this.observation = observation;
+        }
     }
 
     /** A registry-bound one-shot handle exposes observation metadata, never executable callbacks. */

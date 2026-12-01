@@ -1,7 +1,6 @@
 package com.miniagent.agent.tool;
 
 import com.miniagent.agent.tool.impl.HtmlToDocxParams;
-import com.miniagent.common.io.AtomicFiles;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.apache.poi.xwpf.usermodel.XWPFRun;
@@ -12,8 +11,6 @@ import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLEditorKit;
 import javax.swing.text.html.parser.ParserDelegator;
 import java.io.StringReader;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Set;
@@ -21,29 +18,21 @@ import java.util.Set;
 /** Converts supported HTML blocks and inline emphasis in source order, without fetching external resources. */
 @Component
 public class HtmlToDocxTool {
-    public String handle(HtmlToDocxParams params) {
-        try {
-            DocumentResourceBudget.requireText(params.getHtmlContent(), "HTML content");
-            DocumentResourceBudget.requireText(params.getTitle(), "title");
-            DocumentResourceBudget.requireText(params.getAuthor(), "author");
-            Path target = BuiltinTools.resolveOutputPath(params.getPath());
-            try (XWPFDocument document = new XWPFDocument()) {
-                WriteDocxTool.initializeStyles(document);
-                if (params.getTitle() != null) document.getProperties().getCoreProperties().setTitle(params.getTitle());
-                if (params.getAuthor() != null) document.getProperties().getCoreProperties().setCreator(params.getAuthor());
-                HtmlWriter writer = new HtmlWriter(document, params.isPreserveStylesOrDefault());
-                new ParserDelegator().parse(new StringReader(params.getHtmlContent() == null ? "" : params.getHtmlContent()),
-                        writer, true);
-                // Swing's HTML parser can catch callback exceptions; never commit a partially converted document.
-                writer.requireCompleted();
-                DocumentResourceBudget.write(target, document::write);
-            }
-            return "{\"success\":true,\"path\":\"" + BuiltinTools.jsonEscape(target.toString().replace('\\', '/'))
-                    + "\",\"size\":" + Files.size(target)
-                    + ",\"message\":\"HTML正文已按顺序转换；支持标题、段落、列表和粗体斜体，不支持CSS布局与外部资源\"}";
-        } catch (Exception failure) {
-            return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED,
-                    "HTML转Word文档失败: " + failure.getMessage(), false).legacyText();
+    /** Render once in memory; publication is owned by the prepared effect adapter. */
+    byte[] renderBytes(HtmlToDocxParams params) throws Exception {
+        DocumentResourceBudget.requireText(params.getHtmlContent(), "HTML content");
+        DocumentResourceBudget.requireText(params.getTitle(), "title");
+        DocumentResourceBudget.requireText(params.getAuthor(), "author");
+        try (XWPFDocument document = new XWPFDocument()) {
+            WriteDocxTool.initializeStyles(document);
+            if (params.getTitle() != null) document.getProperties().getCoreProperties().setTitle(params.getTitle());
+            if (params.getAuthor() != null) document.getProperties().getCoreProperties().setCreator(params.getAuthor());
+            HtmlWriter writer = new HtmlWriter(document, params.isPreserveStylesOrDefault());
+            new ParserDelegator().parse(new StringReader(params.getHtmlContent() == null ? "" : params.getHtmlContent()),
+                    writer, true);
+            // Swing's HTML parser can catch callback exceptions; never commit a partially converted document.
+            writer.requireCompleted();
+            return DocumentResourceBudget.serialize(document::write);
         }
     }
 
@@ -62,7 +51,7 @@ public class HtmlToDocxTool {
         private int runs;
         private int textChars;
         private int depth;
-        private IllegalArgumentException budgetFailure;
+        private RuntimeException budgetFailure;
 
         HtmlWriter(XWPFDocument document, boolean preserveStyles) {
             this.document = document;
@@ -138,11 +127,17 @@ public class HtmlToDocxTool {
 
         private void countNode() {
             requireCompleted();
+            try {
+                DocumentResourceBudget.requireActive();
+            } catch (RuntimeException stopped) {
+                budgetFailure = stopped;
+                throw stopped;
+            }
             if (Thread.currentThread().isInterrupted()) throw exceeded("HTML 转换已取消");
             if (++nodes > DocumentResourceBudget.MAX_XML_ELEMENTS) throw exceeded("HTML 节点数超过安全上限");
         }
 
-        private IllegalArgumentException exceeded(String message) {
+        private RuntimeException exceeded(String message) {
             if (budgetFailure == null) budgetFailure = new IllegalArgumentException(message);
             return budgetFailure;
         }

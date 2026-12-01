@@ -991,9 +991,43 @@ public class BrowserService {
         return !isolatedWorker ? delegate(sessionId, worker -> worker.scroll(sessionId, direction))
                 : onSessionActor(sessionId, () -> scrollOnActor(sessionId, direction));
     }
+    /**
+     * Legacy pathname screenshot entry is deliberately closed. User artifacts
+     * must be admitted by the prepared-effect tool adapter below.
+     */
     public String screenshot(String sessionId, Path workspaceRoot) {
-        return !isolatedWorker ? delegate(sessionId, worker -> worker.screenshot(sessionId, workspaceRoot))
-                : onSessionActor(sessionId, () -> screenshotOnActor(sessionId, workspaceRoot));
+        return browserError("DEPENDENCY_UNAVAILABLE",
+                "浏览器截图必须通过受控 prepared 写入管道派发");
+    }
+
+    /** Immutable in-memory screenshot captured by the browser actor. */
+    public record ScreenshotArtifact(byte[] bytes, String url, String error) {
+        public ScreenshotArtifact(byte[] bytes, String url) { this(bytes, url, null); }
+        public ScreenshotArtifact {
+            bytes = bytes == null ? new byte[0] : bytes.clone();
+            url = StringUtils.defaultString(url);
+        }
+        @Override public byte[] bytes() { return bytes.clone(); }
+    }
+
+    /** Capture without accepting a target path or allowing the actor to write one. */
+    public ScreenshotArtifact screenshotArtifact(String sessionId) {
+        if (!isolatedWorker) {
+            BrowserService worker = workerFor(sessionId);
+            return worker == null ? new ScreenshotArtifact(null, "", unavailableWorkerError())
+                    : worker.screenshotArtifact(sessionId);
+        }
+        AtomicReference<ScreenshotArtifact> captured = new AtomicReference<>();
+        String delivered = onSessionActor(sessionId, () -> {
+            ScreenshotArtifact artifact = screenshotArtifactOnActor(sessionId);
+            captured.set(artifact);
+            return "OK";
+        });
+        ScreenshotArtifact artifact = captured.get();
+        if (artifact == null || !("OK".equals(delivered)
+                || delivered.startsWith("OK\n[浏览器登录态恢复警告]")))
+            return new ScreenshotArtifact(null, "", delivered);
+        return artifact;
     }
     public String close(String sessionId) {
         if (!isolatedWorker) return delegate(sessionId, worker -> worker.close(sessionId));
@@ -2608,15 +2642,10 @@ public class BrowserService {
     /**
      * 截图
      */
-    private String screenshotOnActor(String sessionId, Path workspaceRoot) {
+    private ScreenshotArtifact screenshotArtifactOnActor(String sessionId) {
         pageLock.lock();
         try {
             Page page = getPage(sessionId);
-            Path target = screenshotOutputPath(workspaceRoot, sessionId);
-            String baseName = target.getFileName().toString().replaceFirst("\\.png$", "");
-            target = target.resolveSibling(baseName + "_" + java.util.UUID.randomUUID() + ".png");
-            String filename = target.getFileName().toString();
-            Path root = workspaceRoot.toAbsolutePath().normalize();
             byte[] screenshot = page.screenshot(new Page.ScreenshotOptions().setFullPage(false));
             PointerPosition pointer = lastPointerPositions.get(sessionId);
             if (pointer != null) {
@@ -2626,28 +2655,14 @@ public class BrowserService {
                     log.debug("截图指针高亮渲染失败，保留原截图: {}", overlayError.getMessage());
                 }
             }
-            Files.createDirectories(root);
-            Files.write(target, screenshot);
-            var result = resultJson.createObjectNode().put("success", true)
-                    .put("message", String.format(MessageConstants.BROWSER_SCREENSHOT_SAVED, "workspace/" + filename))
-                    .put("path", target.toString()).put("url", page.url());
-            result.putArray("tool_images").addObject().put("path", target.toString()).put("mimeType", "image/png");
-            return result.toString();
+            return new ScreenshotArtifact(screenshot, page.url());
         } catch (Exception e) {
-            return browserError("EXECUTION_FAILED", String.format(MessageConstants.BROWSER_SCREENSHOT_FAILED, e.getMessage()));
+            return new ScreenshotArtifact(null, "",
+                    browserError("EXECUTION_FAILED", String.format(MessageConstants.BROWSER_SCREENSHOT_FAILED,
+                            e.getMessage())));
         } finally {
             pageLock.unlock();
         }
-    }
-
-    static Path screenshotOutputPath(Path workspaceRoot, String sessionId) throws IOException {
-        if (workspaceRoot == null) throw new IOException("workspace 路径为空");
-        String safeSessionId = String.valueOf(sessionId == null ? "default" : sessionId)
-                .replaceAll("[^a-zA-Z0-9._-]", "_");
-        Path root = workspaceRoot.toAbsolutePath().normalize();
-        Path target = root.resolve("screenshot_" + safeSessionId + ".png").normalize();
-        if (!target.startsWith(root)) throw new IOException("截图路径超出 workspace");
-        return target;
     }
 
     static byte[] applyPointerSpotlight(byte[] screenshotBytes, double x, double y,
@@ -2834,7 +2849,10 @@ public class BrowserService {
             return ArticleExtractionResult.failed(browserError("EMPTY_RESULT", String.format(MessageConstants.BROWSER_EXTRACT_EMPTY,
                     page.url())));
         }
-        body = localizeImages(page, body, imageDir);
+        // Image localization used to create an unjournaled sibling directory and
+        // write downloaded/screenshot bytes from inside extraction. Keep source
+        // URLs in the Markdown and let an explicit, separately prepared artifact
+        // operation handle any future media publication.
         String url = extracted.path("url").asText("");
         WebSearchService.PageMetadata metadata = WebSearchService.extractPageMetadata(
                 extracted.path("metadataHtml").asText(""), url);
@@ -3024,159 +3042,6 @@ public class BrowserService {
         } catch (Exception e) {
             return url;
         }
-    }
-
-    private String localizeImages(Page page, String md, Path imageDir) {
-        if (imageDir == null || StringUtils.isBlank(md)) {
-            return md;
-        }
-        Matcher m = EXTRACT_MD_IMG.matcher(md);
-        if (!m.find()) {
-            return md;
-        }
-        try {
-            Files.createDirectories(imageDir);
-        } catch (IOException e) {
-            log.warn("无法创建图片目录 {}: {}", imageDir, e.getMessage());
-            return md;
-        }
-        String dirName = imageDir.getFileName().toString();
-        Map<String, String> cache = new LinkedHashMap<>();
-        int n = 0;
-        m.reset();
-        StringBuilder out = new StringBuilder();
-        while (m.find()) {
-            String alt = m.group(1);
-            String url = m.group(2);
-            String local = cache.get(url);
-            if (local == null) {
-                if (n >= EXTRACT_MAX_IMAGES) {
-                    local = url;
-                } else {
-                    n++;
-                    local = saveExtractImage(page, url, imageDir, dirName, n);
-                    if (local == null) {
-                        local = url;
-                    }
-                }
-                cache.put(url, local);
-            }
-            m.appendReplacement(out, Matcher.quoteReplacement(
-                    "![" + alt + "](" + local + ")"));
-        }
-        m.appendTail(out);
-        log.info("抽取图片 {} 张目录={}", cache.size(), imageDir);
-        return out.toString();
-    }
-
-    private String saveExtractImage(Page page, String url, Path imageDir,
-                                    String dirName, int index) {
-        String fileName = "img_" + String.format("%03d", index);
-        if (url.startsWith(EXTRACT_BLOCK_IMG_PREFIX)) {
-            String id = url.substring(EXTRACT_BLOCK_IMG_PREFIX.length());
-            Path dest = imageDir.resolve(fileName + ".png");
-            if (screenshotBlock(page, id, dest)) {
-                return dirName + "/" + dest.getFileName();
-            }
-            return null;
-        }
-        if (!allowExtractImageUrl(page.url(), url) || networkGuard.validateUrl(url) != null) {
-            return screenshotFallback(page, url, imageDir, dirName, fileName);
-        }
-        try {
-            APIResponse resp = page.request().get(url, RequestOptions.create()
-                    .setTimeout(EXTRACT_IMAGE_TIMEOUT_MS)
-                    // APIRequestContext does not pass through BrowserContext.route; never follow unchecked redirects.
-                    .setMaxRedirects(0)
-                    .setHeader("Referer", page.url()));
-            byte[] body = resp.body();
-            String ct = "";
-            Map<String, String> headers = resp.headers();
-            if (headers != null) {
-                for (Map.Entry<String, String> e : headers.entrySet()) {
-                    if ("content-type".equalsIgnoreCase(e.getKey())) {
-                        ct = StringUtils.defaultString(e.getValue());
-                        break;
-                    }
-                }
-            }
-            if (resp.status() < 200 || resp.status() >= 300
-                    || body == null || body.length == 0
-                    || body.length > EXTRACT_IMAGE_MAX_BYTES
-                    || !ct.toLowerCase(Locale.ROOT).startsWith("image/")) {
-                return screenshotFallback(
-                        page, url, imageDir, dirName, fileName);
-            }
-            String ext = imageExt(ct);
-            Path dest = imageDir.resolve(fileName + ext);
-            Files.write(dest, body);
-            return dirName + "/" + dest.getFileName();
-        } catch (Exception e) {
-            log.warn("下载图片失败: {}", e.getMessage());
-            return screenshotFallback(page, url, imageDir, dirName, fileName);
-        }
-    }
-
-    private String screenshotFallback(Page page, String url, Path imageDir,
-                                      String dirName, String fileName) {
-        Path dest = imageDir.resolve(fileName + ".png");
-        String sel = "img[src=\"" + cssAttr(url) + "\"]";
-        try {
-            Locator loc = page.locator(sel);
-            if (loc.count() == 0) {
-                return null;
-            }
-            loc.first().scrollIntoViewIfNeeded();
-            loc.first().screenshot(new Locator.ScreenshotOptions().setPath(dest));
-            return dirName + "/" + dest.getFileName();
-        } catch (Exception e) {
-            log.warn("截取图片失败: {}", e.getMessage());
-            return null;
-        }
-    }
-
-    private boolean screenshotBlock(Page page, String blockId, Path dest) {
-        if (blockId == null || !blockId.matches("[A-Za-z0-9_-]{1,80}")) {
-            return false;
-        }
-        String sel = "[data-block-id=\"" + blockId
-                + "\"], [data-record-id=\"" + blockId + "\"]";
-        try {
-            Locator loc = page.locator(sel);
-            if (loc.count() == 0) {
-                return false;
-            }
-            loc.first().scrollIntoViewIfNeeded();
-            loc.first().screenshot(new Locator.ScreenshotOptions().setPath(dest));
-            return Files.exists(dest);
-        } catch (Exception e) {
-            log.warn("截取图片块失败 id={}: {}", blockId, e.getMessage());
-            return false;
-        }
-    }
-
-    private static String imageExt(String contentType) {
-        String ct = contentType.toLowerCase(Locale.ROOT);
-        if (ct.contains("jpeg") || ct.contains("jpg")) {
-            return ".jpg";
-        }
-        if (ct.contains("gif")) {
-            return ".gif";
-        }
-        if (ct.contains("webp")) {
-            return ".webp";
-        }
-        if (ct.contains("svg")) {
-            return ".svg";
-        }
-        return ".png";
-    }
-
-    private static String cssAttr(String value) {
-        if (value == null) {
-            return "";
-        }
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private static boolean allowExtractImageUrl(String pageUrl, String imgUrl) {

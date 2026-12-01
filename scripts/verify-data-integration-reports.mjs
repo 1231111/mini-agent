@@ -21,8 +21,8 @@ try {
     else {
         const manifest = readDataManifest(repository, manifestPath);
         const summary = validateDataReports(discoverDataTests(repository), evidenceDir || repository,
-            { layout: evidenceDir ? 'isolated' : 'module-target', manifest });
-        console.log(JSON.stringify({ status: 'PASS', runId: manifest.runId, ...summary }));
+            { layout: evidenceDir ? 'isolated' : 'module-target', manifest, requireCompleted: true });
+        console.log(JSON.stringify({ status: 'PASS', releaseEligible: false, runId: manifest.runId, ...summary }));
     }
 } catch (error) {
     console.error(error.message);

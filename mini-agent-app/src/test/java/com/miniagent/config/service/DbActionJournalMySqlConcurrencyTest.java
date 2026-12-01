@@ -280,6 +280,109 @@ class DbActionJournalMySqlConcurrencyTest {
     }
 
     @Test
+    void sandboxJournalConcurrentReservationHasExactlyOneWinnerOnMysql() throws Exception {
+        var request = sandboxRequest("concurrent-reservation", digest("sandbox-input"));
+        var provider = sandboxProviderBinding();
+        var sandboxFirst = new DbSandboxOperationJournal(firstDataSource,
+                new DataSourceTransactionManager(firstDataSource));
+        var sandboxSecond = new DbSandboxOperationJournal(secondDataSource,
+                new DataSourceTransactionManager(secondDataSource));
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+            Future<com.miniagent.agent.sandbox.managed.SandboxOperationJournal.Reservation> firstReservation =
+                    workers.submit(() -> sandboxReserveWhenReleased(sandboxFirst, request, provider, ready, start));
+            Future<com.miniagent.agent.sandbox.managed.SandboxOperationJournal.Reservation> secondReservation =
+                    workers.submit(() -> sandboxReserveWhenReleased(sandboxSecond, request, provider, ready, start));
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            var firstResult = firstReservation.get(20, TimeUnit.SECONDS);
+            var secondResult = secondReservation.get(20, TimeUnit.SECONDS);
+            assertThat(firstResult.newlyReserved() ^ secondResult.newlyReserved()).isTrue();
+        }
+
+        String executionDigest = DbSandboxOperationJournal.executionDigest(request.identity());
+        JdbcTemplate jdbc = new JdbcTemplate(firstDataSource);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_sandbox_execution WHERE execution_digest=?",
+                Integer.class, executionDigest)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_sandbox_execution_event WHERE execution_digest=?",
+                Integer.class, executionDigest)).isEqualTo(1);
+    }
+
+    @Test
+    void sandboxDispatchIntentCasCommitsOutsideRollbackAndReloadsAfterRestart() {
+        var request = sandboxRequest("requires-new-cas", digest("sandbox-input"));
+        var provider = sandboxProviderBinding();
+        var sandboxFirst = new DbSandboxOperationJournal(firstDataSource,
+                new DataSourceTransactionManager(firstDataSource));
+        var sandboxRestarted = new DbSandboxOperationJournal(secondDataSource,
+                new DataSourceTransactionManager(secondDataSource));
+
+        new TransactionTemplate(new DataSourceTransactionManager(firstDataSource)).executeWithoutResult(outer -> {
+            new JdbcTemplate(firstDataSource).queryForObject("SELECT 1", Integer.class);
+            var reserved = sandboxFirst.reserve(request, provider).entry();
+            var dispatchIntent = sandboxFirst.markDispatchIntent(reserved);
+            assertThat(dispatchIntent.state()).isEqualTo(com.miniagent.agent.sandbox.managed.SandboxOperationJournal.State.DISPATCH_INTENT);
+            outer.setRollbackOnly();
+        });
+
+        var recovered = sandboxRestarted.find(request.identity()).orElseThrow();
+        assertThat(recovered.state()).isEqualTo(com.miniagent.agent.sandbox.managed.SandboxOperationJournal.State.DISPATCH_INTENT);
+        var submission = new com.miniagent.agent.sandbox.spi.SandboxSubmission(
+                com.miniagent.agent.sandbox.spi.SandboxSubmission.Disposition.UNKNOWN_AFTER_DISPATCH,
+                null, java.time.Instant.now(), null);
+        var unknown = sandboxRestarted.recordSubmission(recovered, submission);
+        assertThat(unknown.state()).isEqualTo(com.miniagent.agent.sandbox.managed.SandboxOperationJournal.State.UNKNOWN);
+        assertThatThrownBy(() -> sandboxRestarted.recordSubmission(recovered, submission))
+                .isInstanceOf(IllegalStateException.class).hasMessage("SANDBOX_JOURNAL_STALE_VERSION");
+        var afterRestart = new DbSandboxOperationJournal(firstDataSource,
+                new DataSourceTransactionManager(firstDataSource)).find(request.identity()).orElseThrow();
+        assertThat(afterRestart).isEqualTo(unknown);
+        assertThat(new JdbcTemplate(firstDataSource).queryForObject(
+                "SELECT COUNT(*) FROM agent_sandbox_execution_event WHERE execution_digest=?", Integer.class,
+                DbSandboxOperationJournal.executionDigest(request.identity()))).isEqualTo(3);
+    }
+
+    @Test
+    void sandboxUnknownAndCancellationNeverGrantRedispatchAndRejectRequestOrTrustConflicts() {
+        var request = sandboxRequest("unknown-cancel", digest("sandbox-input"));
+        var provider = sandboxProviderBinding();
+        var sandboxFirst = new DbSandboxOperationJournal(firstDataSource,
+                new DataSourceTransactionManager(firstDataSource));
+        var sandboxSecond = new DbSandboxOperationJournal(secondDataSource,
+                new DataSourceTransactionManager(secondDataSource));
+
+        var reserved = sandboxFirst.reserve(request, provider);
+        assertThat(reserved.newlyReserved()).isTrue();
+        var intent = sandboxFirst.markDispatchIntent(reserved.entry());
+        var uncertain = sandboxFirst.recordSubmission(intent, new com.miniagent.agent.sandbox.spi.SandboxSubmission(
+                com.miniagent.agent.sandbox.spi.SandboxSubmission.Disposition.UNKNOWN_AFTER_DISPATCH,
+                null, java.time.Instant.now(), null));
+        assertThat(sandboxSecond.reserve(request, provider).newlyReserved()).isFalse();
+        assertThatThrownBy(() -> sandboxSecond.markDispatchIntent(uncertain))
+                .isInstanceOf(IllegalStateException.class).hasMessage("SANDBOX_DISPATCH_INTENT_ALREADY_USED");
+
+        var cancelIntent = sandboxSecond.requestCancellation(uncertain);
+        assertThat(cancelIntent.state()).isEqualTo(com.miniagent.agent.sandbox.managed.SandboxOperationJournal.State.CANCEL_INTENT);
+        assertThat(cancelIntent.cancellationRequested()).isTrue();
+        assertThat(sandboxFirst.requestCancellation(cancelIntent)).isEqualTo(cancelIntent);
+        assertThatThrownBy(() -> sandboxFirst.markDispatchIntent(cancelIntent))
+                .isInstanceOf(IllegalStateException.class).hasMessage("SANDBOX_DISPATCH_INTENT_ALREADY_USED");
+
+        var changedRequest = sandboxRequest(request.identity(), digest("different-sandbox-input"));
+        assertThatThrownBy(() -> sandboxFirst.reserve(changedRequest, provider))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("SANDBOX_IDEMPOTENCY_REQUEST_OR_TRUST_CONFLICT");
+        var changedTrust = new com.miniagent.agent.sandbox.managed.SandboxOperationJournal.ProviderBinding(
+                provider.providerId(), provider.descriptorSha256(), digest("different-acceptance-evidence"));
+        assertThatThrownBy(() -> sandboxSecond.reserve(request, changedTrust))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("SANDBOX_IDEMPOTENCY_REQUEST_OR_TRUST_CONFLICT");
+        assertThat(sandboxFirst.find(request.identity()).orElseThrow()).isEqualTo(cancelIntent);
+    }
+
+    @Test
     void nonIdempotentActionRetriesOnlyAfterPairedNoDispatchEvidence() {
         GoalQueue queue = new GoalQueue(new JdbcTemplate(firstDataSource));
         GoalQueue.Goal goal = newClaim(queue);
@@ -877,6 +980,44 @@ class DbActionJournalMySqlConcurrencyTest {
         ready.countDown();
         if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("claim start timed out");
         return journal.claimEffect(key, "http_post", argumentsHash);
+    }
+
+    private static com.miniagent.agent.sandbox.managed.SandboxOperationJournal.Reservation sandboxReserveWhenReleased(
+            DbSandboxOperationJournal journal,
+            com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request,
+            com.miniagent.agent.sandbox.managed.SandboxOperationJournal.ProviderBinding provider,
+            CountDownLatch ready, CountDownLatch start) throws InterruptedException {
+        ready.countDown();
+        if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("sandbox reserve start timed out");
+        return journal.reserve(request, provider);
+    }
+
+    private static com.miniagent.agent.sandbox.spi.SandboxExecutionRequest sandboxRequest(String purpose, String inputDigest) {
+        return sandboxRequest(new com.miniagent.agent.sandbox.spi.SandboxExecutionIdentity("mysql-it-tenant", "mysql-it-owner",
+                "session-" + purpose, UUID.randomUUID(), UUID.randomUUID()), inputDigest);
+    }
+
+    private static com.miniagent.agent.sandbox.spi.SandboxExecutionRequest sandboxRequest(
+            com.miniagent.agent.sandbox.spi.SandboxExecutionIdentity identity, String inputDigest) {
+        var limits = new com.miniagent.agent.sandbox.spi.SandboxResourceLimits(
+                1_000, 64L * 1024 * 1024, 64L * 1024 * 1024, 4, 30_000, 1024L * 1024);
+        var policy = new com.miniagent.agent.sandbox.spi.SandboxExecutionPolicy("mysql-test-policy", "v1",
+                java.util.Set.of(com.miniagent.agent.sandbox.spi.SandboxCapability.DISPOSABLE_MICRO_VM,
+                        com.miniagent.agent.sandbox.spi.SandboxCapability.NETWORK_ISOLATION),
+                java.util.Set.of("python"), java.util.Set.of(), java.util.Set.of(), limits,
+                1024L * 1024, 16, false,
+                new com.miniagent.agent.sandbox.spi.SandboxEgressPolicy(
+                        com.miniagent.agent.sandbox.spi.SandboxEgressPolicy.Mode.DENY_ALL, null, List.of()), 60_000);
+        return new com.miniagent.agent.sandbox.spi.SandboxExecutionRequest(identity,
+                new com.miniagent.agent.sandbox.spi.SandboxInputArtifact("mysql-test-input", inputDigest, 1, 1), policy,
+                new com.miniagent.agent.sandbox.spi.SandboxCommand("python",
+                        List.of(com.miniagent.agent.sandbox.spi.SandboxCommandArgument.workspacePath("main.py")),
+                        "workspace", java.util.Set.of()), limits);
+    }
+
+    private static com.miniagent.agent.sandbox.managed.SandboxOperationJournal.ProviderBinding sandboxProviderBinding() {
+        return new com.miniagent.agent.sandbox.managed.SandboxOperationJournal.ProviderBinding("mysql-it-local-vm",
+                digest("mysql-it-provider-descriptor"), digest("mysql-it-provider-acceptance-evidence"));
     }
 
     private static AppendOutcome appendWhenReleased(DbActionJournal journal, ActionJournalEntry entry,

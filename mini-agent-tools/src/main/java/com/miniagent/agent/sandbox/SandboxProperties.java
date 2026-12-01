@@ -40,7 +40,8 @@ public class SandboxProperties {
             errors.add("Docker sandbox mode is retired and unsupported; sandbox_exec remains disabled");
             return List.copyOf(errors);
         }
-        if (!List.of("disabled", "test", "linux-bwrap").contains(mode)) errors.add("sandbox mode must be disabled, test, or linux-bwrap");
+        if (!"disabled".equals(mode) && !isTestOnlyMode() && !isLinuxBubblewrapMode())
+            errors.add("sandbox mode must be disabled, test, or linux-bwrap");
         if (workerId == null || !workerId.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")) errors.add("sandbox worker-id must be a stable local worker identifier");
         if (isLinuxBubblewrapMode()) {
             if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux"))

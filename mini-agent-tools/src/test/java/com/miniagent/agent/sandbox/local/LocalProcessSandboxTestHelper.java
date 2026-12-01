@@ -65,7 +65,9 @@ public final class LocalProcessSandboxTestHelper {
             return;
         }
         if ("submit".equals(action)) {
-            if (System.getenv("PATH") != null) {
+            if ("claims-rejected".equals(mode)) {
+                response.put("disposition", "REJECTED_BEFORE_DISPATCH").put("rejectionCode", "HELPER_REJECTED");
+            } else if (System.getenv("PATH") != null) {
                 response.put("disposition", "REJECTED_BEFORE_DISPATCH").put("rejectionCode", "ENV_NOT_CLEAN");
             } else {
                 response.put("disposition", "ACCEPTED").put("operationId", "op-test-1")

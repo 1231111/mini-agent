@@ -1,6 +1,8 @@
 package com.miniagent.agent.web;
 
 import com.sun.net.httpserver.HttpServer;
+import com.miniagent.config.storage.ControlledMediaPublisher;
+import com.miniagent.common.context.OwnerContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -17,12 +19,18 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.*;
 
 class ImageProviderLifecycleTest {
     private HttpServer server;
-    @AfterEach void stop() { if (server != null) server.stop(0); }
+    @AfterEach void stop() {
+        if (server != null) server.stop(0);
+        OwnerContext.clearCurrentUser();
+        OwnerContext.clearCurrentTenant();
+    }
 
     private static class StubService extends ImageGenerationService {
         final List<String> calls = new CopyOnWriteArrayList<>();
@@ -31,10 +39,13 @@ class ImageProviderLifecycleTest {
         String mode;
         StubService(String mode) throws Exception {
             this.mode = mode;
+            OwnerContext.setCurrentUser(7L);
+            OwnerContext.setCurrentTenant("fixture-tenant");
             field(this, "configuredBackend", "chatanywhere");
             field(this, "chatAnywhereKey", "test-placeholder");
             field(this, "mimoKey", "test-placeholder");
             field(this, "pollinationsEnabled", false);
+            field(this, "mediaPublisher", (ControlledMediaPublisher) artifact -> "/api/generated-media/7/fixture.png");
         }
         @Override long backendWaitSeconds(String backend) { return 1; }
         @Override protected String invokeBackend(String backend, String prompt, String size) throws Exception {
@@ -56,6 +67,44 @@ class ImageProviderLifecycleTest {
         assertThat(service.interrupted.await(2, TimeUnit.SECONDS)).isTrue();
     }
 
+    @Test void missingControlledPublisherStopsBeforeAnyProviderCall() throws Exception {
+        StubService service = new StubService("block");
+        field(service, "mediaPublisher", null);
+        assertThat(service.generate("test", "square")).contains("DEPENDENCY_UNAVAILABLE");
+        assertThat(service.calls).isEmpty();
+    }
+
+    @Test void missingOwnerStopsBeforeAnyProviderCallEvenWithPublisherFixture() throws Exception {
+        StubService service = new StubService("block");
+        OwnerContext.clearCurrentUser();
+        OwnerContext.clearCurrentTenant();
+        assertThat(service.generate("test", "square")).contains("PERMISSION_DENIED");
+        assertThat(service.calls).isEmpty();
+    }
+
+    @Test void publisherFailureIsUnknownAndDoesNotFallbackToAnotherPaidProvider() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        ImageGenerationService service = new ImageGenerationService() {
+            @Override long backendWaitSeconds(String backend) { return 1; }
+            @Override protected String invokeBackend(String backend, String prompt, String size) {
+                calls.incrementAndGet();
+                return "data:image/png;base64," + Base64.getEncoder().encodeToString(
+                        new byte[]{(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10});
+            }
+        };
+        field(service, "configuredBackend", "chatanywhere");
+        field(service, "chatAnywhereKey", "test-placeholder");
+        field(service, "mimoKey", "test-placeholder");
+        field(service, "pollinationsEnabled", false);
+        field(service, "mediaPublisher", (ControlledMediaPublisher) artifact -> {
+            throw new IOException("publication unavailable");
+        });
+        OwnerContext.setCurrentUser(7L);
+        OwnerContext.setCurrentTenant("fixture-tenant");
+        assertThat(service.generate("test", "square")).contains("OUTCOME_UNKNOWN");
+        assertThat(calls).hasValue(1);
+    }
+
     @Test void transportUnknownAndEmptySuccessDoNotCreateDuplicateGenerations() throws Exception {
         for (String mode : List.of("io", "empty")) {
             StubService service = new StubService(mode);
@@ -74,9 +123,12 @@ class ImageProviderLifecycleTest {
         StubService service = new StubService("block");
         AtomicReference<String> result = new AtomicReference<>();
         AtomicReference<Boolean> interrupted = new AtomicReference<>(false);
+        OwnerContext callerOwner = OwnerContext.capture();
         Thread caller = Thread.ofVirtual().start(() -> {
-            result.set(service.generate("test", "square"));
-            interrupted.set(Thread.currentThread().isInterrupted());
+            try (var owner = OwnerContext.bind(callerOwner)) {
+                result.set(service.generate("test", "square"));
+                interrupted.set(Thread.currentThread().isInterrupted());
+            }
         });
         assertThat(service.started.await(2, TimeUnit.SECONDS)).isTrue();
         caller.interrupt();

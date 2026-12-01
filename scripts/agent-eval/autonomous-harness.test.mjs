@@ -9,7 +9,7 @@ import { controlledProcess, hiddenChallenge, judgeProcess, mergeIntervals, snaps
     validateSandboxReceipt, checkPythonArtifact, pinnedImage } from './autonomous-checkers.mjs';
 import { digest } from './quality-gate.mjs';
 import { parseAutonomousArguments, extractReceipts, sevenStepEvidence, prepareAutonomousCase, authenticateReceipt,
-    snapshotBackendJar, verifyBackendJarSnapshot, CASE_IDS, defaultSandboxEndpoint, isLocalSandboxEndpoint,
+    snapshotBackendJar, verifyBackendJarSnapshot, parseNodeTestSummary, CASE_IDS, defaultSandboxEndpoint, isLocalSandboxEndpoint,
     createAutonomousBackend } from './run-autonomous-acceptance.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-autonomous-checker-test-'));
@@ -108,7 +108,14 @@ test('live paid opt-in is required before reading any model configuration', () =
     assert.throws(() => parseAutonomousArguments(['--fixture', '--allow-paid']), /PAID_FLAG_REQUIRES_LIVE/);
     assert.equal(parseAutonomousArguments(['--mechanical']).mechanical, true);
 });
-test('retired live diagnostic CLI rejects the stale model identity option', () => {
+test('mechanical runner parses current and legacy Node test summaries and rejects empty evidence', () => {
+    assert.deepEqual(parseNodeTestSummary('# tests 3\n# pass 2\n# fail 0\n# skipped 1'),
+        { tests: 3, passed: 2, failed: 0, skipped: 1, complete: true });
+    assert.deepEqual(parseNodeTestSummary('ℹ tests 3\nℹ pass 3\nℹ fail 0\nℹ skipped 0'),
+        { tests: 3, passed: 3, failed: 0, skipped: 0, complete: true });
+    assert.equal(parseNodeTestSummary('process exited 0').complete, false);
+});
+test('live diagnostic CLI rejects the stale model identity option', () => {
     const options = parseAutonomousArguments(['--live', '--allow-paid', '--ids', 'syntax-repair',
         '--output', path.join(root, 'live-diagnostic')]);
     assert.equal(options.live, true);
@@ -117,14 +124,14 @@ test('retired live diagnostic CLI rejects the stale model identity option', () =
     assert.throws(() => parseAutonomousArguments(['--live', '--allow-paid', '--model-identity',
         path.join(root, 'model-identity.json')]), /INVALID_ARGUMENTS/);
 });
-test('retired Docker acceptance cannot resolve or use a sandbox endpoint', () => {
+test('local-VM acceptance cannot resolve or use a non-local sandbox endpoint', () => {
     assert.equal(defaultSandboxEndpoint(), '');
     assert.equal(isLocalSandboxEndpoint('npipe:////./pipe/docker_engine'), false);
     assert.equal(isLocalSandboxEndpoint('unix:///run/user/1000/docker.sock'), false);
     assert.equal(isLocalSandboxEndpoint('tcp://127.0.0.1:2375'), false);
 });
-test('live backend acceptance refuses before any Docker or model process can start', async () => {
-    await assert.rejects(createAutonomousBackend({}), /DOCKER_SANDBOX_RETIRED/);
+test('live backend acceptance refuses before any remote sandbox or model process can start', async () => {
+    await assert.rejects(createAutonomousBackend({}), /LOCAL_VM_BACKEND_UNAVAILABLE/);
 });
 test('real fault workspaces are seeded with independent immutable public contract', () => {
     for (const id of CASE_IDS) {
@@ -180,7 +187,7 @@ test('seven stages bind failed attempt, intervening edit and new successful sour
     const evidence = sevenStepEvidence(steps, receipts, { pass: true }, { status: 'DONE', terminal: true }, { sha256: 'old' }, { sha256: 'new' });
     assert.equal(Object.values(evidence).every(Boolean), true);
 });
-test('live CLI records Docker retirement without reading model credentials or starting a backend', async () => {
+test('live CLI records the missing local-VM backend without starting a provider or backend', async () => {
     const output = path.join(root, 'missing-config');
     const runner = path.join(path.dirname(fileURLToPath(import.meta.url)), 'run-autonomous-acceptance.mjs');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => ['path', 'systemroot', 'windir', 'temp', 'tmp'].includes(key.toLowerCase())));
@@ -188,21 +195,21 @@ test('live CLI records Docker retirement without reading model credentials or st
     assert.equal(run.exitCode, 2); assert.match(run.output, /NOT_RUN/);
     const directory = path.join(output, fs.readdirSync(output)[0]), report = JSON.parse(fs.readFileSync(path.join(directory, 'report.json')));
     assert.equal(report.releaseEligible, false); assert.equal(report.status, 'NOT_RUN'); assert.equal(report.counts.notRun, CASE_IDS.length);
-    assert.deepEqual(report.errors, ['DOCKER_SANDBOX_RETIRED']);
-    assert.ok(report.cases.every(item => item.reasons.includes('DOCKER_SANDBOX_RETIRED')));
+    assert.deepEqual(report.errors, ['LOCAL_VM_BACKEND_UNAVAILABLE']);
+    assert.ok(report.cases.every(item => item.reasons.includes('LOCAL_VM_BACKEND_UNAVAILABLE')));
     assert.equal(new Set(report.cases.map(item => item.id)).size, CASE_IDS.length);
     assert.equal(fs.existsSync(path.join(directory, 'agent-home')), false);
 });
-test('retired independent checker refuses candidate code and leaves source untouched', async () => {
-    const directory = fs.mkdtempSync(path.join(root, 'retired-checker-'));
+test('independent checker refuses candidate code until the local VM path is provisioned', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'vm-unavailable-checker-'));
     fs.writeFileSync(path.join(directory, 'solution.py'), 'def solve(items)\n    return []\n');
     const original = fs.readFileSync(path.join(directory, 'solution.py'), 'utf8');
     const options = { workspace: directory };
     const broken = await checkPythonArtifact(options); assert.equal(broken.pass, false); assert.equal(broken.cleanupConfirmed, false);
-    assert.equal(broken.code, 'DOCKER_SANDBOX_RETIRED');
+    assert.equal(broken.code, 'LOCAL_VM_BACKEND_UNAVAILABLE');
     assert.equal(fs.readFileSync(path.join(directory, 'solution.py'), 'utf8'), original);
     fs.writeFileSync(path.join(directory, 'solution.py'), `def solve(items):\n    result=[]\n    for a,b in sorted((min(a,b),max(a,b)) for a,b in items):\n        if not result or a > result[-1][1]: result.append([a,b])\n        else: result[-1][1]=max(result[-1][1],b)\n    return result\n`);
     const fixedSource = fs.readFileSync(path.join(directory, 'solution.py'), 'utf8');
-    const fixed = await checkPythonArtifact(options); assert.equal(fixed.pass, false); assert.equal(fixed.code, 'DOCKER_SANDBOX_RETIRED');
+    const fixed = await checkPythonArtifact(options); assert.equal(fixed.pass, false); assert.equal(fixed.code, 'LOCAL_VM_BACKEND_UNAVAILABLE');
     assert.equal(fs.readFileSync(path.join(directory, 'solution.py'), 'utf8'), fixedSource);
 });

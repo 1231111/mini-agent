@@ -89,7 +89,7 @@ class StepEvaluatorLatestCommandAttemptTest {
     }
 
     @Test
-    void latestSuccessfulAttemptCanReplaceARealEarlierFailure(@TempDir Path data) throws Exception {
+    void latestLegacyHmacSuccessStillCannotCertifyManagedExecution(@TempDir Path data) throws Exception {
         withSandbox(data, (executor, runtime, workspace) -> {
             runtime.exitCode = 1;
             ToolResult earlierFailure = run(executor, workspace);
@@ -99,13 +99,12 @@ class StepEvaluatorLatestCommandAttemptTest {
             List<StepEvaluator.CommandReceipt> receipts = List.of(receipt(earlierFailure), receipt(latestSuccess));
             assertThat(StepEvaluator.matchingCommandReceipt(receipts, COMMAND)).isSameAs(receipts.getLast());
             assertThat(evaluator(executor).evaluate(node(), successfulTodo(), latestSuccess.legacyText(), receipts).ok())
-                    .isTrue();
+                    .isFalse();
         });
     }
 
     private static StepEvaluator evaluator(ContainerSandboxExecutor executor) {
         var evaluator = new StepEvaluator(new PlannerProperties(), new PlannerMetrics(), null);
-        ReflectionTestUtils.setField(evaluator, "sandboxExecutor", executor);
         return evaluator;
     }
 

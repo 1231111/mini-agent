@@ -8,6 +8,8 @@ import com.miniagent.agent.tool.impl.MiniMaxMusicParams;
 import com.miniagent.agent.security.GuardedHttpClient;
 import com.miniagent.agent.security.GuardedMediaDownloader;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.config.storage.ControlledMediaPublisher;
+import com.miniagent.common.context.OwnerContext;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,6 +55,8 @@ public class MiniMaxMusicService {
 
     @Autowired
     private MediaStorage mediaStorage;
+    @Autowired(required = false)
+    private ControlledMediaPublisher mediaPublisher;
     @Autowired
     private GuardedMediaDownloader mediaDownloader;
 
@@ -69,6 +73,13 @@ public class MiniMaxMusicService {
         if (params == null) {
             return errorJson(ToolErrorCode.INVALID_ARGUMENT, "参数为空",
                     "请提供 prompt 或 lyrics");
+        }
+        if (mediaPublisher == null) {
+            return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE, "音频交付能力未配置，已在付费生成前拒绝请求", "");
+        }
+        if (OwnerContext.currentUserId() == null || OwnerContext.currentTenantId() == null
+                || OwnerContext.currentTenantId().isBlank()) {
+            return errorJson(ToolErrorCode.PERMISSION_DENIED, "音频生成需要已认证的用户和租户上下文", "");
         }
         if (StringUtils.isBlank(apiKey)) {
             return errorJson(ToolErrorCode.PERMISSION_DENIED, "MiniMax API Key 未配置",
@@ -184,7 +195,11 @@ public class MiniMaxMusicService {
         String filename = "minimax_" + System.currentTimeMillis() + "_"
                 + ThreadLocalRandom.current().nextInt(10000) + ".mp3";
         try {
-            String url = mediaStorage.saveGenerated(bytes, filename);
+            if (mediaPublisher == null) {
+                return outcome.unknown("delivery_failed", "音频已生成但没有受控交付能力；禁止重新生成");
+            }
+            String url = mediaPublisher.publish(ControlledMediaPublisher.MediaArtifact.capture(
+                    bytes, filename, "generated-audio"));
             log.info("MiniMax 生歌已落盘: {}（{} 字节） title={}", url, bytes.length, title);
             return "![生成的歌曲](" + url + ")";
         } catch (IllegalStateException noOwner) {

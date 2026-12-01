@@ -1,38 +1,29 @@
 package com.miniagent.agent.tool;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.impl.DocumentStyle;
 import com.miniagent.agent.tool.impl.WriteDocxParams;
-import com.miniagent.common.io.AtomicFiles;
 import jakarta.annotation.PostConstruct;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.wp.usermodel.HeaderFooterType;
 import org.apache.poi.xwpf.usermodel.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.math.BigInteger;
-import org.openxmlformats.schemas.wordprocessingml.x2006.main.*;
-import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.*;
 
 /**
  * Word文档写入工具：支持创建和编辑Word文档
  */
-@Slf4j
 @Component
 public class WriteDocxTool {
 
     @Autowired
     private ToolRegistry toolRegistry;
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-
     @PostConstruct
     public void register() {
-        toolRegistry.register(
+        toolRegistry.registerPreparedEffect(
                 "write_docx",
                 "写入 Word 文档（.docx），content 用 Markdown 写、自动转成 Word 版式。\n" +
                 "仅在需要【页眉页脚】时才用本工具（addHeaderFooter=true）。\n" +
@@ -40,20 +31,19 @@ public class WriteDocxTool {
                 "style / fontFamily / fontSize / titleFontSize / textColor / titleColor / alignment / lineSpacing 等样式参数。\n" +
                 "两者唯一的实际差别就是页眉页脚：write_document 固定不加。",
                 WriteDocxParams.class,
-                this::handle
+                (params, context) -> PreparedDocumentEffectSupport.prepare(
+                        context, params.getPath(), false, original -> renderBytes(params))
         );
     }
 
-    public String handle(WriteDocxParams params) {
-        try {
-            DocumentResourceBudget.requireText(params.getContent(), "Word content");
-            DocumentResourceBudget.requireText(params.getTitle(), "title");
-            DocumentResourceBudget.requireText(params.getAuthor(), "author");
-            // 解析路径
-            Path targetPath = resolveDocxPath(params.getPath());
+    /** Render once in memory; publication is owned by the prepared effect adapter. */
+    byte[] renderBytes(WriteDocxParams params) throws Exception {
+        DocumentResourceBudget.requireText(params.getContent(), "Word content");
+        DocumentResourceBudget.requireText(params.getTitle(), "title");
+        DocumentResourceBudget.requireText(params.getAuthor(), "author");
             
-            // 创建Word文档
-            try (XWPFDocument document = new XWPFDocument()) {
+        // 创建Word文档
+        try (XWPFDocument document = new XWPFDocument()) {
             initializeStyles(document);
             
             // 设置文档属性
@@ -78,22 +68,7 @@ public class WriteDocxTool {
                 addContent(document, content, style);
             }
             
-            // 保存文档
-            DocumentResourceBudget.write(targetPath, document::write);
-            
-            long fileSize = targetPath.toFile().length();
-            log.info("Word文档已创建: {} ({} 字节)", targetPath.toAbsolutePath(), fileSize);
-            
-            return String.format(
-                    "{\"success\":true,\"path\":\"%s\",\"size\":%d,\"message\":\"Word文档创建成功\"}",
-                    targetPath.toString().replace("\\", "/"),
-                    fileSize
-            );
-            }
-            
-        } catch (Exception e) {
-            log.error("创建Word文档失败", e);
-            return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED, "创建Word文档失败: " + e.getMessage(), false).legacyText();
+            return DocumentResourceBudget.serialize(document::write);
         }
     }
 
@@ -106,6 +81,7 @@ public class WriteDocxTool {
         String[] lines = content.split("\n");
         
         for (String line : lines) {
+            DocumentResourceBudget.requireActive();
             line = line.trim();
             if (line.isEmpty()) {
                 continue;
@@ -393,10 +369,4 @@ public class WriteDocxTool {
         paragraph.setNumILvl(BigInteger.ZERO);
     }
 
-    /**
-     * 解析Word文档路径
-     */
-    private Path resolveDocxPath(String path) {
-        return BuiltinTools.resolveOutputPath(path);
-    }
 }

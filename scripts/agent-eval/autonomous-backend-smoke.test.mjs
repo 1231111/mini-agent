@@ -58,17 +58,17 @@ test('fixture streaming protocol emits actual registered tool arguments and DONE
         assert.equal(frames.at(-1).choices[0].finish_reason, 'tool_calls'); assert.match(text, /data: \[DONE\]/);
     } finally { await provider.close(); }
 });
-test('backend smoke accepts only report output after the Docker sandbox retirement', () => {
+test('backend smoke accepts only documented fixture options', () => {
     assert.deepEqual(parseBackendSmokeArguments([]), {});
     assert.throws(() => parseBackendSmokeArguments(['--docker', 'docker']), /SMOKE_ARGUMENT_INVALID/);
     assert.throws(() => parseBackendSmokeArguments(['--unknown', 'yes']), /SMOKE_ARGUMENT_INVALID/);
 });
-test('retired backend smoke writes NOT_RUN without starting a provider, JVM or sandbox', async () => {
-    const output = fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-retired-smoke-'));
+test('backend smoke writes local-VM NOT_RUN without starting a provider, JVM or sandbox', async () => {
+    const output = fs.mkdtempSync(path.join(os.tmpdir(), 'miniagent-vm-smoke-'));
     try {
         const { report, reportPath } = await runBackendSmoke({ output });
         assert.equal(report.status, 'NOT_RUN');
-        assert.deepEqual(report.errors, ['DOCKER_SANDBOX_RETIRED']);
+        assert.deepEqual(report.errors, ['LOCAL_VM_BACKEND_UNAVAILABLE']);
         assert.equal(report.realModelRequests, 0);
         assert.equal(fs.existsSync(path.join(path.dirname(reportPath), 'agent-home')), false);
     } finally { fs.rmSync(output, { recursive: true, force: true }); }

@@ -16,6 +16,7 @@ import com.miniagent.agent.permission.PermissionContext;
 import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.todo.HumanYield;
 import com.miniagent.agent.todo.AcceptanceFeedback;
+import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
 import com.miniagent.agent.trace.AgentStepNode;
 import com.miniagent.agent.trace.TraceDataSanitizer;
 import com.miniagent.agent.trace.TraceRecorder;
@@ -738,8 +739,13 @@ public class PlanningLoop {
                 return stopUnknownOutcome(sessionId, snap, unknownNode);
             }
             if (snap.graph().allTerminalSuccess()) {
-                StepEvaluator.GraphEval acc = stepEvaluator.evaluateGraph(
-                        snap.goal(), snap.graph(), snap);
+                StepEvaluator.GraphEval acc;
+                // The snapshot was loaded from the authoritative planner store. Bind
+                // its execution identity only for this internal acceptance pass;
+                // graph output bindings are selectors and cannot install authority.
+                try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
+                    acc = stepEvaluator.evaluateGraph(snap.goal(), snap.graph(), snap);
+                }
                 StateSnapshot evaluated = stateStore.get(sessionId).orElse(null);
                 if (evaluated == null || !java.util.Objects.equals(snap.sessionId(), evaluated.sessionId())
                         || !java.util.Objects.equals(snap.executionId(), evaluated.executionId())) {
@@ -837,7 +843,10 @@ public class PlanningLoop {
                 // A source may have changed after graph evaluation but before the
                 // review captured its diff. The reviewed source must still be the
                 // source certified by the command receipts, after every slow gate.
-                StepEvaluator.GraphEval currentCommandEvidence = stepEvaluator.revalidateCommandEvidence(snap.graph());
+                StepEvaluator.GraphEval currentCommandEvidence;
+                try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
+                    currentCommandEvidence = stepEvaluator.revalidateCommandEvidence(snap.graph());
+                }
                 if (!currentCommandEvidence.ok()) {
                     acceptedAnswer = null;
                     acceptedCodeReviewHash = "";
@@ -1160,12 +1169,16 @@ public class PlanningLoop {
                                 step.commandReceipts(), node.doneWhen().criteria());
                         String commandEvidence = receipt == null ? bound.evidence()
                                 : receipt.result().legacyText();
-                        ev = stepEvaluator.evaluate(node, step.structuredResult(), commandEvidence,
-                                step.commandReceipts());
+                        try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
+                            ev = stepEvaluator.evaluate(node, step.structuredResult(), commandEvidence,
+                                    step.commandReceipts());
+                        }
                     } else {
-                        ev = step.structuredResult() == null
-                                ? stepEvaluator.evaluateAfterLoop(node, bound.evidence())
-                                : stepEvaluator.evaluate(node, step.structuredResult(), bound.evidence());
+                        try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
+                            ev = step.structuredResult() == null
+                                    ? stepEvaluator.evaluateAfterLoop(node, bound.evidence())
+                                    : stepEvaluator.evaluate(node, step.structuredResult(), bound.evidence());
+                        }
                     }
                 }
                 com.miniagent.agent.todo.AcceptanceFeedback feedback = ev.feedback();
@@ -1239,6 +1252,14 @@ public class PlanningLoop {
                                 step.commandReceipts(), node.doneWhen().criteria());
                         if (receipt != null) {
                             Map<String, String> bindings = new LinkedHashMap<>(completed.outputBindings());
+                            // This reserved selector is emitted only from the runtime's
+                            // opaque coordinator capability; model output bindings cannot
+                            // promote a legacy receipt into sandbox acceptance authority.
+                            bindings.remove("__sandbox_proof");
+                            if ("sandbox_exec".equals(receipt.toolName())) {
+                                String proof = StepEvaluator.managedSandboxProofJson(receipt.result());
+                                if (proof != null) bindings.put("__sandbox_proof", proof);
+                            }
                             bindings.put("__command_receipt", PlannerStateJson.MAPPER.valueToTree(
                                     Map.of("tool", receipt.toolName(),
                                             "command", commandFromArguments(receipt.arguments()))).toString());
@@ -1916,6 +1937,7 @@ public class PlanningLoop {
                 AgentLoop.LoopOutcome out = nodeExecutor.execute(chat, focus, userMessage, multimodalUser,
                         history, maxIter, taskPlan, evidenceStream);
                 ToolResult lastToolResult = out.lastToolResult();
+                List<AgentLoop.RuntimeToolReceipt> runtimeToolReceipts = new ArrayList<>(out.runtimeToolReceipts());
                 boolean toolAttempted = !out.toolsInvoked().isEmpty() || lastToolResult != null;
                 int chunks = 1;
                 int maxChunks = evidenceRepair ? 1 : properties.getProposalMaxChunks();
@@ -1926,6 +1948,9 @@ public class PlanningLoop {
                     live.add(new SystemMessage(MessageConstants.PLANNER_CONTINUE_HINT));
                     out = nodeExecutor.continueNode(chat, live, userMessage,
                             maxIter, taskPlan, evidenceStream);
+                    runtimeToolReceipts.addAll(out.runtimeToolReceipts());
+                    if (runtimeToolReceipts.size() > 256)
+                        runtimeToolReceipts.subList(0, runtimeToolReceipts.size() - 256).clear();
                     if (out.lastToolResult() != null) lastToolResult = out.lastToolResult();
                     toolAttempted |= !out.toolsInvoked().isEmpty() || out.lastToolResult() != null;
                     chunks++;
@@ -1935,7 +1960,7 @@ public class PlanningLoop {
                         : lastToolResult.errorCode(), out.messages(), lastToolResult, toolAttempted,
                         out.controlStopReason(),
                         out.unknownOutcome(),
-                        toolExecutionReceipts(out.messages()));
+                        toolExecutionReceipts(out.messages(), runtimeToolReceipts));
             } catch (RuntimeException ex) {
                 com.miniagent.agent.core.ModelCallControl.rethrowIfStopped(ex);
                 // A ReAct turn may already have dispatched tools before the caller
@@ -2023,12 +2048,16 @@ public class PlanningLoop {
                     .id(action.actionId()).name(action.tool()).arguments(json).build()));
         }
         toolMessages.add(msg);
+        List<StepEvaluator.CommandReceipt> commandReceipts = invocation != null
+                && invocation.outcome() == ToolInvocation.Outcome.EXECUTED
+                && result.status() != com.miniagent.agent.tool.ToolStatus.UNKNOWN
+                ? List.of(new StepEvaluator.CommandReceipt(action.tool(), json, result)) : List.of();
         return new StepExec(ok ? AgentLoop.STEP_SEGMENT_DONE : text, end, false,
                 action.tool(), code, List.copyOf(toolMessages), result, attempted,
                 invocation == null ? com.miniagent.agent.core.ExecutionControl.StopReason.NONE
                         : invocation.controlStopReason(),
                 result.status() == com.miniagent.agent.tool.ToolStatus.UNKNOWN,
-                toolExecutionReceipts(toolMessages));
+                commandReceipts);
     }
 
     private void captureAgentTranscript(List<ChatMessage> messages) {
@@ -3295,23 +3324,112 @@ public class PlanningLoop {
     }
 
     static List<StepEvaluator.CommandReceipt> toolExecutionReceipts(List<ChatMessage> messages) {
+        return toolExecutionReceipts(messages, List.of());
+    }
+
+    /**
+     * Project tool messages while carrying opaque runtime authority only when the
+     * exact unique request/result pair matches the runtime call id, name, arguments
+     * and emitted text. Text-only history remains useful evidence but never gains
+     * an in-process sandbox capability.
+     */
+    static List<StepEvaluator.CommandReceipt> toolExecutionReceipts(
+            List<ChatMessage> messages, List<AgentLoop.RuntimeToolReceipt> runtimeReceipts) {
         if (messages == null || messages.isEmpty()) return List.of();
         Map<String, ToolExecutionRequest> requests = new HashMap<>();
-        List<StepEvaluator.CommandReceipt> receipts = new ArrayList<>();
+        Set<String> ambiguousCommandIds = new HashSet<>();
+        Set<String> seenCommandRequests = new HashSet<>();
+        Map<String, Integer> requestCounts = new HashMap<>();
+        Map<String, String> requestNames = new HashMap<>();
+        Map<String, Integer> resultCounts = new HashMap<>();
+        Map<String, String> resultNames = new HashMap<>();
+        Map<String, AgentLoop.RuntimeToolReceipt> runtimeById = new HashMap<>();
+        Set<String> ambiguousRuntime = new HashSet<>();
+        boolean malformedCommand = false;
+        if (runtimeReceipts != null) {
+            for (AgentLoop.RuntimeToolReceipt receipt : runtimeReceipts) {
+                if (receipt == null || StringUtils.isBlank(receipt.callId())) continue;
+                if (runtimeById.putIfAbsent(receipt.callId(), receipt) != null)
+                    ambiguousRuntime.add(receipt.callId());
+            }
+        }
         for (ChatMessage message : messages) {
             if (message instanceof AiMessage ai && ai.hasToolExecutionRequests()) {
                 for (ToolExecutionRequest request : ai.toolExecutionRequests()) {
-                    if (StringUtils.isNotBlank(request.id())) requests.put(request.id(), request);
+                    if (StringUtils.isBlank(request.id())) {
+                        if (isCommandTool(request.name())) malformedCommand = true;
+                        continue;
+                    }
+                    requestCounts.merge(request.id(), 1, Integer::sum);
+                    if (isCommandTool(request.name())) {
+                        if (!seenCommandRequests.add(request.id())) {
+                            ambiguousCommandIds.add(request.id());
+                            requests.remove(request.id());
+                        } else {
+                            requests.put(request.id(), request);
+                        }
+                        requestNames.putIfAbsent(request.id(), request.name());
+                        if (!request.name().equals(requestNames.get(request.id()))) ambiguousCommandIds.add(request.id());
+                    }
                 }
             } else if (message instanceof ToolExecutionResultMessage result) {
+                if (StringUtils.isBlank(result.id())) {
+                    if (isCommandTool(result.toolName())) malformedCommand = true;
+                    continue;
+                }
+                resultCounts.merge(result.id(), 1, Integer::sum);
+                resultNames.putIfAbsent(result.id(), result.toolName());
+                if (!result.toolName().equals(resultNames.get(result.id()))
+                        && isCommandTool(result.toolName())) ambiguousCommandIds.add(result.id());
+                if (isCommandTool(result.toolName())) {
+                    if (resultCounts.get(result.id()) > 1) ambiguousCommandIds.add(result.id());
+                }
+            }
+        }
+        // Ambiguity in a later attempt must not erase it and expose an earlier
+        // success as the latest verification of the command.
+        if (malformedCommand || !ambiguousCommandIds.isEmpty() || !ambiguousRuntime.isEmpty()
+                || resultCounts.entrySet().stream().anyMatch(entry -> entry.getValue() != 1
+                    && isCommandTool(resultNames.get(entry.getKey())))
+                || seenCommandRequests.stream().anyMatch(id -> resultCounts.getOrDefault(id, 0) != 1
+                    || requestCounts.getOrDefault(id, 0) != 1)
+                || resultNames.entrySet().stream().anyMatch(entry -> isCommandTool(entry.getValue())
+                    && !seenCommandRequests.contains(entry.getKey()))) return List.of();
+        for (String id : seenCommandRequests) {
+            if (!java.util.Objects.equals(requestNames.get(id), resultNames.get(id))) return List.of();
+        }
+        if (runtimeById.keySet().stream().anyMatch(id -> !seenCommandRequests.contains(id))) return List.of();
+        List<StepEvaluator.CommandReceipt> receipts = new ArrayList<>();
+        Set<String> precedingRequests = new HashSet<>();
+        for (ChatMessage message : messages) {
+            if (message instanceof AiMessage ai && ai.hasToolExecutionRequests()) {
+                for (ToolExecutionRequest request : ai.toolExecutionRequests()) {
+                    if (StringUtils.isNotBlank(request.id())) precedingRequests.add(request.id());
+                }
+            } else if (message instanceof ToolExecutionResultMessage result) {
+                if (!isCommandTool(result.toolName())) continue;
+                if (StringUtils.isBlank(result.id()) || resultCounts.getOrDefault(result.id(), 0) != 1
+                        || ambiguousCommandIds.contains(result.id()) || !precedingRequests.contains(result.id())) return List.of();
                 ToolExecutionRequest request = requests.get(result.id());
                 if (request != null && request.name().equals(result.toolName())) {
+                    ToolResult projected = ToolResult.fromLegacy(result.text());
+                    AgentLoop.RuntimeToolReceipt runtime = runtimeById.get(result.id());
+                    if (runtime != null && !ambiguousRuntime.contains(result.id())
+                            && runtime.toolName().equals(request.name())
+                            && runtime.arguments().equals(request.arguments())
+                            && runtime.visibleText().equals(result.text())) {
+                        projected = runtime.result();
+                    }
                     receipts.add(new StepEvaluator.CommandReceipt(request.name(), request.arguments(),
-                            ToolResult.fromLegacy(result.text())));
+                            projected));
                 }
             }
         }
         return List.copyOf(receipts);
+    }
+
+    private static boolean isCommandTool(String toolName) {
+        return "sandbox_exec".equals(toolName) || "exec_command".equals(toolName);
     }
 
     static StepEvaluator.CommandReceipt failedFrozenCommand(TaskNode node,

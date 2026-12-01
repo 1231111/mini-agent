@@ -11,6 +11,7 @@ import com.miniagent.common.RunStatus;
 import com.miniagent.config.service.TaskRunService;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.file.Path;
@@ -136,7 +137,10 @@ class AgentChatContinuationCancellationTest {
     /** Small deterministic queue model for the SQL claim/cancel row-version race. */
     private static final class FakeGoalQueue extends GoalQueue {
         private GoalQueue.Goal row;
-        FakeGoalQueue(GoalQueue.Goal row) { super(mock(JdbcTemplate.class)); this.row = row; }
+        FakeGoalQueue(GoalQueue.Goal row) {
+            super(mock(JdbcTemplate.class), mock(PlatformTransactionManager.class));
+            this.row = row;
+        }
 
         @Override public synchronized List<GoalQueue.Goal> due(long now, int limit) {
             boolean due = row.state() == GoalQueue.State.QUEUED && row.nextWakeup() <= now

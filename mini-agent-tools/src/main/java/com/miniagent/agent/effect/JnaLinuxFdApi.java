@@ -8,13 +8,16 @@ import com.sun.jna.Platform;
 import com.sun.jna.Pointer;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 /** Linux 64-bit libc bridge. statx uses Linux's architecture-independent 256-byte UAPI layout. */
 final class JnaLinuxFdApi implements LinuxFdApi {
     private static final int AT_EMPTY_PATH = 0x1000;
     private static final int STATX_BASIC_STATS = 0x7ff;
     private static final int STATX_MNT_ID = 0x1000;
-    private static final int REQUIRED_MASK = 0x13c3; // TYPE, MODE, MTIME, CTIME, INO, SIZE, MNT_ID
+    private static final int REQUIRED_MASK = 0x13c7; // TYPE, MODE, NLINK, MTIME, CTIME, INO, SIZE, MNT_ID
     private static final int EINTR = 4;
     private final LibC libc;
 
@@ -24,6 +27,11 @@ final class JnaLinuxFdApi implements LinuxFdApi {
         NativeLong read(int fd, byte[] buffer, NativeLong count);
         NativeLong lseek(int fd, NativeLong offset, int whence);
         int close(int fd);
+        int fcntl(int fd, int command, int argument);
+        Pointer fdopendir(int fd);
+        Pointer readdir(Pointer directory);
+        void rewinddir(Pointer directory);
+        int closedir(Pointer directory);
     }
 
     static LinuxFdApi system() { return Holder.INSTANCE; }
@@ -31,9 +39,9 @@ final class JnaLinuxFdApi implements LinuxFdApi {
     private static final class Holder {
         private static final LinuxFdApi INSTANCE = load();
         private static LinuxFdApi load() {
-            if (!Platform.isLinux() || Native.POINTER_SIZE != Long.BYTES || NativeLong.SIZE != Long.BYTES)
-                return new Unavailable();
             try {
+                if (!Platform.isLinux() || Native.POINTER_SIZE != Long.BYTES || NativeLong.SIZE != Long.BYTES)
+                    return new Unavailable();
                 return new JnaLinuxFdApi(Native.load(Platform.C_LIBRARY_NAME, LibC.class));
             } catch (LinkageError | RuntimeException unavailable) {
                 return new Unavailable();
@@ -71,7 +79,7 @@ final class JnaLinuxFdApi implements LinuxFdApi {
             return new Metadata(result.getInt(136), result.getInt(140), result.getLong(32),
                     Short.toUnsignedInt(result.getShort(28)), size,
                     result.getLong(112), modifiedNanos, result.getLong(96), changedNanos,
-                    result.getLong(144));
+                    result.getLong(144), Integer.toUnsignedLong(result.getInt(16)));
         } catch (UnsatisfiedLinkError unavailable) {
             throw new Failure("NATIVE_STATX_UNAVAILABLE");
         }
@@ -98,6 +106,67 @@ final class JnaLinuxFdApi implements LinuxFdApi {
         // Linux releases the descriptor even when close reports EINTR. Retrying
         // could close an unrelated fd allocated by another thread in the meantime.
         if (libc.close(fd) < 0) throw new Failure("DESCRIPTOR_CLOSE_FAILED", Native.getLastError());
+    }
+
+    @Override public List<String> list(int fd, int maximumEntries) throws IOException {
+        if (maximumEntries < 1 || maximumEntries > 8192)
+            throw new IllegalArgumentException("native directory entry budget is invalid");
+        int duplicate = libc.fcntl(fd, 1030, 0); // F_DUPFD_CLOEXEC on Linux.
+        if (duplicate < 0) throw new Failure("DESCRIPTOR_DUP_FAILED", Native.getLastError());
+        Pointer directory = libc.fdopendir(duplicate);
+        if (directory == null) {
+            int errno = Native.getLastError();
+            libc.close(duplicate);
+            throw new Failure("DESCRIPTOR_DIRECTORY_OPEN_FAILED", errno);
+        }
+        IOException failure = null;
+        try {
+            libc.rewinddir(directory);
+            List<String> names = new ArrayList<>();
+            while (true) {
+                if (Thread.currentThread().isInterrupted()) throw new Failure("DIRECTORY_LIST_CANCELLED");
+                var deadline = com.miniagent.agent.tool.ToolExecutionDeadline.current();
+                if (deadline != null) deadline.timeoutMillis(0L);
+                Native.setLastError(0);
+                Pointer entry = libc.readdir(directory);
+                if (entry == null) {
+                    if (Native.getLastError() != 0) throw new Failure("DIRECTORY_LIST_FAILED", Native.getLastError());
+                    break;
+                }
+                // Linux 64-bit struct dirent: ino64, off64, reclen16, type8, name[].
+                int recordLength = Short.toUnsignedInt(entry.getShort(16));
+                if (recordLength < 20 || recordLength > 4096) throw new Failure("DIRECTORY_ENTRY_INVALID");
+                byte[] encoded = entry.getByteArray(19, recordLength - 19);
+                int end = 0;
+                while (end < encoded.length && encoded[end] != 0) end++;
+                if (end == 0 || end == encoded.length || end > 255) throw new Failure("DIRECTORY_ENTRY_INVALID");
+                String name;
+                try {
+                    name = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(encoded, 0, end)).toString();
+                } catch (java.nio.charset.CharacterCodingException invalid) {
+                    throw new Failure("DIRECTORY_ENTRY_ENCODING_INVALID");
+                }
+                if (name.equals(".") || name.equals("..")) continue;
+                if (!safeSegment(name) || name.contains("\\")) throw new Failure("DIRECTORY_ENTRY_INVALID");
+                if (names.size() == maximumEntries) throw new Failure("DIRECTORY_ENTRY_LIMIT_EXCEEDED");
+                names.add(name);
+            }
+            names.sort(Comparator.naturalOrder());
+            if (names.stream().distinct().count() != names.size()) throw new Failure("DIRECTORY_ENTRY_DUPLICATE");
+            return List.copyOf(names);
+        } catch (IOException invalid) {
+            failure = invalid;
+            throw invalid;
+        } finally {
+            if (libc.closedir(directory) != 0) {
+                Failure close = new Failure("DIRECTORY_CLOSE_FAILED", Native.getLastError());
+                if (failure == null) throw close;
+                failure.addSuppressed(close);
+            }
+        }
     }
 
     private static boolean safeSegment(String name) {

@@ -10,6 +10,7 @@ import com.miniagent.agent.permission.PermissionMode;
 import com.miniagent.agent.todo.TaskTodoContext;
 import com.miniagent.agent.tool.BuiltinTools;
 import com.miniagent.agent.tool.WorkspaceContext;
+import com.miniagent.agent.sandbox.managed.SandboxValidationContext;
 import com.miniagent.agent.web.SearchDateContext;
 import com.miniagent.common.model.EffectiveModelContext;
 import com.miniagent.memory.MemoryStore;
@@ -136,13 +137,26 @@ public record RunScope(
         RunScope previous = capture();
         OwnerContext.Scope owners = OwnerContext.bind(owner);
         applyLocals();
+        SandboxValidationContext.Scope sandboxValidation = SandboxValidationContext.bind(sandboxValidationExecutionId());
         AtomicBoolean closed = new AtomicBoolean();
         return () -> {
             if (closed.compareAndSet(false, true)) {
+                sandboxValidation.close();
                 previous.applyLocals();
                 owners.close();
             }
         };
+    }
+
+    private java.util.UUID sandboxValidationExecutionId() {
+        try {
+            if (execution == null || execution.executionId() == null || execution.executionId().isBlank()
+                    || !execution.isValid()) return null;
+            return SandboxValidationContext.executionId(owner.tenantId(), owner.userId(), sessionId,
+                    execution.executionId());
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
     }
 
     void applyLocals() {

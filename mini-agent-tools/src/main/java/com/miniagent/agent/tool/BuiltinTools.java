@@ -9,12 +9,18 @@ import com.miniagent.agent.browser.BrowserUploadFiles;
 import com.miniagent.agent.effect.EffectContract;
 import com.miniagent.agent.effect.EffectExecutionContext;
 import com.miniagent.agent.effect.EffectObserver;
+import com.miniagent.agent.effect.LocalFileEffectObserver;
 import com.miniagent.common.context.OwnerContext;
 import com.miniagent.common.io.AtomicFiles;
 import com.miniagent.agent.skill.SkillStore;
+import com.miniagent.agent.skill.SkillMutationIntent;
+import com.miniagent.agent.skill.SkillMutationPublisher;
 import com.miniagent.agent.song.LyriaMusicService;
 import com.miniagent.agent.song.MiniMaxMusicService;
 import com.miniagent.agent.song.SongGenerationService;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxExecutionCoordinator;
+import com.miniagent.agent.sandbox.managed.ManagedSandboxRequestFactory;
+import com.miniagent.agent.sandbox.managed.SandboxInvocationContext;
 import com.miniagent.agent.security.GuardedHttpClient;
 import com.miniagent.agent.security.NetworkGuard;
 import com.miniagent.common.SecurityUtils;
@@ -38,8 +44,6 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.commons.lang3.StringUtils;
@@ -72,6 +76,9 @@ public class BuiltinTools {
      */
     @Autowired
     private  SkillStore skillStore;
+    // Immutable default-deny boundary. Replacing this requires an implementation
+    // change with a modeled skill-root prepared effect, never a runtime flag.
+    private final SkillMutationPublisher skillMutationPublisher = SkillMutationPublisher.unavailable();
     @Autowired
     private  ImageGenerationService imageGenerationService;
     @Autowired
@@ -87,7 +94,9 @@ public class BuiltinTools {
     @Autowired(required = false)
     private FileChangeLedger fileChangeLedger;
     @Autowired(required = false)
-    private com.miniagent.agent.sandbox.ContainerSandboxExecutor sandboxExecutor;
+    private ManagedSandboxExecutionCoordinator managedSandboxCoordinator;
+    @Autowired(required = false)
+    private ManagedSandboxRequestFactory managedSandboxRequestFactory;
 
     /**
      * 出网统一走这个客户端：它手动处理重定向，**每一跳**都重新过 {@link NetworkGuard}，
@@ -477,10 +486,10 @@ public class BuiltinTools {
                     return readPackage(params.getPackageName(), params.getMaxCharsPerFileOrDefault());
                 });
 
-        registry.register("undo_last_file_change",
+        registry.registerPreparedEffect("undo_last_file_change",
                 "仅当用户明确要求撤销/回滚最近一次智能体文件修改时使用。按会话和用户隔离；若文件在智能体写入后被外部修改，会拒绝覆盖。仅能撤销 write_file/edit_file 最近一次成功操作。",
-                Map.of("type", "object", "properties", Map.of(), "required", List.of()),
-                args -> undoLastFileChange());
+                UndoLastFileChangeParams.class,
+                this::prepareUndoLastFileChange);
     }
 
     // ==================== HTTP 工具 ====================
@@ -648,16 +657,37 @@ public class BuiltinTools {
         }
     }
 
-    private String undoLastFileChange() {
-        if (fileChangeLedger == null) return "{\"error\":\"文件回滚能力当前不可用\"}";
-        String result = fileChangeLedger.undoLast();
-        if (result.contains("\"success\":true")) {
-            synchronized (toolResultCache) {
-                toolResultCache.clear();
-            }
-            readObservations.clear();
+    private PreparedEffectAction prepareUndoLastFileChange(UndoLastFileChangeParams ignored,
+                                                            EffectExecutionContext context) {
+        if (context.required()) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                "严格文件安全模式缺少受支持的句柄相对写入后端，已在撤销前拒绝", false));
+        if (fileChangeLedger == null) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                ToolErrorCode.DEPENDENCY_UNAVAILABLE, "文件回滚能力当前不可用", false));
+        try {
+            if (!context.workspace().ownerId().equals(LocalFileEffectObserver.currentOwnerIdentity()))
+                return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                        ToolErrorCode.PERMISSION_DENIED, "撤销会话身份与当前认证用户不匹配", false));
+        } catch (RuntimeException unavailable) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "缺少认证用户绑定，拒绝撤销", false));
         }
-        return result;
+        FileChangeLedger.UndoPreparation preparation = fileChangeLedger.prepareUndo(context.workspace());
+        if (!preparation.accepted()) return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                ToolErrorCode.CONFLICT, preparation.error(), false));
+        FileChangeLedger.UndoPlan plan = preparation.plan();
+        EffectObserver.Snapshot before = context.observer().capture(plan.contract());
+        if (!before.observed() || !before.exists()
+                || !plan.expectedCurrentHash().equals(before.contentSha256()))
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "无法权威确认撤销前文件状态，已拒绝撤销", false));
+        return new PreparedEffectAction(plan.contract(), context.observer(), before,
+                () -> fileChangeLedger.applyUndo(plan), null, () -> { },
+                observation -> {
+                    fileChangeLedger.completeUndo(plan, observation);
+                    synchronized (toolResultCache) { toolResultCache.clear(); }
+                    readObservations.clear();
+                });
     }
 
     private static int countOccurrences(String haystack, String needle) {
@@ -684,6 +714,13 @@ public class BuiltinTools {
                     ToolErrorCode.PERMISSION_DENIED, "写入目标不在本次授权工作区内", false));
 
         boolean append = params.isAppendMode();
+        final List<DirectoryIdentity> parentPins;
+        try {
+            parentPins = pinExistingDirectoryChain(context.workspace().root(), target.getParent());
+        } catch (Exception invalidParent) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "目标父目录必须预先存在且为未链接的授权目录", false));
+        }
         boolean existed = Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
         if (Files.isSymbolicLink(target) || (existed && !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)))
             return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
@@ -731,6 +768,13 @@ public class BuiltinTools {
                     ToolErrorCode.PERMISSION_DENIED, "无法为文件目标建立受控观测契约", false));
         }
         EffectObserver.Snapshot before = context.observer().capture(contract);
+        try {
+            requireDirectoryChain(parentPins);
+        } catch (Exception changedParent) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "写入目标父目录在准备期间发生变化", false));
+        }
         if (context.required() && (context.observer().authority() != EffectObserver.Authority.AUTHORITATIVE
                 || !before.observed())) {
             if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
@@ -749,17 +793,18 @@ public class BuiltinTools {
         final byte[] stableAfter = finalBytes.clone();
         return new PreparedEffectAction(contract, context.observer(), before, () -> {
             try {
+                requireDirectoryChain(parentPins);
                 if (Files.isSymbolicLink(target)) throw new java.io.IOException("目标已替换为链接");
                 boolean currentExists = Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
                 byte[] current = currentExists ? readBoundedFile(target, MAX_EDIT_FILE_BYTES, "write_file dispatch") : new byte[0];
                 if (currentExists != existed || !java.security.MessageDigest.isEqual(current, stableBefore))
                     return ToolResult.failure(ToolErrorCode.CONFLICT, "文件在授权后发生变化，已拒绝写入", false);
-                if (!Files.isDirectory(target.getParent())) {
-                    if (context.required()) return ToolResult.failure(ToolErrorCode.CONFLICT,
-                            "强制观测模式要求目标父目录预先存在", false);
-                    Files.createDirectories(target.getParent());
-                }
-                AtomicFiles.write(target, out -> out.write(stableAfter));
+                AtomicFiles.writeExistingParent(target, out -> {
+                    out.write(stableAfter);
+                    requireDirectoryChain(parentPins);
+                    if (!targetMatches(target, existed, stableBefore))
+                        throw new java.io.IOException("文件在原子替换前发生变化");
+                });
                 if (fileChangeLedger != null && undoSnapshot != null) fileChangeLedger.record(undoSnapshot, stableAfter);
                 invalidateReadCache(params.getPath());
                 rememberWrite(target);
@@ -791,6 +836,13 @@ public class BuiltinTools {
         if (!target.startsWith(context.workspace().root()))
             return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
                     ToolErrorCode.PERMISSION_DENIED, "编辑目标不在本次授权工作区内", false));
+        final List<DirectoryIdentity> parentPins;
+        try {
+            parentPins = pinExistingDirectoryChain(context.workspace().root(), target.getParent());
+        } catch (Exception invalidParent) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "编辑目标父目录必须预先存在且为未链接的授权目录", false));
+        }
         if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS))
             return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
                     ToolErrorCode.NOT_FOUND, "编辑目标必须是工作区内的普通文件", false));
@@ -814,6 +866,10 @@ public class BuiltinTools {
             finalBytes = updated.getBytes(StandardCharsets.UTF_8);
             if (finalBytes.length > 8L * 1024 * 1024) return PreparedEffectAction.reject(context.observer(),
                     ToolResult.failure(ToolErrorCode.CONFLICT, "编辑结果超过安全回滚快照上限 8 MiB", false));
+        } catch (java.nio.file.FileSystemException changedOrOversize) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT,
+                    "编辑目标在准备期间发生变化、不可读取或超过 8 MiB 安全上限；请重新读取并缩小编辑范围", false));
         } catch (Exception invalid) {
             return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
                     ToolErrorCode.INVALID_ARGUMENT, "无法准备有效 UTF-8 文件编辑", false));
@@ -828,6 +884,13 @@ public class BuiltinTools {
         EffectContract contract = new EffectContract(context.workspace(), relative, true,
                 sha256FileBytes(finalBytes), EffectContract.newObservationNonce());
         EffectObserver.Snapshot before = context.observer().capture(contract);
+        try {
+            requireDirectoryChain(parentPins);
+        } catch (Exception changedParent) {
+            if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.CONFLICT, "编辑父目录在准备期间发生变化", false));
+        }
         if (context.required() && (context.observer().authority() != EffectObserver.Authority.AUTHORITATIVE
                 || !before.observed())) {
             if (fileChangeLedger != null) fileChangeLedger.cancel(undo);
@@ -844,10 +907,16 @@ public class BuiltinTools {
         final int replaced = params.isReplaceAllOrDefault() ? occurrences : 1;
         return new PreparedEffectAction(contract, context.observer(), before, () -> {
             try {
+                requireDirectoryChain(parentPins);
                 if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
                         || !java.security.MessageDigest.isEqual(readBoundedFile(target, MAX_EDIT_FILE_BYTES, "edit_file dispatch"), stableBefore))
                     return ToolResult.failure(ToolErrorCode.CONFLICT, "文件在授权后发生变化，已拒绝编辑", false);
-                AtomicFiles.write(target, out -> out.write(stableAfter));
+                AtomicFiles.writeExistingParent(target, out -> {
+                    out.write(stableAfter);
+                    requireDirectoryChain(parentPins);
+                    if (!targetMatches(target, true, stableBefore))
+                        throw new java.io.IOException("文件在原子替换前发生变化");
+                });
                 if (fileChangeLedger != null && undoSnapshot != null) fileChangeLedger.record(undoSnapshot, stableAfter);
                 invalidateReadCache(params.getPath());
                 rememberWrite(target);
@@ -868,6 +937,55 @@ public class BuiltinTools {
     private static String sha256FileBytes(byte[] bytes) {
         try { return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    /**
+     * Existing, unlinked directory chain pinned for this compatibility publisher
+     * invocation. Pathname rechecks narrow races but do not constitute a native
+     * descriptor-relative writer or operating-system fencing proof.
+     */
+    private record DirectoryIdentity(Path path, Object fileKey,
+                                     java.nio.file.attribute.FileTime creationTime) { }
+
+    private static List<DirectoryIdentity> pinExistingDirectoryChain(Path root, Path parent) throws java.io.IOException {
+        Path normalizedRoot = root.toAbsolutePath().normalize();
+        Path normalizedParent = parent.toAbsolutePath().normalize();
+        if (!normalizedParent.startsWith(normalizedRoot)) throw new java.io.IOException("parent escapes workspace");
+        List<DirectoryIdentity> pins = new ArrayList<>();
+        Path current = normalizedRoot;
+        pins.add(pinDirectory(current));
+        for (Path segment : normalizedRoot.relativize(normalizedParent)) {
+            current = current.resolve(segment).normalize();
+            pins.add(pinDirectory(current));
+        }
+        return List.copyOf(pins);
+    }
+
+    private static DirectoryIdentity pinDirectory(Path path) throws java.io.IOException {
+        var attributes = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isDirectory() || attributes.isSymbolicLink() || !path.toRealPath().equals(path))
+            throw new java.io.IOException("directory is missing, linked, or non-canonical");
+        return new DirectoryIdentity(path, attributes.fileKey(), attributes.creationTime());
+    }
+
+    private static void requireDirectoryChain(List<DirectoryIdentity> pins) throws java.io.IOException {
+        for (DirectoryIdentity expected : pins) {
+            DirectoryIdentity current = pinDirectory(expected.path());
+            if (!Objects.equals(expected.fileKey(), current.fileKey())
+                    || !Objects.equals(expected.creationTime(), current.creationTime()))
+                throw new java.io.IOException("directory identity changed");
+        }
+    }
+
+    private static boolean targetMatches(Path target, boolean expectedExists, byte[] expectedBytes)
+            throws java.io.IOException {
+        boolean exists = Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (exists != expectedExists || Files.isSymbolicLink(target)) return false;
+        if (!exists) return expectedBytes.length == 0;
+        return Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                && java.security.MessageDigest.isEqual(
+                        readBoundedFile(target, MAX_EDIT_FILE_BYTES, "atomic publication check"), expectedBytes);
     }
 
     private static final long MAX_EDIT_FILE_BYTES = 8L * 1024 * 1024;
@@ -1003,8 +1121,7 @@ public class BuiltinTools {
                         + "若没有项目测试框架，Node 自检应保存为 test_*.test.js 并用 `node --test test_*.test.js` 运行；"
                         + "直接执行 `node check.js` 不会被代码验证门禁视作可信测试回执。\n"
                         + "子进程输出默认按平台/命令编码解码；若已确认某程序使用其他编码，可通过 outputEncoding 指定。\n"
-                        + "输出过长时会落盘到 workspace/_tool-output/ 并在结果里给出路径，"
-                        + "需要完整内容用 read_file 读那个文件，不要靠重跑命令看输出。\n"
+                        + "输出过长时只返回有界尾部并明确标记截断；不会自动在工作区创建日志文件。\n"
                         + "危险操作（递归删除、覆盖已有文件、格式化磁盘、git 强制推送或重置）执行前必须先向用户确认。\n"
                         + "不要跑交互式命令（会挂到超时）；需要确认时改用非交互参数（如 -y / --yes）。\n"
                         + "全局未开启时首次调用会请用户批准。")
@@ -1020,18 +1137,124 @@ public class BuiltinTools {
 
     private void registerSandboxTool() {
         registry.register(Tool.builder().name(SandboxExecParams.TOOL_NAME)
-                .description("在无网络、非root、资源受限的Linux容器中验证当前工作区源码副本。"
-                        + "command使用sh语法；镜像由运维固定且禁止在线拉取。"
-                        + "适合离线构建/运行测试；副本修改不会回写原代码。必须先用edit_file/write_file修改原工作区后再验证；"
-                        + "不能用仅在容器副本内修好的结果宣布交付。返回源码快照hash、真实退出码及清理确认。")
+                .description("在当前平台已验收的本机一次性虚拟机中，对当前工作区的不可变副本运行离线命令。"
+                        + "执行命令仅进入VM内固定shell profile，宿主不拼接或执行命令；网络与工作区写回均禁止。"
+                        + "必须先在原工作区修改代码，再用本工具验证；只有当前源码快照、签名终态、清理证明和输出摘要全部核验后才算成功。")
                 .parameters(ToolParams.generateSchema(SandboxExecParams.class))
                 .sideEffect(ToolSideEffect.WRITE).idempotent(false).streamPrefetchSafe(false).cancellable(true)
                 .executionProfile(ToolConcurrencyPolicy.profileOf(SandboxExecParams.TOOL_NAME))
                 .adaptiveTimeoutSeconds(SandboxExecParams::outerGateSecondsOf)
-                .resultHandler(json -> sandboxExecutor == null
-                        ? ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, "sandbox worker is unavailable; host execution remains blocked", false)
-                        : sandboxExecutor.execute(ToolParams.fromJson(json, SandboxExecParams.class), effectiveWorkspaceRoot()))
+                .resultHandler(this::executeManagedSandbox)
                 .build());
+    }
+
+    private ToolResult executeManagedSandbox(String json) {
+        if (managedSandboxCoordinator == null || managedSandboxRequestFactory == null)
+            return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "受信本机VM执行器未配置；宿主执行保持关闭", false);
+        final SandboxExecParams params;
+        try { params = ToolParams.fromJson(json, SandboxExecParams.class); }
+        catch (RuntimeException invalid) {
+            return ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT, "沙箱参数无效", false);
+        }
+        if (params == null || StringUtils.isBlank(params.getCommand()))
+            return ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT, "沙箱命令不能为空", false);
+        SandboxInvocationContext.Invocation invocation = SandboxInvocationContext.current();
+        if (invocation == null)
+            return ToolResult.failure(ToolErrorCode.PERMISSION_DENIED,
+                    "沙箱缺少可信planner动作身份；未派发", false);
+        final com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request;
+        try {
+            request = managedSandboxRequestFactory.create(invocation.executionId(), invocation.actionId(),
+                    params.getCommand(), params.requestedTimeoutSeconds(), effectiveWorkspaceRoot());
+        } catch (java.io.IOException | RuntimeException invalidSnapshot) {
+            return ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "无法安全冻结工作区输入，已在VM派发前拒绝", false);
+        }
+        ManagedSandboxExecutionCoordinator.Result execution;
+        try {
+            execution = managedSandboxCoordinator.execute(request, () -> Thread.currentThread().isInterrupted(),
+                    sandboxWaitBudget(params.requestedTimeoutSeconds()));
+            while (execution.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.QUEUED
+                    || execution.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.RUNNING) {
+                ToolExecutionDeadline.Deadline deadline = ToolExecutionDeadline.current();
+                if (deadline == null) break;
+                deadline.timeoutMillis(1_000L);
+                try { Thread.sleep(100L); }
+                catch (InterruptedException stopped) {
+                    cancelManagedSandbox(request);
+                    Thread.currentThread().interrupt();
+                    return ToolResult.unknown("VM执行已请求取消；清理和结果仍需核验，禁止自动重派", null);
+                }
+                execution = managedSandboxCoordinator.resume(request.identity(), () -> Thread.currentThread().isInterrupted(),
+                        sandboxWaitBudget(params.requestedTimeoutSeconds()));
+            }
+        } catch (ToolExecutionDeadline.Expired exhausted) {
+            cancelManagedSandbox(request);
+            return ToolResult.unknown("VM执行预算已耗尽；取消意图已请求持久化，结果需恢复核验", null);
+        } catch (RuntimeException uncertain) {
+            if (Thread.currentThread().isInterrupted()) cancelManagedSandbox(request);
+            return ToolResult.unknown("本机VM执行或状态核验未知，已禁止自动重派", null);
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            cancelManagedSandbox(request);
+            return ToolResult.unknown("VM执行已请求取消；清理和结果仍需恢复核验", null);
+        }
+        if (execution.completion().isPresent()) {
+            var completed = execution.completion().orElseThrow();
+            if (!sandboxSourceCurrent(request, params.getCommand()))
+                return ToolResult.unknown("验证期间工作区源码发生变化，完成凭据不适用于当前源码", null);
+            return ToolResult.managedSandboxSuccess(sandboxResultText(true, completed.receipt().exitCode(),
+                    request.input().sha256(), completed.outputSha256(), completed.outputByteCount(),
+                    completed.receipt().cleanupState().name(), completed.outputPreview()), completed);
+        }
+        if (execution.failure().isPresent()) {
+            var failed = execution.failure().orElseThrow();
+            if (!sandboxSourceCurrent(request, params.getCommand()))
+                return ToolResult.unknown("失败结果对应的源码快照已变化，禁止基于过期错误自动修复", null);
+            return ToolResult.managedSandboxFailure(sandboxResultText(false, failed.receipt().exitCode(),
+                    request.input().sha256(), failed.outputSha256(), failed.outputByteCount(),
+                    failed.receipt().cleanupState().name(), failed.outputPreview()), failed);
+        }
+        if (execution.state() == com.miniagent.agent.sandbox.spi.SandboxExecutionState.FAILED)
+            return ToolResult.unknown("VM报告失败但失败输出未能独立核验，禁止自动修复或重试", null);
+        return ToolResult.unknown("本机VM未返回已核验终态（" + execution.reasonCode() + "），需要恢复检查；禁止自动重派", null);
+    }
+
+    private void cancelManagedSandbox(com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request) {
+        boolean interrupted = Thread.interrupted();
+        try { managedSandboxCoordinator.cancel(request.identity()); }
+        catch (RuntimeException unknownCancellation) { /* no cancellation claim without a signed cleanup receipt */ }
+        finally { if (interrupted) Thread.currentThread().interrupt(); }
+    }
+
+    private boolean sandboxSourceCurrent(com.miniagent.agent.sandbox.spi.SandboxExecutionRequest request, String command) {
+        try { return managedSandboxRequestFactory.matchesCurrentSnapshot(request, command, effectiveWorkspaceRoot()); }
+        catch (java.io.IOException | RuntimeException invalidSnapshot) { return false; }
+    }
+
+    private static java.time.Duration sandboxWaitBudget(int requestedSeconds) {
+        long bounded = Math.max(1_000L, Math.min(60_000L, requestedSeconds * 1_000L));
+        ToolExecutionDeadline.Deadline deadline = ToolExecutionDeadline.current();
+        if (deadline != null) bounded = Math.min(bounded, deadline.timeoutMillis(1_000L));
+        return java.time.Duration.ofMillis(bounded);
+    }
+
+    private static String sandboxResultText(boolean success, Integer exitCode, String inputDigest,
+                                            String outputDigest, long outputBytes, String cleanup, String preview) {
+        ObjectNode result = RESULT_JSON.createObjectNode();
+        result.put("success", success).put("status", success ? "succeeded" : "failed")
+                .put("errorCode", success ? "NONE" : "EXECUTION_FAILED");
+        if (exitCode != null) result.put("exit_code", exitCode);
+        result.put("source_snapshot_sha256", inputDigest);
+        if (outputDigest != null) result.put("output_sha256", outputDigest);
+        result.put("output_bytes", outputBytes).put("cleanup", cleanup);
+        String boundedPreview = preview == null ? "" : preview;
+        boolean truncated = boundedPreview.length() > 16_000;
+        result.put("output", truncated ? boundedPreview.substring(0, 16_000) : boundedPreview);
+        result.put("output_truncated", truncated);
+        if (!success) result.put("retriable", false);
+        return result.toString();
     }
 
     // ==================== 浏览器工具 ====================
@@ -1110,9 +1333,11 @@ public class BuiltinTools {
                 BrowserScrollParams.class,
                 params -> withBrowserSession(params.getSessionId(), session -> browserService.scroll(session, params.getDirection())));
 
-        registry.register("browser_screenshot", "截取当前页面截图，在最近点击位置添加蓝色光圈指针，并保存到 workspace 供对话预览",
+        registry.registerPreparedEffect(
+                "browser_screenshot",
+                "截取当前页面截图，在最近点击位置添加蓝色光圈指针，并通过受控 prepared 写入保存到 workspace。",
                 BrowserScreenshotParams.class,
-                params -> withBrowserSession(params.getSessionId(), session -> browserService.screenshot(session, effectiveWorkspaceRoot())));
+                this::prepareBrowserScreenshot);
 
         if (browserEvaluateEnabled) {
             registry.register(BROWSER_EVALUATE, "在页面中执行 JavaScript 代码",
@@ -1121,41 +1346,14 @@ public class BuiltinTools {
                             session, params.getScript())));
         }
 
-        registry.register("browser_extract_text",
-                "抽取当前页正文并写入文件。飞书/wiki 有侧栏目录时会按目录逐章抽取，"
-                        + "一次调用覆盖全部章节。代码块写成 Markdown 围栏，图片保存到"
-                        + "同目录 images/。成功回执的 source_page_metadata 按来源页提供真实封面 thumbnail_url（若存在）；"
-                        + "新闻报道映射到 miniagent-news 的 thumbnailUrl，电影/歌曲/视频名单映射到 miniagent-media 的 posterUrl。"
+        registry.registerPreparedEffect("browser_extract_text",
+                "抽取当前页正文并通过受控 prepared 写入文件。飞书/wiki 有侧栏目录时会按目录逐章抽取，"
+                        + "一次调用覆盖全部章节。导航和滚屏受外部准备派发边界记录，超时结果保持未知、禁止自动重试。代码块写成 Markdown 围栏；正文保留来源图片 URL，"
+                        + "不在抽取过程中创建未声明的 images/ 附带目录。"
+                        + "新闻报道、电影/歌曲/视频名单的媒体卡片需由后续独立媒体工具处理。"
                         + "按交付对象选择卡片；电影应核验对应作品详情的海报，不把聚合片单或其他章节的封面套到多部作品。禁止 browser_evaluate 手动滚屏。",
                 BrowserExtractTextParams.class,
-                params -> withBrowserSession(params.getSessionId(), session -> {
-                    String path = params.getPath();
-                    if (StringUtils.isBlank(path)) {
-                        path = "_source.md";
-                    }
-                    boolean append = "append".equalsIgnoreCase(params.getMode());
-                    Path mdFile = resolveWorkspacePath(path);
-                    Path mdParent = mdFile.getParent();
-                    Path imgDir = (mdParent == null ? mdFile : mdParent)
-                            .resolve(EXTRACT_IMAGES_DIR);
-                    BrowserService.ArticleExtractionResult extracted = browserService.extractArticleWithMetadata(session, imgDir);
-                    String text = extracted.text();
-                    if (!extracted.success()) {
-                        return text;
-                    }
-                    String chunk = append ? "\n\n" + text : text;
-                    // 工具自有产物（默认 _source.md / 内部镜像 notes.md）跳过一致性校验：
-                    // 内容是刚抽取出来的，不存在「写回陈旧内容」这回事，重抽同页要能直接覆盖。
-                    // 模型显式指定的其他路径仍走校验 —— 那里确实可能覆盖到用户的项目文件。
-                    boolean toolOwnedArtifact = StringUtils.isBlank(params.getPath())
-                            || pathFileName(path).equalsIgnoreCase("_source.md");
-                    String written = writeFile(path, chunk, append, toolOwnedArtifact);
-                    if (!append && pathFileName(path).equalsIgnoreCase("_source.md")
-                            && ToolResult.fromLegacy(written).isSuccess()) {
-                        writeFile("notes.md", chunk, false, true);
-                    }
-                    return browserExtractionReceipt(written, extracted.sources());
-                }));
+                this::prepareBrowserExtractText);
 
         registry.register("browser_close", "关闭当前聊天的浏览器页面，保留已保存的登录态供下次恢复",
                 BrowserCloseParams.class,
@@ -1165,29 +1363,112 @@ public class BuiltinTools {
                 params -> withBrowserSession(params.getSessionId(), browserService::clearSessionState));
     }
 
-    /** Keep page covers in the tool receipt without injecting metadata into the extracted document. */
-    private static String browserExtractionReceipt(String written, List<WebSearchService.PageMetadata> sources) {
-        if (sources == null || sources.isEmpty()) return written;
+    private PreparedEffectAction prepareBrowserScreenshot(BrowserScreenshotParams params,
+                                                           EffectExecutionContext context) {
+        if (context.required()) return PreparedEffectAction.reject(context.observer(),
+                ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                        "严格文件安全模式缺少受支持的句柄相对写入后端，已在截图准备前拒绝", false));
         try {
-            if (!(RESULT_JSON.readTree(written) instanceof ObjectNode receipt)
-                    || !receipt.path("success").asBoolean(false)) return written;
-            var pages = receipt.putArray("source_page_metadata");
-            for (var source : sources) {
+            PreparedDocumentEffectSupport.requirePreparationScope(context);
+            String session = BrowserSessionIdentity.resolve(params == null ? null : params.getSessionId());
+            String safe = session.replaceAll("[^a-zA-Z0-9._-]", "_");
+            String path = "screenshot_" + (safe.isBlank() ? "session" : safe)
+                    + "_" + UUID.randomUUID() + ".png";
+            var captured = new java.util.concurrent.atomic.AtomicReference<BrowserService.ScreenshotArtifact>();
+            return PreparedDocumentEffectSupport.prepare(context, path, false,
+                    original -> {
+                        context.beginExternalPreparation();
+                        BrowserService.ScreenshotArtifact artifact = browserService.screenshotArtifact(session);
+                        if (artifact == null || artifact.bytes().length == 0)
+                            throw new IllegalStateException("浏览器截图未能在内存中完成");
+                        captured.set(artifact);
+                        return artifact.bytes();
+                    }, success -> {
+                        try {
+                            ObjectNode result = (ObjectNode) RESULT_JSON.readTree(success);
+                            ObjectNode image = result.putArray("tool_images").addObject();
+                            image.put("path", result.path("path").asText());
+                            image.put("mimeType", "image/png");
+                            if (StringUtils.isNotBlank(captured.get().url())) result.put("pageUrl", captured.get().url());
+                            return RESULT_JSON.writeValueAsString(result);
+                        } catch (Exception invalid) {
+                            throw new IllegalStateException("截图结果格式化失败", invalid);
+                        }
+                    });
+        } catch (ToolExecutionDeadline.Expired elapsed) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.TIMEOUT, "浏览器截图准备已超过执行预算，未派发写入", false));
+        } catch (SecurityException denied) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "浏览器截图会话未通过认证", false));
+        } catch (RuntimeException unavailable) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.DEPENDENCY_UNAVAILABLE, "浏览器截图执行器不可用，未派发写入", false));
+        }
+    }
+
+    private PreparedEffectAction prepareBrowserExtractText(BrowserExtractTextParams params,
+                                                            EffectExecutionContext context) {
+        if (context.required()) return PreparedEffectAction.reject(context.observer(),
+                ToolResult.failure(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                        "严格文件安全模式缺少受支持的句柄相对写入后端，已在正文抽取准备前拒绝", false));
+        try {
+            PreparedDocumentEffectSupport.requirePreparationScope(context);
+            String session = BrowserSessionIdentity.resolve(params == null ? null : params.getSessionId());
+            String path = StringUtils.isBlank(params == null ? null : params.getPath())
+                    ? "_source.md" : params.getPath().trim();
+            boolean append = params != null && "append".equalsIgnoreCase(params.getMode());
+            var extractedResult = new java.util.concurrent.atomic.AtomicReference<BrowserService.ArticleExtractionResult>();
+            return PreparedDocumentEffectSupport.prepare(context, path, false, original -> {
+                context.beginExternalPreparation();
+                BrowserService.ArticleExtractionResult extracted = browserService.extractArticleWithMetadata(session);
+                if (extracted == null || !extracted.success())
+                    throw new IllegalStateException("浏览器正文抽取未完成");
+                extractedResult.set(extracted);
+                String text = extracted.text();
+                byte[] chunk = text.getBytes(StandardCharsets.UTF_8);
+                if (!append) return DocumentResourceBudget.serialize(out -> out.write(chunk));
+                String existing = DocumentResourceBudget.decodeText(original);
+                byte[] prefix = existing.isEmpty() ? new byte[0]
+                        : "\n\n".getBytes(StandardCharsets.UTF_8);
+                return DocumentResourceBudget.serialize(out -> {
+                    out.write(original);
+                    out.write(prefix);
+                    out.write(chunk);
+                });
+            }, success -> decorateBrowserSources(success, extractedResult.get().sources()));
+        } catch (ToolExecutionDeadline.Expired elapsed) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.TIMEOUT, "正文抽取准备已超过执行预算，未派发写入", false));
+        } catch (SecurityException denied) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.PERMISSION_DENIED, "正文抽取会话未通过认证", false));
+        } catch (RuntimeException unavailable) {
+            return PreparedEffectAction.reject(context.observer(), ToolResult.failure(
+                    ToolErrorCode.DEPENDENCY_UNAVAILABLE, "正文抽取执行器不可用，未派发写入", false));
+        }
+    }
+
+    private String decorateBrowserSources(String successJson,
+                                          List<WebSearchService.PageMetadata> sources) {
+        try {
+            ObjectNode result = (ObjectNode) RESULT_JSON.readTree(successJson);
+            ArrayNode metadata = result.putArray("source_page_metadata");
+            for (WebSearchService.PageMetadata source : sources == null ? List.<WebSearchService.PageMetadata>of() : sources) {
                 if (source == null || StringUtils.isBlank(source.sourceUrl())) continue;
-                ObjectNode page = pages.addObject();
-                page.put("url", source.sourceUrl());
-                page.put("title", source.title());
-                if (source.publicationDate() != null) page.put("publication_date", source.publicationDate());
-                if (source.thumbnailUrl() != null) {
-                    page.put("thumbnail_url", source.thumbnailUrl());
-                    page.put("thumbnail_source_url", source.sourceUrl());
-                    page.put("thumbnail_source", "source_page_metadata");
+                ObjectNode item = metadata.addObject().put("source_url", source.sourceUrl())
+                        .put("url", source.sourceUrl());
+                if (StringUtils.isNotBlank(source.title())) item.put("title", source.title());
+                if (StringUtils.isNotBlank(source.publicationDate())) item.put("publication_date", source.publicationDate());
+                if (StringUtils.isNotBlank(source.thumbnailUrl())) {
+                    item.put("thumbnail_url", source.thumbnailUrl());
+                    item.put("thumbnail_source_url", source.sourceUrl());
                 }
+                item.put("thumbnail_source", "source_page_metadata");
             }
-            return RESULT_JSON.writeValueAsString(receipt);
-        } catch (Exception ignored) {
-            // Presentation metadata must never turn an already-written document into a failed tool call.
-            return written;
+            return RESULT_JSON.writeValueAsString(result);
+        } catch (Exception invalid) {
+            throw new IllegalStateException("正文来源元数据格式化失败", invalid);
         }
     }
 
@@ -1317,9 +1598,13 @@ public class BuiltinTools {
                             : ToolResult.success(content);
                 });
 
-        // skill_manage - 创建/编辑/删除 skill
-        registry.register("skill_manage",
-                "Create, edit, patch, or delete skills. Skills are reusable instruction sets that persist across sessions.",
+        // skill_manage - 创建/编辑/删除 skill. The mutation publisher is intentionally
+        // unavailable until directory creation/deletion and the skill root are modeled
+        // as one prepared, durably observed effect. Do not call SkillStore CRUD here:
+        // a direct model-facing handler would bypass the effect journal even when the
+        // registry is running in a non-strict compatibility profile.
+        registry.registerStructured("skill_manage",
+                "Skill mutation is temporarily unavailable: it requires a prepared, durably observed publisher. Listing and viewing skills remain available.",
                 Map.of(
                         "action", Map.of("type", "string", "description", "create | edit | patch | delete", "required", true),
                         "name", Map.of("type", "string", "description", "Skill name (lowercase, hyphens)", "required", true),
@@ -1330,40 +1615,22 @@ public class BuiltinTools {
                         "new_text", Map.of("type", "string", "description", "Replacement text (for patch)")
                 ),
                 args -> {
-                    Map<String, Object> p = parseJson(args);
-                    String action = (String) p.get("action");
-                    String name = (String) p.get("name");
-                    if (Objects.isNull(action) || Objects.isNull(name)) {
-                        return "{\"error\":\"action and name are required\"}";
-                    }
+                    Map<String, Object> input = parseJson(args);
                     try {
-                        Map<String, Object> result;
-                        switch (action) {
-                            case "create":
-                                result = skillStore.createSkill(name,
-                                        (String) p.get("description"),
-                                        (String) p.get("content"),
-                                        (String) p.get("category"));
-                                break;
-                            case "edit":
-                                result = skillStore.editSkill(name, (String) p.get("content"));
-                                break;
-                            case "patch":
-                                result = skillStore.patchSkill(name,
-                                        (String) p.get("old_text"),
-                                        (String) p.get("new_text"));
-                                break;
-                            case "delete":
-                                result = skillStore.deleteSkill(name);
-                                break;
-                            default:
-                                return "{\"error\":\"unknown action: " + action + "\"}";
-                        }
-                        return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(result);
-                    } catch (Exception e) {
-                        return "{\"success\":false,\"error\":\"" + e.getMessage().replace("\"", "'") + "\"}";
+                        return skillMutationPublisher.publish(new SkillMutationIntent(
+                                stringOrNull(input.get("action")), stringOrNull(input.get("name")),
+                                stringOrNull(input.get("description")), stringOrNull(input.get("content")),
+                                stringOrNull(input.get("category")), stringOrNull(input.get("old_text")),
+                                stringOrNull(input.get("new_text"))));
+                    } catch (IllegalArgumentException invalid) {
+                        return ToolResult.failure(ToolErrorCode.INVALID_ARGUMENT, invalid.getMessage(), false);
                     }
                 });
+    }
+
+    private static String stringOrNull(Object value) {
+        if (value == null || value instanceof String) return (String) value;
+        throw new IllegalArgumentException("skill mutation arguments must be strings");
     }
 
     // ==================== 文件操作实现 ====================
@@ -2169,17 +2436,6 @@ public class BuiltinTools {
     }
 
     private static final int KEEP_LARGE_FILE_MIN_BYTES = 10_000;
-    private static final String EXTRACT_IMAGES_DIR = "images";
-
-    private static String pathFileName(String path) {
-        if (path == null) {
-            return "";
-        }
-        String n = path.replace('\\', '/').trim();
-        int i = n.lastIndexOf('/');
-        return i < 0 ? n : n.substring(i + 1);
-    }
-
     private String writeFile(String path, String content) {
         return writeFile(path, content, false, false);
     }
@@ -2650,11 +2906,8 @@ public class BuiltinTools {
             "powershell -enc", "cmd /c echo"
     );
 
-    /** 单个工具结果内联给模型的字符上限；超出部分落盘，只回显末尾。 */
+    /** 单个工具结果内联给模型的字符上限；只回显末尾，不创建附带文件。 */
     private static final int MAX_INLINE_OUTPUT_CHARS = 6000;
-
-    /** 落盘目录（在 workspace 下，read_file 直接读得到）。 */
-    private static final String TOOL_OUTPUT_DIR = "_tool-output";
 
     /** 超时场景回显的部分输出上限：够看清停在哪一步，又不至于把上下文吃满。 */
     private static final int MAX_TIMEOUT_PARTIAL_CHARS = 2000;
@@ -2664,8 +2917,6 @@ public class BuiltinTools {
 
     /** 输出硬上限（16 MiB）：超过即判定失控并强杀进程树（`yes` 之类）。 */
     private static final int MAX_EXEC_HARD_CAPTURE_BYTES = 16 * 1024 * 1024;
-
-    private static final DateTimeFormatter OUTPUT_STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
     private String execCommand(ExecCommandParams params) {
         // 是否允许执行由 AgentLoop 会话授权闸门决定；此处只做命令安全检查。
@@ -2785,7 +3036,6 @@ public class BuiltinTools {
                 proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
                 drainer.join(1000);
                 String partial = capture.asString(cs);
-                String persisted = persistLongOutput(command, partial);
                 String shown = truncateTail(partial, MAX_TIMEOUT_PARTIAL_CHARS);
                 ObjectNode timeout = RESULT_JSON.createObjectNode();
                 timeout.put("success", false);
@@ -2796,7 +3046,7 @@ public class BuiltinTools {
                         + "构建或测试可按需调整 timeout（上限 " + ExecCommandParams.MAX_TIMEOUT_SECONDS + " 秒）。");
                 timeout.put("exit_code", -1);
                 timeout.put("partial_output", shown);
-                if (!persisted.isEmpty()) timeout.put("partial_output_path", persisted);
+                timeout.put("output_truncated", partial.length() > MAX_TIMEOUT_PARTIAL_CHARS || capture.truncated());
                 return timeout.toString();
             }
             drainer.join(2000);
@@ -2917,8 +3167,7 @@ public class BuiltinTools {
      *   <li>{@code exit_code=N} 必须在首行 —— 规划器的 {@code command_success} 判据靠这个前缀取退出码。</li>
      *   <li>非错误退出码（grep/findstr 的 1、find/diff 的 1）补一行 {@code [exit-note]}：
      *       既让 {@code ToolResult.fromLegacy} 不把它读成失败，也直接告诉模型别重试同一条命令。</li>
-     *   <li>超长输出落盘并回显<b>末尾</b>：构建/测试的报错都在尾部。落盘后模型可以用 read_file 取全量，
-     *       不必重跑命令。</li>
+     *   <li>超长输出只回显有界<b>末尾</b>并标明截断；归档必须由独立受控产物通道完成，不能作为命令的未声明工作区写入。</li>
      * </ol>
      */
     private String formatExecResult(String command, int exitCode, String output) {
@@ -2932,16 +3181,8 @@ public class BuiltinTools {
             sb.append(CommandSemantics.toleratedNote(command, exitCode)).append('\n');
         }
         if (output.length() > MAX_INLINE_OUTPUT_CHARS) {
-            String persisted = persistLongOutput(command, output);
-            if (!persisted.isEmpty()) {
-                sb.append("[输出过长已落盘] ").append(persisted)
-                        .append("（共 ").append(output.length()).append(" 字符；下面只显示末尾 ")
-                        .append(MAX_INLINE_OUTPUT_CHARS)
-                        .append(" 字符，需要完整内容请用 read_file 读该文件，不要重跑命令）\n");
-            } else {
-                sb.append("（输出过长已截断：共 ").append(output.length()).append(" 字符，只显示末尾 ")
-                        .append(MAX_INLINE_OUTPUT_CHARS).append(" 字符）\n");
-            }
+            sb.append("（输出过长已截断：共 ").append(output.length()).append(" 字符，只显示末尾 ")
+                    .append(MAX_INLINE_OUTPUT_CHARS).append(" 字符；未自动创建日志文件）\n");
             sb.append(truncateTail(output, MAX_INLINE_OUTPUT_CHARS));
         } else {
             sb.append(output);
@@ -2958,31 +3199,6 @@ public class BuiltinTools {
             return text;
         }
         return text.substring(text.length() - maxChars);
-    }
-
-    /**
-     * 把完整输出写进 {@code workspace/_tool-output/}，返回绝对路径；失败返回空串。
-     *
-     * <p>落盘失败不让工具失败：命令本身跑成了，拿不到完整输出只是降级。
-     * 路径放在 workspace 内，是为了让 {@code read_file} 的路径解析能直接命中它。</p>
-     */
-    private String persistLongOutput(String command, String output) {
-        if (Objects.isNull(output) || output.isEmpty()) {
-            return "";
-        }
-        try {
-            Path dir = effectiveWorkspaceRoot().resolve(TOOL_OUTPUT_DIR);
-            Files.createDirectories(dir);
-            String name = OUTPUT_STAMP.format(LocalDateTime.now())
-                    + "-" + Integer.toHexString(Objects.requireNonNullElse(command, "").hashCode()) + ".log";
-            Path file = dir.resolve(name);
-            Files.writeString(file, "# command: " + command + System.lineSeparator() + output,
-                    StandardCharsets.UTF_8);
-            return file.toAbsolutePath().toString();
-        } catch (Exception e) {
-            log.warn("命令输出落盘失败，退回纯截断: {}", e.getMessage());
-            return "";
-        }
     }
 
     /** 把字符串安全编码为 JSON 字符串字面量（含引号），用于拼装错误返回。 */

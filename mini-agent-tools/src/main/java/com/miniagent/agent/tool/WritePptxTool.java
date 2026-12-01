@@ -3,13 +3,9 @@ package com.miniagent.agent.tool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.miniagent.agent.tool.impl.WritePptxParams;
-import com.miniagent.common.io.AtomicFiles;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.poi.xslf.usermodel.*;
 import org.springframework.stereotype.Component;
 
-import java.io.FileOutputStream;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -17,28 +13,25 @@ import java.util.Map;
  * PowerPoint 写入实现：由 write_document 按目标扩展名分派调用，本身不作为独立工具注册。
  * 它的参数与能力完全被 write_document 覆盖，对外只保留 write_document 一个入口。
  */
-@Slf4j
 @Component
 public class WritePptxTool {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    public String handle(WritePptxParams params) {
-        try {
-            DocumentResourceBudget.requireText(params.getTitle(), "PowerPoint title");
-            DocumentResourceBudget.requireText(params.getAuthor(), "PowerPoint author");
-            DocumentResourceBudget.requireText(params.getSlides(), "PowerPoint slides JSON");
-            String size = params.getSizeOrDefault();
-            if (!"wide".equalsIgnoreCase(size) && !"standard".equalsIgnoreCase(size))
-                throw new IllegalArgumentException("PowerPoint size 只支持 wide/standard");
-            List<Map<String, Object>> slides = params.getSlides() == null || params.getSlides().isBlank() ? List.of()
-                    : MAPPER.readValue(params.getSlides(), new TypeReference<List<Map<String, Object>>>() {});
-            validateSlides(slides);
-            // 解析路径
-            Path targetPath = resolvePptxPath(params.getPath());
+    /** Render once in memory; publication is owned by the prepared effect adapter. */
+    byte[] renderBytes(WritePptxParams params) throws Exception {
+        DocumentResourceBudget.requireText(params.getTitle(), "PowerPoint title");
+        DocumentResourceBudget.requireText(params.getAuthor(), "PowerPoint author");
+        DocumentResourceBudget.requireText(params.getSlides(), "PowerPoint slides JSON");
+        String size = params.getSizeOrDefault();
+        if (!"wide".equalsIgnoreCase(size) && !"standard".equalsIgnoreCase(size))
+            throw new IllegalArgumentException("PowerPoint size 只支持 wide/standard");
+        List<Map<String, Object>> slides = params.getSlides() == null || params.getSlides().isBlank() ? List.of()
+                : MAPPER.readValue(params.getSlides(), new TypeReference<List<Map<String, Object>>>() {});
+        validateSlides(slides);
             
-            // 创建PowerPoint演示文稿
-            try (XMLSlideShow presentation = new XMLSlideShow()) {
+        // 创建PowerPoint演示文稿
+        try (XMLSlideShow presentation = new XMLSlideShow()) {
             if (params.getTitle() != null) presentation.getProperties().getCoreProperties().setTitle(params.getTitle());
             if (params.getAuthor() != null) presentation.getProperties().getCoreProperties().setCreator(params.getAuthor());
             
@@ -59,23 +52,7 @@ public class WritePptxTool {
                 }
             }
             
-            // 保存演示文稿
-            DocumentResourceBudget.write(targetPath, presentation::write);
-            
-            long fileSize = targetPath.toFile().length();
-            log.info("PowerPoint演示文稿已创建: {} ({} 字节)", targetPath.toAbsolutePath(), fileSize);
-            
-            return String.format(
-                    "{\"success\":true,\"path\":\"%s\",\"size\":%d,\"slides\":%d,\"message\":\"PowerPoint演示文稿创建成功\"}",
-                    BuiltinTools.jsonEscape(targetPath.toString().replace("\\", "/")),
-                    fileSize,
-                    presentation.getSlides().size()
-            );
-            }
-            
-        } catch (Exception e) {
-            log.error("创建PowerPoint演示文稿失败", e);
-            return ToolResult.failure(ToolErrorCode.EXECUTION_FAILED, "创建PowerPoint演示文稿失败: " + e.getMessage(), false).legacyText();
+            return DocumentResourceBudget.serialize(presentation::write);
         }
     }
 
@@ -270,10 +247,4 @@ public class WritePptxTool {
         notesShape.createTextBox().setText(notes);
     }
 
-    /**
-     * 解析PowerPoint文件路径
-     */
-    private Path resolvePptxPath(String path) {
-        return BuiltinTools.resolveOutputPath(path);
-    }
 }

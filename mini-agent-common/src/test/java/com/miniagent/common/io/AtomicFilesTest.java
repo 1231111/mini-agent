@@ -80,6 +80,42 @@ class AtomicFilesTest {
         assertFalse(hasTempLeftover(dir));
     }
 
+    @Test
+    void newFilePublicationNeverReplacesAnExistingOrConcurrentlyCreatedTarget() throws IOException {
+        Path dir = Files.createTempDirectory("atomic-new");
+        Path target = dir.resolve("new.txt");
+        AtomicFiles.writeNewExistingParent(target, out -> out.write("first".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("first", Files.readString(target));
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () ->
+                AtomicFiles.writeNewExistingParent(target, out -> out.write("replacement".getBytes(StandardCharsets.UTF_8))));
+        assertEquals("first", Files.readString(target));
+        Path raced = dir.resolve("raced.txt");
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () ->
+                AtomicFiles.writeNewExistingParent(raced, out -> {
+                    out.write("candidate".getBytes(StandardCharsets.UTF_8));
+                    Files.writeString(raced, "external");
+                }));
+        assertEquals("external", Files.readString(raced));
+        assertFalse(hasTempLeftover(dir));
+    }
+
+    @Test
+    void unlinkFailureAfterNamePublicationReportsUnknownAndPreservesTheTarget() throws IOException {
+        Path dir = Files.createTempDirectory("atomic-new-unknown");
+        Path target = dir.resolve("published.txt");
+        var failure = assertThrows(AtomicFiles.PublicationOutcomeUnknownException.class, () ->
+                AtomicFiles.writeNewExistingParent(target,
+                        out -> out.write("published".getBytes(StandardCharsets.UTF_8)),
+                        temporary -> { throw new IOException("temporary unlink failed"); }));
+        org.junit.jupiter.api.Assertions.assertTrue(failure.getMessage().contains("OUTCOME_UNKNOWN"));
+        assertEquals("published", Files.readString(target));
+        assertFalse(hasTempLeftover(dir));
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () ->
+                AtomicFiles.writeNewExistingParent(target,
+                        out -> out.write("replayed".getBytes(StandardCharsets.UTF_8))));
+        assertEquals("published", Files.readString(target));
+    }
+
     private static boolean hasTempLeftover(Path dir) throws IOException {
         try (Stream<Path> files = Files.list(dir)) {
             List<Path> temps = files.filter(p -> p.getFileName().toString().endsWith(".tmp")).toList();

@@ -9,6 +9,7 @@ import com.miniagent.agent.tool.ToolErrorCode;
 import com.miniagent.agent.security.GuardedHttpClient;
 import com.miniagent.agent.security.GuardedMediaDownloader;
 import com.miniagent.config.storage.MediaStorage;
+import com.miniagent.config.storage.ControlledMediaPublisher;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -106,6 +107,8 @@ public class ImageGenerationService {
 
     @Autowired
     private MediaStorage mediaStorage;
+    @Autowired(required = false)
+    private ControlledMediaPublisher mediaPublisher;
     @Autowired
     private GuardedMediaDownloader mediaDownloader;
 
@@ -209,6 +212,15 @@ public class ImageGenerationService {
     public String generate(String prompt, String aspectRatio) {
         if (StringUtils.isBlank(prompt)) {
             return errorJson(ToolErrorCode.INVALID_ARGUMENT, "prompt 不能为空");
+        }
+        if (mediaPublisher == null) {
+            return errorJson(ToolErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "图片交付能力未配置，已在付费生成前拒绝请求");
+        }
+        if (OwnerContext.currentUserId() == null || OwnerContext.currentTenantId() == null
+                || OwnerContext.currentTenantId().isBlank()) {
+            return errorJson(ToolErrorCode.PERMISSION_DENIED,
+                    "图片生成需要已认证的用户和租户上下文");
         }
         if (StringUtils.isBlank(aspectRatio)) {
             aspectRatio = "landscape";
@@ -523,8 +535,8 @@ public class ImageGenerationService {
         // chatanywhere 的 2ca 分支已经落盘并拼好了 markdown
         String persisted = persistImage(imageUrl, ownerCtx);
         if (StringUtils.isBlank(persisted)) {
-            return errorJson(ToolErrorCode.EXECUTION_FAILED,
-                    "图像下载或落盘未通过验证，未返回未经验证的远端链接");
+            return errorJson(ToolErrorCode.OUTCOME_UNKNOWN,
+                    "图像已由后端返回，但受控交付未能确认；禁止自动向其他后端重复生成");
         }
         return "![生成的图片](" + persisted + ")";
     }
@@ -560,8 +572,10 @@ public class ImageGenerationService {
                     return null;
                 }
             } else {
-                // Only known server-generated media routes may already be persisted.
-                return imageUrl.startsWith("/api/generated-media/") ? imageUrl : null;
+                // A provider-supplied local media URL is not proof that this exact
+                // request was published by our controlled capability. Reject it
+                // instead of accepting a forged owner or stale local route.
+                return null;
             }
             if (bytes.length == 0) {
                 return null;
@@ -577,7 +591,9 @@ public class ImageGenerationService {
             String storedUrl;
             // saveGenerated 读取当前 owner；工具线程上使用已捕获的身份快照。
             try (var ignored = OwnerContext.bind(ownerCtx)) {
-                storedUrl = mediaStorage.saveGenerated(bytes, fileName);
+                if (mediaPublisher == null) return null;
+                storedUrl = mediaPublisher.publish(ControlledMediaPublisher.MediaArtifact.capture(
+                        bytes, fileName, "generated-image"));
             }
             log.info("生成图已落盘: {} ({} 字节, 来源 {})", storedUrl, bytes.length, abbreviateUrl(imageUrl));
             return storedUrl;
