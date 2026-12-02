@@ -16,6 +16,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /**
  * 上报时用户身份必须来自采集点，而不是投递线程的 ThreadLocal。
@@ -37,6 +38,23 @@ class LlmCallUsageReporterIdentityTest {
         ObjectProvider<CloudMembershipClient> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(client);
         return provider;
+    }
+
+    @Test
+    void byokDoesNotResolveTheCloudClientOrPriceOrReportTheCall() {
+        CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.available()).thenReturn(true);
+        var clients = provider(client);
+        ConfiguredModelPricing pricing = mock(ConfiguredModelPricing.class);
+        LlmCallUsageReporter reporter = new LlmCallUsageReporter(clients, pricing, new ModelBillingPolicy("byok"));
+        try {
+            reporter.record(usage(42L));
+            verifyNoInteractions(clients, client, pricing);
+            assertEquals(0, reporter.droppedTotal());
+            assertEquals(0, reporter.failedTotal());
+        } finally {
+            reporter.shutdown();
+        }
     }
 
     @Test

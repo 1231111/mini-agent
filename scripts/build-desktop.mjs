@@ -85,6 +85,8 @@ import {
   resolveModelSources
 } from './lib/model-manifest.mjs';
 import { driverPackagePrefix, readBrowserRequirements, validateBrowserMaterials } from './lib/browser-materials.mjs';
+import packageProof from '../mini-agent-desktop/src/package-proof.cjs';
+const { fingerprintFile, verifyBuilderArtifacts, createBuildJournal } = packageProof;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -94,6 +96,13 @@ const FFMPEG_DIR = path.join(DESKTOP_DIR, 'ffmpeg');
 const BROWSERS_DIR = path.join(DESKTOP_DIR, 'browsers');
 const MODELS_DIR = path.join(DESKTOP_DIR, 'models');
 const JAR_PATH = path.join(REPO_ROOT, 'mini-agent-app', 'target', 'mini-agent-app-0.0.1-SNAPSHOT.jar');
+const DIST_DIR = path.join(DESKTOP_DIR, 'dist');
+let buildReceipt = null;
+let buildJournal = null;
+
+function recordBuild(update) {
+  buildJournal?.update(update);
+}
 
 const IS_WIN = process.platform === 'win32';
 const IS_MAC = process.platform === 'darwin';
@@ -226,10 +235,12 @@ const JRE_MODULES = [
 
 const TOTAL_STEPS = 6;
 const log = (msg) => console.log(msg);
-const step = (n, msg) => console.log(`\n[${n}/${TOTAL_STEPS}] ${msg}`);
+const step = (n, msg) => {
+  recordBuild({ step: n, phase: msg });
+  console.log(`\n[${n}/${TOTAL_STEPS}] ${msg}`);
+};
 const fail = (msg) => {
-  console.error(`\n构建失败：${msg}\n`);
-  process.exit(1);
+  throw new Error(`构建失败：${msg}`);
 };
 
 /**
@@ -534,6 +545,10 @@ function stepJar(skip) {
     );
   }
   log(`      jar: ${mb(fs.statSync(JAR_PATH).size)}`);
+  const identity = fingerprintFile(JAR_PATH);
+  recordBuild({ sourceJar: identity, jarReused: skip });
+  log(`      SHA-256: ${identity.sha256}`);
+  return identity;
 }
 
 /* ───────────────────────── 步骤 2：jlink ───────────────────────── */
@@ -918,7 +933,7 @@ function verifyArtifactArch(files) {
   }
 }
 
-function stepPackage(skip, targets, browserRequirements) {
+function stepPackage(skip, targets, browserRequirements, sourceJar) {
   step(6, '打包安装包');
   if (skip) {
     log('      已跳过（--skip-package）');
@@ -949,19 +964,20 @@ function stepPackage(skip, targets, browserRequirements) {
   }
 
   const args = targets.map((t) => `--${t}`);
-  run(bin, args, { cwd: DESKTOP_DIR });
-
-  const distDir = path.join(DESKTOP_DIR, 'dist');
-  if (fs.existsSync(distDir)) {
-    const files = fs.readdirSync(distDir)
-      .filter((f) => /\.(exe|dmg|AppImage|deb|zip)$/.test(f));
-    verifyArtifactArch(files);
-    if (files.length) {
-      log('\n      产物：\n' + files
-        .map((f) => `      ${f}  ${mb(fs.statSync(path.join(distDir, f)).size)}`)
-        .join('\n'));
-    }
-  }
+  const packageStartedAt = Date.now();
+  const proofFile = path.join(path.dirname(buildReceipt.receiptPath), `${buildReceipt.buildId}.package.jsonl`);
+  recordBuild({ packageStartedAt: new Date(packageStartedAt).toISOString() });
+  run(bin, args, { cwd: DESKTOP_DIR, env: { ...process.env,
+    MINI_AGENT_PACKAGE_BUILD_ID: buildReceipt.buildId,
+    MINI_AGENT_PACKAGE_STARTED_AT: buildReceipt.startedAt,
+    MINI_AGENT_PACKAGE_JAR_SHA256: sourceJar.sha256,
+    MINI_AGENT_PACKAGE_JAR_SIZE: String(sourceJar.size),
+    MINI_AGENT_PACKAGE_PROOF_FILE: proofFile
+  } });
+  const { artifacts, packagedJars } = verifyBuilderArtifacts(proofFile, { buildId: buildReceipt.buildId, sourceJar });
+  verifyArtifactArch(artifacts.map(item => path.basename(item.path)));
+  recordBuild({ packagedJars, artifacts, artifactProofFile: proofFile });
+  log('\n      本次产物：\n' + artifacts.map(item => `      ${item.path}  ${mb(item.size)}\n        SHA-256: ${item.sha256}`).join('\n'));
 }
 
 /* ───────────────────────── 主流程 ───────────────────────── */
@@ -1008,6 +1024,10 @@ function parseArgs(argv) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const targets = opts.targets || defaultTargets();
+  buildJournal = createBuildJournal(DIST_DIR, { platform: process.platform, arch: process.arch,
+    targets, options: opts, sourceJarPath: JAR_PATH });
+  buildReceipt = buildJournal.receipt;
+  recordBuild({});
 
   log('MiniAgent Desktop 构建');
   log(`  平台：${process.platform} / ${process.arch}`);
@@ -1026,17 +1046,20 @@ async function main() {
     jdk = resolveJdk();
   }
 
-  stepJar(opts.skipJar);
+  const sourceJar = stepJar(opts.skipJar);
   stepJre(opts.skipJre);
   await stepFfmpeg(opts.skipFfmpeg);
   const browserRequirements = await stepBrowsers(opts.skipBrowsers, jdk, opts.withHeaded);
   stepModels(opts.skipModels, opts.modelVariant, opts.modelSrc);
-  stepPackage(opts.skipPackage, targets, browserRequirements);
-
-  log('\n完成。产物在 mini-agent-desktop/dist/\n');
+  stepPackage(opts.skipPackage, targets, browserRequirements, sourceJar);
+  recordBuild({ status: opts.skipPackage ? 'MATERIALS_READY' : 'VERIFIED', completedAt: new Date().toISOString() });
+  log(opts.skipPackage ? '\n物料准备完成；本次未生成安装包。' : `\n打包及后端一致性校验完成。产物在 ${DIST_DIR}`);
+  log(`本次构建记录：${buildReceipt.receiptPath}\n`);
 }
 
 main().catch((e) => {
+  try { recordBuild({ status: 'FAILED', failedAt: new Date().toISOString(), error: e?.message || String(e) }); }
+  catch (receiptError) { console.error(`无法保存构建记录：${receiptError.message}`); }
   console.error(`\n构建异常终止：${e && e.stack ? e.stack : e}\n`);
   process.exit(1);
 });

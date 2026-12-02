@@ -28,6 +28,12 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
             .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
 
     private final List<String> allowedTools;
+    private List<String> requiredTools = List.of();
+    private Set<String> readOnlyRequirements = Set.of();
+    private Set<String> discoverableTools = Set.of();
+    private java.util.function.Predicate<String> liveReadOnlyTool = tool -> false;
+    private final Set<String> activatedTools = new java.util.LinkedHashSet<>();
+    private final AtomicInteger discoveryCalls = new AtomicInteger();
     private final boolean hardGate;
     private final String focusLabel;
     private final Set<Integer> focusTodoIds;
@@ -78,7 +84,45 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
     }
 
     @Override
-    public List<String> allowedTools() { return allowedTools; }
+    public synchronized List<String> allowedTools() {
+        java.util.LinkedHashSet<String> tools = new java.util.LinkedHashSet<>(allowedTools);
+        tools.addAll(activatedTools);
+        tools.removeIf(tool -> (activatedTools.contains(tool) || readOnlyRequirements.contains(tool))
+                && !liveReadOnlyTool.test(tool));
+        return List.copyOf(tools);
+    }
+
+    /** Configured by the dispatcher before binding this policy to its execution. */
+    ProposalTurnPolicy withToolRequirements(List<String> required, Set<String> discoverable,
+                                            java.util.function.Predicate<String> liveReadOnlyTool) {
+        return withToolRequirements(required, discoverable, liveReadOnlyTool, Set.copyOf(required));
+    }
+
+    ProposalTurnPolicy withToolRequirements(List<String> required, Set<String> discoverable,
+                                            java.util.function.Predicate<String> liveReadOnlyTool,
+                                            Set<String> supplementalRequirements) {
+        this.requiredTools = List.copyOf(required);
+        this.discoverableTools = Set.copyOf(discoverable);
+        this.liveReadOnlyTool = java.util.Objects.requireNonNull(liveReadOnlyTool);
+        this.readOnlyRequirements = Set.copyOf(supplementalRequirements);
+        return this;
+    }
+
+    @Override public List<String> requiredTools() { return requiredTools; }
+    @Override public boolean supportsToolDiscovery() {
+        return scopedDagPolicy && allowedTools.contains("capability_discover") && !discoverableTools.isEmpty();
+    }
+    @Override public synchronized Set<String> activateDiscoveredTools(Set<String> candidates) {
+        java.util.LinkedHashSet<String> admitted = new java.util.LinkedHashSet<>();
+        if (!supportsToolDiscovery()) return Set.of();
+        for (String tool : candidates.stream().sorted().toList()) {
+            if (activatedTools.size() >= 16) break;
+            if (discoverableTools.contains(tool) && liveReadOnlyTool.test(tool)
+                    && !allowedTools.contains(tool) && activatedTools.add(tool))
+                admitted.add(tool);
+        }
+        return Set.copyOf(admitted);
+    }
 
     @Override
     public boolean forceToolsOnly() { return !allowedTools.isEmpty(); }
@@ -88,12 +132,28 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
 
     @Override
     public String denyTool(String toolName) {
+        synchronized (this) {
+            if ((activatedTools.contains(toolName) || readOnlyRequirements.contains(toolName))
+                    && !liveReadOnlyTool.test(toolName))
+                return err("节点补充工具不再是注册的只读工具，需重新规划：" + toolName);
+        }
         if (!hardGate) {
             return null;
         }
-        if (toolName == null || !allowedTools.contains(toolName))
-            return err("Planner 硬闸门：本步仅允许工具 " + allowedTools + "，拒绝: " + toolName);
+        if (toolName == null || !allowedTools().contains(toolName))
+            return err("Planner 硬闸门：本步仅允许工具 " + allowedTools() + "，拒绝: " + toolName);
         return null;
+    }
+
+    @Override public synchronized String denyToolDescriptor(com.miniagent.agent.tool.ToolDescriptor descriptor) {
+        return (activatedTools.contains(descriptor.name()) || readOnlyRequirements.contains(descriptor.name()))
+                && descriptor.sideEffect() != com.miniagent.agent.tool.ToolSideEffect.READ_ONLY
+                ? err("实际派发的工具注册已改变只读契约，拒绝执行：" + descriptor.name()) : null;
+    }
+
+    @Override public synchronized boolean isSupplementalObservation(String tool) {
+        return (activatedTools.contains(tool) || readOnlyRequirements.contains(tool))
+                && liveReadOnlyTool.test(tool);
     }
 
     @Override
@@ -109,10 +169,14 @@ public final class ProposalTurnPolicy implements LoopTurnPolicy {
     }
 
     private String denyToolInvocation(String toolName, String argumentsJson, boolean rewritten) {
-        String surfaceDeny = hardGate ? denyTool(toolName) : null;
+        String surfaceDeny = denyTool(toolName);
         if (surfaceDeny != null) return surfaceDeny;
         if (argumentsJson == null) {
             return err("Planner 硬闸门：工具参数不能为空，拒绝执行");
+        }
+        if ("capability_discover".equals(toolName) && supportsToolDiscovery()
+                && !rewritten && discoveryCalls.incrementAndGet() > 3) {
+            return err("当前节点工具发现次数已达上限；保留已激活工具，缺失能力须由规划器调整，禁止反复探测");
         }
         if (scopedDagPolicy && !rewritten) {
             String budgetDeny = progressGuard.reserveToolInvocation();

@@ -35,6 +35,7 @@ public enum AgentStepNode {
     GOAL_COMPILED("规划控制", "目标编译完成", "NL → Goal + TaskGraph", true, true),
     GRAPH_UPDATED("规划控制", "任务图更新", "DAG 节点状态或结构变更", true, true),
     PROPOSAL("规划控制", "动作提案", "ActionProposal（basedOnVersion + actions）", true, true),
+    TOOL_SURFACE_UPDATED("规划控制", "补充节点工具", "已校验的只读工具注入下一轮请求与执行门禁", true, true),
     STATE_COMMIT("规划控制", "状态提交", "PlannerStateStore CAS 升版本", true, true),
     RECOVERY_LOCAL("规划控制", "恢复·局部修复", "FailureClass=LOCAL_REPAIR", true, true),
     RECOVERY_REPLACE_TOOL("规划控制", "恢复·换工具", "FailureClass=REPLACE_TOOL", true, true),

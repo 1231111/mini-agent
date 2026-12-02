@@ -25,4 +25,12 @@ class UserTokenQuotaControllerTest {
         assertThat(controller(client).tokenQuota().getData()).containsEntry("usedTokens",200L)
                 .containsEntry("dailyLimitTokens",1000L).containsEntry("availableTokens",500L).containsEntry("reservedTokens",300L);
     }
+
+    @Test void byokShowsProviderBillingInsteadOfAPlatformQuota(){
+        var controller=controller(mock(CloudMembershipClient.class));
+        ReflectionTestUtils.setField(controller,"billingPolicy",new com.miniagent.config.cloud.ModelBillingPolicy("byok"));
+        assertThat(controller.tokenQuota().getData()).containsEntry("source","byok")
+                .containsEntry("available",true).containsEntry("availableTokens",null)
+                .containsEntry("dailyLimitTokens",null).containsKey("message");
+    }
 }

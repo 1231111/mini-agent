@@ -89,8 +89,8 @@ try {
   assert.doesNotMatch(batch, /BUILD_ARGS=.*--skip-browsers/);
   assert.doesNotMatch(build, /rmrf\(BROWSERS_DIR\)/);
   assert.match(build, /PLAYWRIGHT_SKIP_BROWSER_GC: '1'/);
-  assert.match(build, /function stepPackage\(skip, targets, browserRequirements\)/);
-  assert.match(build, /validateBrowserMaterials\(browserRequirements, BROWSERS_DIR\)/);
+  const packageStep = build.slice(build.indexOf('function stepPackage('), build.indexOf('function parseArgs('));
+  assert.match(packageStep, /validateBrowserMaterials\(browserRequirements, BROWSERS_DIR\)/);
   console.log('PASS: one-click build avoids stale auto-skip and final material check is wired without deleting old browsers');
 } finally {
   // Fixture ownership is explicit; never remove browser material in the real workspace.

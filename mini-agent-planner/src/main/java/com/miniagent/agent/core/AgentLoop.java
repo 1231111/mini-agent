@@ -619,6 +619,9 @@ public class AgentLoop {
         /** 最近一次调用是否走流式。决定 {@code lastTtftMillis} 的 0 是「没有首 token」还是「概念上不存在」。 */
         boolean lastLlmStreaming = false;
         final Set<String> toolsInvoked = new LinkedHashSet<>();
+        /** Successful receipts in this loop; a budget closure is not a lost capability. */
+        final Set<String> successfulTools = new LinkedHashSet<>();
+        Set<String> satisfiedBudgetClosedRequirements = Set.of();
         final List<RuntimeToolReceipt> runtimeToolReceipts = new ArrayList<>();
         ToolErrorCode lastErrorCode = ToolErrorCode.NONE;
         ToolResult lastToolResult;
@@ -680,6 +683,7 @@ public class AgentLoop {
         volatile String fenceRejectionMessage = "";
         volatile String noProgressReason = "";
         volatile Set<String> allowedToolsForTurn = Set.of();
+        Set<String> toolCeiling;
         String sessionId;
         boolean codeChangeTask;
 
@@ -737,6 +741,7 @@ public class AgentLoop {
             }
             String key = failureKey(name, args);
             boolean rejectedBeforeExecution = nonExecutedFailureKeys.remove(key);
+            if (!rejectedBeforeExecution && result.isSuccess()) successfulTools.add(name);
             if (!rejectedBeforeExecution && !result.isSuccess()
                     && result.status() != ToolStatus.AWAITING_USER)
                 failDupCounter.merge(key, 1, Integer::sum);
@@ -1425,6 +1430,12 @@ public class AgentLoop {
         int iterations = executionProperties.capIterations(maxIterations);
 
         LoopState state = new LoopState();
+        state.toolCeiling = taskPlan == null ? null : taskPlan.allowedToolSet();
+        Set<String> parentTools = com.miniagent.agent.execution.ToolCallContext.allowedTools();
+        if (parentTools != null) {
+            if (state.toolCeiling == null) state.toolCeiling = new LinkedHashSet<>(parentTools);
+            else state.toolCeiling.retainAll(parentTools);
+        }
         state.codeReviewerModel = chatModel;
         if (messages.stream().anyMatch(ToolObservationProjector::isObservation)) {
             messages = new ArrayList<>(messages);
@@ -1550,6 +1561,16 @@ public class AgentLoop {
 
             var specsForTurn = specsAndBindTurnTools(base, state, messages,
                     allowDynamicDiscovery);
+            List<String> missingTools = LoopTurnContext.current().requiredTools().stream()
+                    .filter(tool -> !state.allowedToolsForTurn.contains(tool)
+                            && !state.satisfiedBudgetClosedRequirements.contains(tool)).toList();
+            if (!missingTools.isEmpty()) {
+                state.loopEndReason = RunStatus.FAILURE.name();
+                state.noteStructuredResult("tool_surface", ToolResult.failure(ToolErrorCode.UNKNOWN_TOOL,
+                        "TOOL_REQUIREMENTS_UNSATISFIED: 最终模型请求缺少必需工具 " + missingTools
+                                + "；工具可能已注销、权限不允许或被策略过滤。未提交残缺请求，需调整能力后继续。", false));
+                return finish(state.lastToolResult.message(), state, messages);
+            }
             boolean needsToolVision = state.latestObservation != null
                     && ToolObservationProjector.hasImages(List.of(state.latestObservation));
             if (needsToolVision && state.visionModels == null) {
@@ -2253,10 +2274,19 @@ public class AgentLoop {
         } else {
             names.addAll(base.names());
         }
+        // The policy owns scoped discovery grants as well as the execution gate.
+        // Never trust a model-visible discovery receipt as an authorization.
+        if (LoopTurnContext.current().supportsToolDiscovery()) {
+            names.addAll(LoopTurnContext.current().allowedTools());
+        }
+        if (LoopTurnContext.current().forceToolsOnly()) {
+            names.retainAll(LoopTurnContext.current().allowedTools());
+        }
         // Direct-route dynamic discovery starts with a bootstrap surface.  Tools
         // returned by capability_discover become available on the next turn, while
         // the normal permission/spec filtering below remains authoritative.
         names = mergeDiscoveredSurface(names, state.discoveredTools, allowDynamicDiscovery);
+        if (state.toolCeiling != null) names.retainAll(state.toolCeiling);
         // exec-enabled=false 时仍留在工具表，执行时 needsSessionGrant 弹批准（同 http_post）。
         if (state.imageGenerateUnavailable) {
             names.remove("image_generate");
@@ -2264,15 +2294,16 @@ public class AgentLoop {
         // This allowlist is also enforced by ToolPipeline; a text model cannot
         // bypass the visual-grounding requirement by inventing a desktop_act call.
         if (!state.desktopImageGrounded) names.remove("desktop_act");
+        Set<String> budgetClosed = new LinkedHashSet<>();
         if (!LoopTurnContext.current().hardGate()
                 && state.explorationCount >= MAX_EXPLORATION_CALLS) {
-            names.remove("read_file");
-            names.remove("list_files");
-            names.remove("exec_command");
-            names.remove("read_package");
+            closeForBudget(names, budgetClosed, "read_file");
+            closeForBudget(names, budgetClosed, "list_files");
+            closeForBudget(names, budgetClosed, "exec_command");
+            closeForBudget(names, budgetClosed, "read_package");
         }
         if (closeWebExtract(state.webExtractCalls, maxWebExtractCalls)) {
-            names.remove("web_extract");
+            closeForBudget(names, budgetClosed, "web_extract");
             if (!state.webExtractClosedNote) {
                 messages.add(new SystemMessage("【原文抓取已达本轮上限】已提取 " + maxWebExtractCalls + " 个来源。"
                         + "根据已有原文与搜索结果完成回答；如证据仍不足，明确说明缺口，不要逐条抓取其余候选。"));
@@ -2282,7 +2313,9 @@ public class AgentLoop {
         }
         if (closeRetrieval(state.retrievalCalls)) {
             int before = names.size();
-            names.removeIf(AgentLoop::isRetrievalTool);
+            for (String tool : List.copyOf(names)) {
+                if (isRetrievalTool(tool)) closeForBudget(names, budgetClosed, tool);
+            }
             if (names.size() != before && !state.retrievalClosedNote) {
                 messages.add(new SystemMessage(
                         "【检索已够】网页搜索、页面提取和 HTTP 本轮不再提供。"
@@ -2295,11 +2328,26 @@ public class AgentLoop {
         boolean planOk = PermissionContext.planApproved();
         names.removeIf(n -> !PermissionPolicy.allowInSpecs(mode, planOk, n));
         List<?> specs = toolRegistry.getSpecifications(names);
+        Set<String> beforeBrowserBudget = specNames(specs);
         specs = capBrowserProbes(specs, messages);
         Set<String> allowed = Set.copyOf(specNames(specs));
+        beforeBrowserBudget.removeAll(allowed);
+        budgetClosed.addAll(beforeBrowserBudget);
+        // Only an intentional budget closure after a successful receipt permits
+        // finishing without that schema. Registration, permission, scope and
+        // policy loss still fail the per-turn requirement check above.
+        state.satisfiedBudgetClosedRequirements = LoopTurnContext.current().requiredTools().stream()
+                .filter(budgetClosed::contains)
+                .filter(state.successfulTools::contains)
+                .filter(tool -> toolRegistry.hasTool(tool) && PermissionPolicy.allowInSpecs(mode, planOk, tool))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
         state.allowedToolsForTurn = allowed;
         bindTurnTools(messages, allowed);
         return specs;
+    }
+
+    private static void closeForBudget(Set<String> names, Set<String> closed, String tool) {
+        if (names.remove(tool)) closed.add(tool);
     }
 
     /**
@@ -3547,6 +3595,22 @@ public class AgentLoop {
         if (dagManagedSandboxFailure(name, binding, actual)) state.dagManagedSandboxFailure = actual;
         state.noteToolFinished(name, args, actual,
                 toolRegistry == null ? Set.of() : toolRegistry.getToolNames());
+        if ("capability_discover".equals(name) && actual.isSuccess()
+                && LoopTurnContext.current().supportsToolDiscovery() && toolRegistry != null) {
+            Set<String> candidates = state.discoveredTools.stream()
+                    .filter(tool -> toolRegistry.getDescriptor(tool)
+                            .map(descriptor -> descriptor.sideEffect() == ToolSideEffect.READ_ONLY).orElse(false))
+                    .filter(tool -> PermissionPolicy.allowInSpecs(PermissionContext.mode(),
+                            PermissionContext.planApproved(), tool))
+                    .collect(java.util.stream.Collectors.toSet());
+            Set<String> activated = LoopTurnContext.current().activateDiscoveredTools(candidates);
+            if (!activated.isEmpty() && traceRecorder != null) {
+                traceRecorder.recordNode(currentSessionId.get(), state.currentTurn,
+                        AgentStepNode.TOOL_SURFACE_UPDATED.name(),
+                        "{\"reason\":\"scoped_read_only_discovery\",\"tools\":"
+                                + ARGUMENT_MAPPER.valueToTree(activated) + "}", RunStatus.SUCCESS.name(), 0);
+            }
+        }
         String progressStop = LoopTurnContext.current().observeToolOutcome(
                 name, args, actual, visibleResult == null ? "" : visibleResult);
         if (StringUtils.isNotBlank(progressStop)) state.noProgressReason = progressStop;

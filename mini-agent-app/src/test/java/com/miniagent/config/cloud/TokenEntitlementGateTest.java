@@ -124,6 +124,36 @@ class TokenEntitlementGateTest {
     }
 
     @Test
+    void byokAllowsAccountLoginWithoutQueryingPlatformTokenEntitlement() {
+        CloudMembershipClient client = mock(CloudMembershipClient.class);
+        when(client.configured()).thenReturn(true);
+        TokenEntitlementGate gate = new TokenEntitlementGate(provider(client), new ModelBillingPolicy("byok"));
+
+        assertNull(gate.rejectionReason(USER));
+        assertTrue(gate.admission(USER).allowed());
+        verify(client, org.mockito.Mockito.never()).entitlementForLocalUser(USER);
+    }
+
+    @Test
+    void onlyConfirmedExhaustionIs429AndUnreachableAuthorityUsesShort503Retry() {
+        CloudMembershipClient exhausted = mock(CloudMembershipClient.class);
+        when(exhausted.configured()).thenReturn(true);
+        when(exhausted.entitlementForLocalUser(USER)).thenReturn(view(false, "today exhausted"));
+        TokenEntitlementGate exhaustedGate = new TokenEntitlementGate(provider(exhausted));
+        assertEquals(429, exhaustedGate.admission(USER).httpStatus());
+        assertEquals("TOKEN_QUOTA_EXCEEDED", exhaustedGate.admission(USER).code());
+
+        CloudMembershipClient unavailable = mock(CloudMembershipClient.class);
+        when(unavailable.configured()).thenReturn(true);
+        when(unavailable.entitlementForLocalUser(USER)).thenThrow(new IllegalStateException("offline"));
+        TokenEntitlementGate unavailableGate = new TokenEntitlementGate(provider(unavailable));
+        var decision = unavailableGate.admission(USER);
+        assertEquals(503, decision.httpStatus());
+        assertEquals("TOKEN_QUOTA_UNAVAILABLE", decision.code());
+        assertEquals(5L, decision.retryAfterSeconds());
+    }
+
+    @Test
     void invalidateForcesRecheck() {
         CloudMembershipClient client = mock(CloudMembershipClient.class);
         when(client.configured()).thenReturn(true);

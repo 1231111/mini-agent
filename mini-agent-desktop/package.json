@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "test": "node --test test/window-bounds.test.cjs test/bundled-model-key.test.cjs",
+    "test": "node --test test/window-bounds.test.cjs test/bundled-model-key.test.cjs test/package-proof.test.cjs",
     "test:window-bounds": "node --test test/window-bounds.test.cjs",
     "test:bundled-key": "node --test test/bundled-model-key.test.cjs",
     "build": "electron-builder",
@@ -35,6 +35,7 @@
       "assets/**/*"
     ],
     "afterPack": "./after-pack.cjs",
+    "artifactBuildCompleted": "./artifact-built.cjs",
     "extraResources": [
       {
         "from": "../mini-agent-app/target/mini-agent-app-0.0.1-SNAPSHOT.jar",

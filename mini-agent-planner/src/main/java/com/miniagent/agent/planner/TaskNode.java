@@ -33,9 +33,11 @@ public record TaskNode(
         String procedureVariant,
         String procedureSnapshotJson,
         int canaryTargetPercent,
-        com.miniagent.agent.tool.ToolStatus toolStatus
+        com.miniagent.agent.tool.ToolStatus toolStatus,
+        List<String> requiredTools
 ) {
     static final String BLOCKED_PREFIX = "block:";
+    public static final int MAX_REQUIRED_TOOLS = 16;
     public TaskNode {
         dependsOn = dependsOn == null ? List.of() : List.copyOf(dependsOn);
         inputs = inputs == null ? List.of() : List.copyOf(inputs);
@@ -51,6 +53,7 @@ public record TaskNode(
         name = name == null ? "" : name;
         output = output == null ? "" : output;
         outputBindings = outputBindings == null ? Map.of() : Map.copyOf(outputBindings);
+        requiredTools = normalizeRequiredTools(requiredTools);
         evolutionCandidateHash = evolutionCandidateHash == null ? "" : evolutionCandidateHash.trim();
         procedureSnapshotJson = procedureSnapshotJson == null ? "" : procedureSnapshotJson.trim();
         procedureVariant = procedureVariant == null || procedureVariant.isBlank()
@@ -74,6 +77,36 @@ public record TaskNode(
         if ("CANDIDATE".equals(procedureVariant) && evolutionProposalId == null) {
             throw new IllegalArgumentException("CANDIDATE variant requires evolution proposal identity");
         }
+    }
+
+    /** Tool requirements are declarations, never permission grants. Missing legacy data stays empty. */
+    private static List<String> normalizeRequiredTools(List<String> names) {
+        if (names == null) return List.of();
+        if (names.size() > MAX_REQUIRED_TOOLS)
+            throw new IllegalArgumentException("requiredTools exceeds " + MAX_REQUIRED_TOOLS + " tools");
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String name : names) {
+            if (name == null || !name.matches("[A-Za-z_][A-Za-z0-9_.-]{0,127}"))
+                throw new IllegalArgumentException("requiredTools contains an invalid ASCII tool name");
+            normalized.add(name);
+        }
+        return List.copyOf(normalized);
+    }
+
+    /** Compatibility with the previous canonical constructor and snapshots. */
+    public TaskNode(String id, String name, String capability, List<String> dependsOn,
+                    List<String> inputs, List<String> outputs, TaskNodeStatus status, int priority,
+                    DoneWhen doneWhen, String toolHint, java.util.Map<String, Object> toolArguments,
+                    String compensation, List<String> covers, String lastError, int retryCount,
+                    String output, Map<String, String> outputBindings, Long procedureId,
+                    Integer procedureVersion, Long evolutionProposalId, String evolutionCandidateHash,
+                    String procedureVariant, String procedureSnapshotJson, int canaryTargetPercent,
+                    com.miniagent.agent.tool.ToolStatus toolStatus) {
+        this(id, name, capability, dependsOn, inputs, outputs, status, priority, doneWhen,
+                toolHint, toolArguments, compensation, covers, lastError, retryCount, output,
+                outputBindings, procedureId, procedureVersion, evolutionProposalId,
+                evolutionCandidateHash, procedureVariant, procedureSnapshotJson,
+                canaryTargetPercent, toolStatus, List.of());
     }
 
     /** 兼容扩展结构化结果字段前的持久化格式和旧调用。 */
@@ -123,7 +156,7 @@ public record TaskNode(
     public TaskNode withProcedure(Long procedureId, Integer version) {
         return new TaskNode(this.id, name, capability, dependsOn, inputs, outputs, status, priority,
                 doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
-                output, outputBindings, procedureId, version, evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                output, outputBindings, procedureId, version, evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withEvolutionCandidate(Long proposalId, String candidateHash) {
@@ -134,35 +167,35 @@ public record TaskNode(
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status, priority,
                 doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 output, outputBindings, procedureId, procedureVersion, proposalId, candidateHash, variant,
-                procedureSnapshotJson, targetPercent, toolStatus);
+                procedureSnapshotJson, targetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withProcedureSnapshot(String snapshotJson) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status, priority,
                 doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 output, outputBindings, procedureId, procedureVersion, evolutionProposalId,
-                evolutionCandidateHash, procedureVariant, snapshotJson, canaryTargetPercent, toolStatus);
+                evolutionCandidateHash, procedureVariant, snapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withCanaryTargetPercent(int percent) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status, priority,
                 doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 output, outputBindings, procedureId, procedureVersion, evolutionProposalId,
-                evolutionCandidateHash, procedureVariant, procedureSnapshotJson, percent, toolStatus);
+                evolutionCandidateHash, procedureVariant, procedureSnapshotJson, percent, toolStatus, requiredTools);
     }
 
     public TaskNode withProcedureVariant(String variant) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status, priority,
                 doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 output, outputBindings, procedureId, procedureVersion, evolutionProposalId,
-                evolutionCandidateHash, variant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionCandidateHash, variant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withStatus(TaskNodeStatus s) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, s,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     /** 重规划只改节点标识和边，避免遗漏参数、验收和 Procedure 元数据。 */
@@ -171,49 +204,49 @@ public record TaskNode(
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError,
                 retryCount, output, outputBindings, procedureId, procedureVersion,
                 evolutionProposalId, evolutionCandidateHash, procedureVariant,
-                procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withError(String err) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers,
                 err == null ? "" : err, retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withRetryInc() {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount + 1,
                 output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withToolHint(String hint) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, hint == null ? "" : hint, toolArguments, compensation, covers,
                 lastError, retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withToolArguments(Map<String, Object> args) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, args, compensation, covers,
                 lastError, retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withOutput(String out) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 out == null ? "" : out, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withOutput(String legacyOutput, Map<String, String> bindings) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError, retryCount,
                 legacyOutput == null ? "" : legacyOutput, bindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     /** 工具状态是执行器记录的协议字段，不能从业务正文中的 error/status 猜测。 */
@@ -222,28 +255,36 @@ public record TaskNode(
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError,
                 retryCount, output, outputBindings, procedureId, procedureVersion,
                 evolutionProposalId, evolutionCandidateHash, procedureVariant,
-                procedureSnapshotJson, canaryTargetPercent, value);
+                procedureSnapshotJson, canaryTargetPercent, value, requiredTools);
     }
 
     TaskNode withPorts(List<String> nextInputs, List<String> nextOutputs) {
         return new TaskNode(id, name, capability, dependsOn, nextInputs, nextOutputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers, lastError,
                 retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withCapability(String cap) {
         return new TaskNode(id, name, cap, dependsOn, inputs, outputs, status,
                 priority, doneWhen, toolHint, toolArguments, compensation, covers,
                 lastError, retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
     }
 
     public TaskNode withDoneWhen(DoneWhen next) {
         return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
                 priority, next == null ? DoneWhen.note() : next, toolHint, toolArguments,
                 compensation, covers, lastError, retryCount, output, outputBindings, procedureId, procedureVersion,
-                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus);
+                evolutionProposalId, evolutionCandidateHash, procedureVariant, procedureSnapshotJson, canaryTargetPercent, toolStatus, requiredTools);
+    }
+
+    public TaskNode withRequiredTools(List<String> names) {
+        return new TaskNode(id, name, capability, dependsOn, inputs, outputs, status,
+                priority, doneWhen, toolHint, toolArguments, compensation, covers,
+                lastError, retryCount, output, outputBindings, procedureId, procedureVersion,
+                evolutionProposalId, evolutionCandidateHash, procedureVariant,
+                procedureSnapshotJson, canaryTargetPercent, toolStatus, names);
     }
 
     /** REPLACE_TOOL 写入的失败工具，不是 Compiler 绑定。 */

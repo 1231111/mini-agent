@@ -6,7 +6,6 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -71,29 +70,23 @@ public class TokenQuotaFilter extends OncePerRequestFilter {
             return;
         }
 
-        String reason = gate.rejectionReason(userId);
-        if (reason == null) {
+        TokenEntitlementGate.Decision decision = gate.admission(userId);
+        if (decision.allowed()) {
             chain.doFilter(request, response);
             return;
         }
 
-        // 429 而不是 403：这不是「你没有权限」，而是「今天用完了，明天再来」。
-        // Retry-After 让客户端知道什么时候该恢复，而不是靠猜。
-        response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+        response.setStatus(decision.httpStatus());
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding("UTF-8");
-        response.setHeader("Retry-After", String.valueOf(secondsUntilMidnight()));
+        if (decision.retryAfterSeconds() != null) {
+            response.setHeader("Retry-After", String.valueOf(decision.retryAfterSeconds()));
+        }
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("success", false);
-        body.put("message", reason);
-        body.put("code", "TOKEN_QUOTA_EXCEEDED");
+        body.put("message", decision.message());
+        body.put("code", decision.code());
         response.getWriter().write(objectMapper.writeValueAsString(body));
-    }
-
-    private static long secondsUntilMidnight() {
-        java.time.LocalDateTime now = java.time.LocalDateTime.now();
-        java.time.LocalDateTime midnight = now.toLocalDate().plusDays(1).atStartOfDay();
-        return java.time.Duration.between(now, midnight).getSeconds();
     }
 }

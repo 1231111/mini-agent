@@ -9,6 +9,7 @@ import com.miniagent.config.service.DatabaseConversationStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -32,6 +33,7 @@ public class MembershipUsageOutboxService {
     private final UserRepository users;
     private final CloudMembershipClient membership;
     private final PlatformTransactionManager transactions;
+    private final ModelBillingPolicy billingPolicy;
     @org.springframework.beans.factory.annotation.Autowired
     private CloudAccountIdentity identities;
 
@@ -43,16 +45,26 @@ public class MembershipUsageOutboxService {
                                         UserRepository users,
                                         CloudMembershipClient membership,
                                         PlatformTransactionManager transactions) {
+        this(outbox, conversations, users, membership, transactions, ModelBillingPolicy.accountDefault());
+    }
+
+    @Autowired
+    public MembershipUsageOutboxService(MembershipUsageOutboxRepository outbox,
+                                        DatabaseConversationStore conversations,
+                                        UserRepository users,
+                                        CloudMembershipClient membership,
+                                        PlatformTransactionManager transactions, ModelBillingPolicy billingPolicy) {
         this.outbox = outbox;
         this.conversations = conversations;
         this.users = users;
         this.membership = membership;
         this.transactions = transactions;
+        this.billingPolicy = billingPolicy;
     }
 
     /** Called synchronously by the completed-call listener; no remote request occurs here. */
     public void enqueue(TokenUsageTracker.LlmCallUsage usage) {
-        if (usage == null || usage.eventId() == null || usage.sessionId() == null
+        if (!billingPolicy.accountMetered() || usage == null || usage.eventId() == null || usage.sessionId() == null
                 || !membership.available()) return;
         try {
             Long localUserId = usage.userId() != null ? usage.userId()
@@ -81,6 +93,8 @@ public class MembershipUsageOutboxService {
 
     @Scheduled(fixedDelayString = "${agent.auth.cloud.membership.usage-outbox.interval-ms:5000}")
     public void drain() {
+        // The outbox contains account billing history, not the current call's
+        // billing mode. Switching to BYOK must not discard these pending events.
         if (!membership.available()) return;
         TransactionTemplate tx = new TransactionTemplate(transactions);
         LocalDateTime now = utcNow();

@@ -14,6 +14,7 @@ import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.output.FinishReason;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -643,19 +644,31 @@ public final class CodeDiffReviewService {
                     "diff", reviewDiff));
             long promptBytes = SYSTEM_PROMPT.getBytes(StandardCharsets.UTF_8).length
                     + input.getBytes(StandardCharsets.UTF_8).length;
-            if (judgeValidator != null && !judgeValidator.reviewPayloadFitsContext(
-                    (int) Math.min(Integer.MAX_VALUE, promptBytes))) {
-                return infrastructureReview(hash, true,
-                        "本次完整差异超过独立审查模型上下文预算，按安全策略阻止完成；请缩小本任务声明的修改范围");
-            }
             List<ChatMessage> messages = List.of(SystemMessage.from(SYSTEM_PROMPT), UserMessage.from(input));
-            var request = dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages)
-                    .parameters(dev.langchain4j.model.chat.request.ChatRequestParameters.builder()
-                            .maxOutputTokens(com.miniagent.agent.todo.LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS).build()).build();
-            ChatResponse response = modelCallControl == null ? selectedReviewer.chat(request)
-                    : modelCallControl.call(() -> selectedReviewer.chat(request),
-                    Duration.ofSeconds(Math.max(1, Math.min(codeReviewTimeoutSeconds, 600))));
-            if (judgeValidator != null) judgeValidator.recordIndependentReviewUsage(response, promptBytes);
+            ChatResponse response = null;
+            int outputLimit = LlmJudgeTodoValidator.MAX_OUTPUT_TOKENS;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (judgeValidator != null && !judgeValidator.reviewPayloadFitsContext(
+                        (int) Math.min(Integer.MAX_VALUE, promptBytes), outputLimit)) {
+                    return infrastructureReview(hash, true,
+                            "本次完整差异与审查输出超过独立审查模型上下文预算，按安全策略阻止完成；请缩小本任务声明的修改范围");
+                }
+                var request = judgeValidator == null
+                        ? dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages)
+                            .maxOutputTokens(outputLimit).build()
+                        : judgeValidator.createJudgeRequest(selectedReviewer, messages, outputLimit);
+                response = modelCallControl == null ? selectedReviewer.chat(request)
+                        : modelCallControl.call(() -> selectedReviewer.chat(request),
+                        Duration.ofSeconds(Math.max(1, Math.min(codeReviewTimeoutSeconds, 600))));
+                if (judgeValidator != null) judgeValidator.recordIndependentReviewUsage(response, promptBytes);
+                if (response == null || response.finishReason() != FinishReason.LENGTH) break;
+                if (attempt == 1) return infrastructureReview(hash, true,
+                        "独立代码审查输出两次达到 token 上限，回复不完整，按安全策略阻止完成");
+                if (judgeValidator == null) return infrastructureReview(hash, true,
+                        "独立代码审查输出达到 token 上限，缺少可核验的上下文预算，按安全策略阻止完成");
+                // Rejudge the identical complete diff once; never append or repair the old verdict.
+                outputLimit = LlmJudgeTodoValidator.LENGTH_RETRY_OUTPUT_TOKENS;
+            }
             String text = response == null || response.aiMessage() == null
                     ? "" : response.aiMessage().text();
             JsonNode parsed = JSON.readTree(text == null ? "" : text.trim());

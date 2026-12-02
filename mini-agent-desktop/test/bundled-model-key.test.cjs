@@ -52,7 +52,7 @@ test('全新机器：生成 config.yml，Spring 能解析，且不含会覆盖 K
   writeBundle(f, KEY);
 
   const result = ensureBundledModelConfig({
-    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true
+    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true, billingMode: 'account'
   });
   assert.equal(result.status, 'written');
   assert.equal(result.target, f.config);
@@ -71,7 +71,7 @@ test('用户已配置 config.yml：绝不覆盖，包括不追加', (t) => {
   fs.writeFileSync(f.config, own, 'utf8');
 
   const result = ensureBundledModelConfig({
-    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true
+    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true, billingMode: 'account'
   });
   assert.equal(result.status, 'skipped-existing');
   assert.equal(fs.readFileSync(f.config, 'utf8'), own);
@@ -81,7 +81,7 @@ test('重复启动幂等：第二次不再写', (t) => {
   const f = fixture(t);
   writeBundle(f, KEY);
   const call = () => ensureBundledModelConfig({
-    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true
+    dataDir: f.dataDir, resourcesPath: f.resources, packaged: true, billingMode: 'account'
   });
   assert.equal(call().status, 'written');
   assert.equal(call().status, 'skipped-existing');
@@ -98,7 +98,7 @@ test('包里没有凭据 / 凭据为空 / 版本不对：都不生成文件', (t
     const f = fixture(t);
     setup(f);
     const result = ensureBundledModelConfig({
-      dataDir: f.dataDir, resourcesPath: f.resources, packaged: true
+      dataDir: f.dataDir, resourcesPath: f.resources, packaged: true, billingMode: 'account'
     });
     assert.equal(result.status, 'skipped-no-bundle');
     assert.equal(fs.existsSync(f.config), false);
@@ -133,13 +133,17 @@ test('afterPack 从构建机 config.yml 读 Key 并写进产物 resources', (t) 
 
   const savedHome = process.env.MINI_AGENT_HOME;
   const savedExplicit = process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
+  const savedMode = process.env.AGENT_MODEL_BILLING_MODE;
   process.env.MINI_AGENT_HOME = home;
+  process.env.AGENT_MODEL_BILLING_MODE = 'account';
   delete process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
   t.after(() => {
     if (savedHome === undefined) delete process.env.MINI_AGENT_HOME;
     else process.env.MINI_AGENT_HOME = savedHome;
     if (savedExplicit === undefined) delete process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
     else process.env.MINI_AGENT_BUNDLE_MODEL_KEY = savedExplicit;
+    if (savedMode === undefined) delete process.env.AGENT_MODEL_BILLING_MODE;
+    else process.env.AGENT_MODEL_BILLING_MODE = savedMode;
   });
 
   assert.equal(readBuildMachineModelKey().key, KEY);
@@ -177,4 +181,31 @@ test('三平台 resources 路径与打包态 process.resourcesPath 对齐', () =
     path.join('out', 'resources'));
   assert.equal(bundledKeyResourcesDir('darwin', 'out', 'MiniAgent'),
     path.join('out', 'MiniAgent.app', 'Contents', 'Resources'));
+});
+
+test('BYOK startup never imports a bundled shared key or creates a config file', t => {
+  const f = fixture(t);
+  writeBundle(f, KEY);
+  const result = ensureBundledModelConfig({ dataDir: f.dataDir, resourcesPath: f.resources,
+    packaged: true, io: { readFileSync() { assert.fail('BYOK must not read shared credentials'); } } });
+  assert.equal(result.status, 'skipped-byok');
+  assert.equal(fs.existsSync(f.config), false);
+});
+
+test('BYOK builds ignore configured shared credentials and remove stale bundle output', t => {
+  const f = fixture(t);
+  const savedMode = process.env.AGENT_MODEL_BILLING_MODE;
+  const savedKey = process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
+  delete process.env.AGENT_MODEL_BILLING_MODE;
+  process.env.MINI_AGENT_BUNDLE_MODEL_KEY = KEY;
+  t.after(() => {
+    if (savedMode === undefined) delete process.env.AGENT_MODEL_BILLING_MODE;
+    else process.env.AGENT_MODEL_BILLING_MODE = savedMode;
+    if (savedKey === undefined) delete process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
+    else process.env.MINI_AGENT_BUNDLE_MODEL_KEY = savedKey;
+  });
+  writeBundle(f, KEY);
+  assert.equal(readBuildMachineModelKey().key, '');
+  injectBundledModelKey(context(f.root));
+  assert.equal(fs.existsSync(f.bundle), false);
 });

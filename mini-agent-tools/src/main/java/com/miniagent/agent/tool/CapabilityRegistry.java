@@ -212,7 +212,9 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
         // A missing WASI backend is a closed compute surface, never permission
         // to adopt the general family's host process or workspace-write tools.
         if ("compute".equals(key)) return new ArrayList<>(hit == null ? List.of() : hit);
-        if (hit != null && !hit.isEmpty()) {
+        // A known but unavailable family is a capability gap, not a request
+        // for the general family's unrelated write/network/process tools.
+        if (hit != null) {
             return new ArrayList<>(hit);
         }
         List<String> general = s.index().getOrDefault(GENERAL, List.of());
@@ -231,6 +233,23 @@ public class CapabilityRegistry implements SmartInitializingSingleton {
             return s.registered().contains(name);
         }
         return s.index().values().stream().anyMatch(tools -> tools.contains(name));
+    }
+
+    /** A supplemental observation never grants an unreviewed side effect. */
+    public boolean isRegisteredReadOnlyTool(String name) {
+        return toolRegistry.getDescriptor(name)
+                .map(tool -> tool.sideEffect() == ToolSideEffect.READ_ONLY).orElse(false);
+    }
+
+    /** Membership is independent of live registrations, so hot replacement cannot alter a node's scope. */
+    public boolean belongsToCapability(String capability, String tool) {
+        return PACKS.getOrDefault(normalize(capability), List.of()).contains(tool);
+    }
+
+    public Set<String> registeredReadOnlyTools() {
+        return toolRegistry.getAllTools().stream()
+                .filter(tool -> tool.sideEffect() == ToolSideEffect.READ_ONLY)
+                .map(ToolDescriptor::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     /**

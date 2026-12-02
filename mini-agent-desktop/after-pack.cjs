@@ -24,6 +24,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { resourceDirectory, verifyPackagedJar, recordPackagedContext } = require('./src/package-proof.cjs');
 
 /** 各平台 ffmpeg 的文件名 —— 由 Chromium 的构建产物决定，不是可选项。 */
 const FFMPEG_FILE = {
@@ -38,12 +39,11 @@ const FFMPEG_FILE = {
  * 为什么放在 afterPack 而不是 extraResources：
  *   extraResources 要求源文件在仓库里存在，而真实 Key 绝不能进版本库。
  *   afterPack 直接写已经成型的产物目录，仓库里一个带 Key 的文件都不需要。
- *   换一台构建机也不用改脚本 —— 那台机器的 ~/.miniagent/config.yml 里有
- *   MIMO_API_KEY 就自动内置，没有就退化成「不带 Key」的包。
+ *   只有显式选择 account 模式才读取构建机配置；默认 BYOK 包不内置共享 Key。
  *
  * 安全边界：resources/runtime-model-key.json 是明文，拿到安装包的人能读出来，
  *   所以只适合平台级共享 Key，绝不用来放用户私有凭据。想出不带 Key 的包：
- *   构建前设置 MINI_AGENT_BUNDLE_MODEL_KEY=off。
+ *   构建前设置 MINI_AGENT_BUNDLE_MODEL_KEY=off；BYOK 模式始终不注入。
  */
 const BUNDLE_FILE = 'runtime-model-key.json';
 
@@ -57,6 +57,9 @@ function bundledKeyResourcesDir(platform, appOutDir, productFilename) {
 
 /** 从构建机外部配置取 Key；不引入 YAML 依赖，格式由 config.example.yml 约定。 */
 function readBuildMachineModelKey() {
+  if (process.env.AGENT_MODEL_BILLING_MODE !== 'account') {
+    return { key: '', source: 'BYOK 包不内置共享模型凭据' };
+  }
   const explicit = process.env.MINI_AGENT_BUNDLE_MODEL_KEY;
   if (typeof explicit === 'string' && explicit.trim()) {
     const value = explicit.trim();
@@ -139,6 +142,19 @@ exports.default = async function afterPack(context) {
   const platform = context.electronPlatformName;
   const appOutDir = context.appOutDir;
   const productFilename = context.packager.appInfo.productFilename;
+
+  // Verify the bytes electron-builder actually copied before the installer is made.
+  // Also runs for direct npm builds, which have no outer build-script receipt.
+  const proof = verifyPackagedJar({
+    sourceJar: path.join(__dirname, '../mini-agent-app/target/mini-agent-app-0.0.1-SNAPSHOT.jar'),
+    resources: resourceDirectory(context),
+    expected: process.env.MINI_AGENT_PACKAGE_JAR_SHA256
+      ? { sha256: process.env.MINI_AGENT_PACKAGE_JAR_SHA256, size: process.env.MINI_AGENT_PACKAGE_JAR_SIZE } : undefined,
+    buildId: process.env.MINI_AGENT_PACKAGE_BUILD_ID,
+    startedAt: process.env.MINI_AGENT_PACKAGE_STARTED_AT
+  });
+  recordPackagedContext(context, proof, process.env.MINI_AGENT_PACKAGE_PROOF_FILE);
+  console.log(`[after-pack] 后端校验通过 SHA-256=${proof.packaged.sha256}`);
 
   // 必须在任何 ffmpeg 早退之前执行：ffmpeg 物料缺失时下面会直接 return，
   // 但「包里带不带模型凭据」与 ffmpeg 无关，不该被它连带跳过。

@@ -443,6 +443,8 @@ agent:
   concurrency:
     max-tasks-per-user: 2
   quota:
+    # Login authority and model billing are independent. Servers default to account billing.
+    billing-mode: ${AGENT_MODEL_BILLING_MODE:account}
     zone-id: ${AGENT_QUOTA_ZONE_ID:Asia/Shanghai}
     self-hosted-default-daily-token-limit: ${AGENT_SELF_HOSTED_DAILY_TOKEN_LIMIT:1000000}
     self-hosted-default-daily-user-token-limit: ${AGENT_SELF_HOSTED_DAILY_USER_TOKEN_LIMIT:100000}

@@ -8,6 +8,7 @@ const { restoreWindowBounds, animateWindowBounds } = require('./src/window-bound
 const { openWebLink, installExternalLinkHandling } = require('./src/external-links.cjs');
 const { ensureDesktopModelConfigKey } = require('./src/model-config-key.cjs');
 const { ensureBundledModelConfig } = require('./src/bundled-model-key.cjs');
+const { backendLaunchIdentity } = require('./src/package-proof.cjs');
 
 /** 只弹出全息浮层或启动页预览，不拉后端、不占正式客户端的单实例锁。 */
 const holoPreview = process.argv.includes('--holo-preview');
@@ -284,15 +285,20 @@ function startBackend(rt, nonce) {
   backendLogStream.write(
     `\n===== backend start ${new Date().toISOString()} mode=${rt.mode} port=auto =====\n`
   );
+  try {
+    backendLogStream.write(`[boot] backendJar=${JSON.stringify(backendLaunchIdentity(rt.jar, app.isPackaged))}\n`);
+  } catch (error) {
+    backendLogStream.write(`[boot] backendJar=${JSON.stringify({ path: rt.jar, error: error.message })}\n`);
+  }
 
-  // 全新客户机没有 ~/.miniagent/config.yml，视觉轮次 / 全局模型回落会拿到空 Key。
-  // 必须在 spawn 之前下发：Spring 只在启动时解析 spring.config.import。
+  // BYOK 不读取或导入共享模型凭据；显式 account 模式保留兼容初始化。
   // 用户自己已经写过 config.yml 时本函数直接跳过，绝不覆盖。
   try {
     const bundled = ensureBundledModelConfig({
       dataDir: resolveDataDir(),
       resourcesPath: process.resourcesPath,
-      packaged: app.isPackaged
+      packaged: app.isPackaged,
+      billingMode: process.env.AGENT_MODEL_BILLING_MODE || 'byok'
     });
     if (bundled.status === 'written') {
       console.log(`[boot] 已生成出厂模型凭据配置：${bundled.target}`);

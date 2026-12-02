@@ -337,7 +337,10 @@ class PlanningLoopSandboxRepairClosureTest {
             LlmJudgeTodoValidator independentJudge = mock(LlmJudgeTodoValidator.class);
             when(independentJudge.requiresIndependentJudge()).thenReturn(true);
             when(independentJudge.independentJudgeModelOrNull()).thenReturn(reviewModel);
-            when(independentJudge.reviewPayloadFitsContext(anyInt())).thenReturn(true);
+            when(independentJudge.reviewPayloadFitsContext(anyInt(), anyInt())).thenReturn(true);
+            when(independentJudge.createJudgeRequest(any(ChatModel.class), anyList(), anyInt()))
+                    .thenAnswer(invocation -> ChatRequest.builder().messages(invocation.<List<ChatMessage>>getArgument(1))
+                            .maxOutputTokens(invocation.getArgument(2)).build());
             when(reviewModel.chat(any(ChatRequest.class))).thenAnswer(invocation -> {
                 JsonNode payload = userPayload(invocation.getArgument(0));
                 reviewPayload.set(payload);

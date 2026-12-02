@@ -274,6 +274,10 @@
     function renderQuota(q) {
         var box = $('quotaBox');
         box.textContent = '';
+        if (q.source === 'byok') {
+            box.appendChild(el('div', 'muted', q.message || '使用自带模型 API Key，费用由模型提供商直接结算'));
+            return;
+        }
         if (q.available === false || q.source === 'unreachable') {
             box.appendChild(el('div', 'muted', q.message || '暂时无法确认 Token 额度，请稍后重试'));
             return;

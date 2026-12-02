@@ -99,6 +99,11 @@ final class RecoveryPlanContract {
             if (replacement == null) continue;
             Set<String> ancestors = ancestorsOf(replacement, candidateById);
 
+            // requiredTools binds one plan's implementation, not its frozen
+            // outcome. A withdrawn tool may be replaced, while the unchanged
+            // criteria/checks above still judge the actual operation and the
+            // live validator/router enforce the replacement's tool contract.
+
             for (String dependencyId : original.dependsOn()) {
                 TaskNode originalDependency = before.graph().byId(dependencyId);
                 if (originalDependency == null) {

@@ -74,6 +74,17 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
     @Override public List<String> allowedTools() { return delegate.allowedTools(); }
     @Override public boolean forceToolsOnly() { return delegate.forceToolsOnly(); }
     @Override public boolean hardGate() { return delegate.hardGate(); }
+    @Override public List<String> requiredTools() { return delegate.requiredTools(); }
+    @Override public boolean supportsToolDiscovery() { return delegate.supportsToolDiscovery(); }
+    @Override public Set<String> activateDiscoveredTools(Set<String> candidates) {
+        return delegate.activateDiscoveredTools(candidates);
+    }
+    @Override public String denyToolDescriptor(com.miniagent.agent.tool.ToolDescriptor descriptor) {
+        return delegate.denyToolDescriptor(descriptor);
+    }
+    @Override public boolean isSupplementalObservation(String tool) {
+        return delegate.isSupplementalObservation(tool);
+    }
     @Override public String denyTool(String toolName) { return delegate.denyTool(toolName); }
     @Override public String denyTodoArgs(String argumentsJson) { return delegate.denyTodoArgs(argumentsJson); }
 
@@ -90,6 +101,7 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
         if (guard != null) return guard;
         String denied = delegate.denyRewrittenToolInvocation(toolName, argumentsJson);
         if (denied == null && !TODO_TOOLS.contains(normalizeTool(toolName))
+                && !delegate.isSupplementalObservation(toolName)
                 && !ToolConcurrencyPolicy.isReadOnly(normalizeTool(toolName), argumentsJson)) consumeReadback();
         return denied;
     }
@@ -104,6 +116,12 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
     @Override
     public synchronized String observeToolOutcome(String toolName, String argumentsJson,
                                                    ToolResult result, String visibleResult) {
+        if (delegate.isSupplementalObservation(toolName)
+                && !ToolConcurrencyPolicy.isReadOnly(normalizeTool(toolName), argumentsJson)) {
+            // Custom observations are executable, but their arbitrary payload is
+            // not a read_file receipt and must not establish write readback.
+            return delegate.observeToolOutcome(toolName, argumentsJson, result, visibleResult);
+        }
         if (!TODO_TOOLS.contains(normalizeTool(toolName)) && result != null) {
             boolean readOnly = ToolConcurrencyPolicy.isReadOnly(normalizeTool(toolName), argumentsJson);
             if (readOnly && (readbackConsumed || !result.isSuccess())) liveMessages.clear();
@@ -180,6 +198,7 @@ public final class RecoveryReadbackPolicy implements LoopTurnPolicy {
 
     private synchronized String guard(String toolName, String argumentsJson) {
         if (TODO_TOOLS.contains(normalizeTool(toolName))) return null;
+        if (delegate.isSupplementalObservation(toolName)) return null;
         Map<String, Object> arguments;
         try {
             arguments = JSON.readValue(argumentsJson == null ? "{}" : argumentsJson,

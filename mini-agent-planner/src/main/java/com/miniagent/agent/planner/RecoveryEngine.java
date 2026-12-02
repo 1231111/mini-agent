@@ -50,6 +50,11 @@ public class RecoveryEngine {
     public FailureDiagnosis diagnose(TaskNode node, String tool, String error,
                                      ToolErrorCode errorCode) {
         FailureKind kind = classify(errorCode, error);
+        if ("tool_surface".equals(tool)) {
+            return new FailureDiagnosis(FailureClass.REWRITE_GRAPH, FailureKind.UNKNOWN_TOOL,
+                    node == null ? "" : node.id(), tool, error,
+                    "根据必需工具与实际工具面的缺口重规划能力；保留冻结验收与产物，工具完整前不得重跑原节点");
+        }
         ActionRetryPolicy policy = ActionRetryPolicy.forCapability(
                 node == null ? "" : node.capability());
         FailureClass fc = mapClass(kind, node == null ? 0 : node.retryCount(),

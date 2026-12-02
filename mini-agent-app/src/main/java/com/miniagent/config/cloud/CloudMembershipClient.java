@@ -27,8 +27,8 @@ import java.util.Map;
  *
  * <p>它与 {@link CloudAccountClient} 打同一个 base-url（账号服务），区别只有两点：
  * <ul>
- *   <li>会员端点要求 {@code X-Account-Internal-Key} —— 账号服务不签 token，
- *       没有"当前登录用户"的概念，所以会员查询的鉴权由<b>本侧</b>完成：</li>
+ *   <li>常规会员端点接受客户机 {@code X-Agent-Token} 或服务间凭证；客户机令牌由
+ *       账号服务验证并绑定本人，管理和计费端点另需各自独立服务凭证：</li>
  *   <li>调用方必须先把用户自己的 token 验掉，从中取出 userId 再传过去。
  *       {@code userId} 是调用方<b>担保</b>的，这是整个设计里最需要守住的边界，
  *       详见 app 侧 {@code MembershipController} 的说明。</li>
@@ -86,10 +86,8 @@ public class CloudMembershipClient {
         if (this.baseUrl.isEmpty()) {
             log.info("会员服务: 未配置（agent.auth.cloud.base-url 为空）—— 会员端点不可用");
         } else if (this.internalKey.isEmpty()) {
-            // 这是最容易漏的一步：base-url 配了、密钥没配，登录注册全正常，
-            // 只有会员页 503。在这里先说清楚，省掉一次"为什么只有会员坏"的排查。
-            log.warn("会员服务: 已配 base-url 但未配 agent.auth.cloud.internal-key —— "
-                    + "会员端点会返回 MEMBER.02.02。登录与注册不受影响。");
+            log.info("会员服务: 已配 base-url，常规会员请求使用客户机令牌；"
+                    + "服务间上报尚未配置 agent.auth.cloud.internal-key");
         } else {
             log.info("会员服务: {}（服务间密钥已配置）", this.baseUrl);
         }
@@ -106,7 +104,7 @@ public class CloudMembershipClient {
         return v;
     }
 
-    /** 会员端点是否可用：需要账号服务地址 + 服务间密钥两者齐备。 */
+    /** 服务间会员上报是否可用；客户机认证按每个请求单独判断。 */
     public boolean available() {
         return !baseUrl.isEmpty() && !internalKey.isEmpty();
     }
@@ -314,37 +312,47 @@ public class CloudMembershipClient {
 
     private <T> T call(String method, String path, Object body, TypeReference<Envelope<T>> type,
                        String agentToken) {
-        if (!available()) {
-            // 区分两种"不可用"：没配地址是部署没做，配了地址没配密钥是配漏了一项。
-            // 合成一句话会让运维去改错地方。
-            throw new CloudAccountException(
-                    baseUrl.isEmpty() ? ErrorCode.AUTH_CLOUD_NOT_CONFIGURED : ErrorCode.MEMBER_INTERNAL_KEY_MISSING,
-                    baseUrl.isEmpty()
-                            ? "未配置云端账号服务（agent.auth.cloud.base-url）"
-                            : "未配置服务间密钥（agent.auth.cloud.internal-key），会员接口未启用");
+        if (baseUrl.isEmpty()) {
+            throw new CloudAccountException(ErrorCode.AUTH_CLOUD_NOT_CONFIGURED,
+                    "未配置云端账号服务（agent.auth.cloud.base-url）");
         }
+        boolean administration = path.startsWith("/api/membership/admin/");
+        boolean tokenBudget = path.startsWith("/api/membership/token-budget/");
+        boolean usageWrite = "POST".equals(method)
+                && (path.equals("/api/membership/usage") || path.startsWith("/api/membership/usage/"));
+        boolean trustedUsage = path.equals("/api/membership/usage/calls/record")
+                || (path.equals("/api/membership/usage") && body instanceof Map<?, ?> usage
+                    && Boolean.TRUE.equals(usage.get("budgeted")));
+        // A device token may authenticate only ordinary membership operations.
+        // Never let it accompany, replace or downgrade a privileged service credential.
+        String deviceToken = !administration && !tokenBudget && !usageWrite
+                && path.startsWith("/api/membership/") && agentToken != null && !agentToken.isBlank()
+                ? agentToken.trim() : null;
+        if (administration && (adminKey == null || adminKey.isBlank()))
+            throw new CloudAccountException(ErrorCode.MEMBER_INTERNAL_KEY_MISSING,
+                    "未配置独立账号服务管理凭证");
+        if ((tokenBudget || trustedUsage) && (billingKey == null || billingKey.isBlank()))
+            throw new CloudAccountException(ErrorCode.MEMBER_INTERNAL_KEY_MISSING,
+                    "未配置独立账号服务计费凭证");
+        // Trusted usage still traverses the ordinary service authentication gate
+        // at the account server, in addition to its independent billing check.
+        if (!administration && !tokenBudget && deviceToken == null && internalKey.isEmpty())
+            throw new CloudAccountException(ErrorCode.MEMBER_INTERNAL_KEY_MISSING,
+                    usageWrite ? "未配置服务间凭证，用量上报不能使用客户机令牌"
+                            : "未提供客户机令牌或服务间凭证，会员请求无法认证");
 
         byte[] raw;
         try {
             RestClient.RequestBodySpec spec = client.method(org.springframework.http.HttpMethod.valueOf(method))
-                    .uri(baseUrl + path)
-                    .header(HEADER_INTERNAL_KEY, internalKey);
-            if (path.startsWith("/api/membership/admin/")) {
-                if (adminKey == null || adminKey.isBlank()) throw new IllegalStateException("未配置独立账号服务管理凭证");
+                    .uri(baseUrl + path);
+            if (!internalKey.isEmpty()) spec = spec.header(HEADER_INTERNAL_KEY, internalKey);
+            if (administration) {
                 spec=spec.header("X-Account-Admin-Key",adminKey);
             }
-            if (path.startsWith("/api/membership/token-budget/")) {
-                if (billingKey == null || billingKey.isBlank()) throw new IllegalStateException("未配置独立账号服务计费凭证");
+            if (tokenBudget || trustedUsage) {
                 spec=spec.header("X-Account-Billing-Key",billingKey);
             }
-            if (path.equals("/api/membership/usage/calls/record") || (path.equals("/api/membership/usage") && body instanceof Map<?,?> usage
-                    && Boolean.TRUE.equals(usage.get("budgeted")))) {
-                if(billingKey==null || billingKey.isBlank())throw new IllegalStateException("未配置可信计费凭证");
-                spec=spec.header("X-Account-Billing-Key",billingKey);
-            }
-            // 有客户机令牌就带上：它绑定了 userId，服务端据此拒绝写别人的数据。
-            // 异步线程上没有当前用户，此时只带全局密钥（过渡期仍可用）。
-            if (agentToken != null) spec = spec.header(HEADER_AGENT_TOKEN, agentToken);
+            if (deviceToken != null) spec = spec.header(HEADER_AGENT_TOKEN, deviceToken);
             raw = ("POST".equals(method)
                     ? spec.contentType(MediaType.APPLICATION_JSON).body(body)
                     : spec)

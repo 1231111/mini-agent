@@ -2,6 +2,7 @@ package com.miniagent.web;
 
 import com.miniagent.common.ApiResponse;
 import com.miniagent.config.cloud.CloudMembershipClient;
+import com.miniagent.config.cloud.ModelBillingPolicy;
 import com.miniagent.config.security.CurrentUser;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,10 +26,21 @@ public class UserTokenQuotaController {
 
     @Autowired private CurrentUser currentUser;
     @Autowired private ObjectProvider<CloudMembershipClient> clients;
+    @Autowired private ModelBillingPolicy billingPolicy = ModelBillingPolicy.accountDefault();
 
     @GetMapping("/token-quota")
     public ApiResponse<Map<String, Object>> tokenQuota() {
         Map<String, Object> out = new LinkedHashMap<>();
+        if (!billingPolicy.accountMetered()) {
+            out.put("availableTokens", null);
+            out.put("available", true);
+            out.put("usedTokens", 0L);
+            out.put("dailyLimitTokens", null);
+            out.put("reservedTokens", 0L);
+            out.put("source", "byok");
+            out.put("message", "使用自带模型 API Key，模型费用由模型提供商直接结算");
+            return ApiResponse.ok(out);
+        }
         CloudMembershipClient client = clients.getIfAvailable();
         if (client == null || !client.configured()) {
             // 桌面形态没有配置账号服务：没有额度体系，界面按「不限」展示。

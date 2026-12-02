@@ -2,6 +2,7 @@ package com.miniagent.config.model;
 
 import org.springframework.beans.factory.annotation.Autowired;
 
+import com.miniagent.config.cloud.ModelBillingPolicy;
 import com.miniagent.config.service.UserModelConfigService;
 import dev.langchain4j.http.client.jdk.JdkHttpClientBuilder;
 import dev.langchain4j.model.chat.ChatModel;
@@ -28,6 +29,8 @@ public class ModelClientFactory {
 
     @Autowired
     private UserModelConfigService userModelConfigService;
+    @Autowired
+    private ModelBillingPolicy billingPolicy = ModelBillingPolicy.accountDefault();
     @Autowired(required = false)
     private com.miniagent.common.llm.ModelTokenBudget tokenBudget;
 
@@ -63,9 +66,11 @@ public class ModelClientFactory {
     }
 
     /**
-     * 多模态轮次：优先 vision-preset（默认 default / mimo-v2.5）。
+     * 多模态轮次：BYOK 沿用用户配置；平台计费时优先 vision-preset。
      */
     public synchronized ResolvedModels resolveForMultimodal(Long userId) {
+        if (!billingPolicy.accountMetered())
+            return resolve(userId);
         if (org.apache.commons.lang3.StringUtils.isBlank(visionPreset))
             return resolve(userId);
         EffectiveModelSettings vision = userModelConfigService.getEffectivePreset(visionPreset.trim());

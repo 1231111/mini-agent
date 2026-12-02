@@ -344,13 +344,15 @@ public class BuiltinTools {
         registerLyriaMusicTool();
     }
 
-    /** Read-only capability negotiation used by direct routes. */
+    /** Capability negotiation; the caller's policy decides which results may be activated. */
     private void registerCapabilityDiscovery() {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("capability", Map.of("type", "string", "description",
                 "Capability pack such as file_read, file_write, web, browser, desktop, code, shell, image, research"));
         schema.put("query", Map.of("type", "string", "description",
                 "Optional free-text capability query; use capability when known"));
+        schema.put("tools", Map.of("type", "array", "items", Map.of("type", "string"),
+                "description", "1..16 exact registered tool names needed for this operation; optional instead of capability"));
         registry.register("capability_discover",
                 "Discover the minimal registered tool set for a capability before using tools outside the current surface.",
                 schema, this::discoverCapabilities);
@@ -359,11 +361,22 @@ public class BuiltinTools {
     private String discoverCapabilities(String argumentsJson) {
         String capability = "";
         String query = "";
+        List<String> requested = new ArrayList<>();
         try {
             ObjectNode node = RESULT_JSON.readValue(argumentsJson == null ? "{}" : argumentsJson,
                     ObjectNode.class);
             capability = node.path("capability").asText("").trim().toLowerCase(Locale.ROOT);
             query = node.path("query").asText("").trim().toLowerCase(Locale.ROOT);
+            if (node.has("tools")) {
+                var names = node.get("tools");
+                if (!names.isArray() || names.isEmpty() || names.size() > 16)
+                    return errorJson(ToolErrorCode.INVALID_ARGUMENT, "tools must contain 1..16 registered tool names");
+                for (var value : names) {
+                    if (!value.isTextual() || value.asText().isBlank() || !registry.hasTool(value.asText()))
+                        return errorJson(ToolErrorCode.UNKNOWN_TOOL, "requested discovery tool is not registered");
+                    if (!requested.contains(value.asText())) requested.add(value.asText());
+                }
+            }
         } catch (Exception ignored) {
             return errorJson(ToolErrorCode.INVALID_ARGUMENT, "capability discovery arguments must be JSON");
         }
@@ -376,16 +389,17 @@ public class BuiltinTools {
                 }
             }
         }
-        if (!CapabilityRegistry.knownCapability(capability)) {
-            capability = CapabilityRegistry.GENERAL;
+        if (requested.isEmpty() && !CapabilityRegistry.knownCapability(capability)) {
+            return errorJson(ToolErrorCode.INVALID_ARGUMENT,
+                    "Unknown capability; provide a known capability or exact tools. No tools were activated.");
         }
-        List<String> tools = capabilityRegistry == null
-                ? List.of("todo") : capabilityRegistry.toolsFor(capability);
+        List<String> tools = !requested.isEmpty() ? List.copyOf(requested)
+                : capabilityRegistry == null ? List.of("todo") : capabilityRegistry.toolsFor(capability);
         ObjectNode result = RESULT_JSON.createObjectNode();
         result.put("success", true);
         result.put("capability", capability);
         result.set("tools", RESULT_JSON.valueToTree(tools));
-        result.put("message", "Tools are activated for the next turn and remain subject to permission gates.");
+        result.put("message", "Candidate tools returned; only tools admitted by the caller's policy will be activated on the next turn.");
         return result.toString();
     }
 

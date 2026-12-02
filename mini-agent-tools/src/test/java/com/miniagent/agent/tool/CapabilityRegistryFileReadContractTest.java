@@ -41,4 +41,11 @@ class CapabilityRegistryFileReadContractTest {
         List.of(names).forEach(name -> tools.register(name, "contract fixture", Map.of(), ignored -> "ok"));
         return tools;
     }
+
+    @Test
+    void missingReadOnlyFamilyDoesNotFallBackToGeneralWriteTools() {
+        CapabilityRegistry capabilities = new CapabilityRegistry(registry("write_file", "exec_command", "todo"));
+        assertThat(capabilities.toolsFor("file_read")).isEmpty();
+        assertThat(capabilities.selfCheck()).anyMatch(problem -> problem.contains("file_read"));
+    }
 }

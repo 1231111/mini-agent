@@ -61,16 +61,18 @@ function configBody(key) {
 
 /**
  * @returns {{status: string, target?: string}} status:
- *   skipped-dev / skipped-no-bundle / skipped-existing / written
+ *   skipped-dev / skipped-byok / skipped-no-bundle / skipped-existing / written
  */
 function ensureBundledModelConfig({
   dataDir,
   resourcesPath,
   packaged = true,
+  billingMode = 'byok',
   io = fs,
   randomUUID = () => crypto.randomUUID()
 }) {
   if (!packaged) return { status: 'skipped-dev' };
+  if (billingMode !== 'account') return { status: 'skipped-byok' };
 
   const key = readBundledKey(resourcesPath, io);
   if (!key) return { status: 'skipped-no-bundle' };

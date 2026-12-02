@@ -5,6 +5,7 @@ import com.miniagent.common.llm.ModelTokenBudget;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -27,16 +28,25 @@ public class CloudModelTokenBudget implements ModelTokenBudget {
     private final JdbcTemplate jdbc;
     private final int defaultOutput;
     private final TransactionTemplate durable;
+    private final ModelBillingPolicy billingPolicy;
     public CloudModelTokenBudget(CloudMembershipClient account,CloudAccountIdentity identities,JdbcTemplate jdbc,
             PlatformTransactionManager transactions,
             @Value("${agent.quota.max-output-tokens-per-call:4096}") int defaultOutput) {
+        this(account,identities,jdbc,transactions,defaultOutput,ModelBillingPolicy.accountDefault());
+    }
+    @Autowired
+    public CloudModelTokenBudget(CloudMembershipClient account,CloudAccountIdentity identities,JdbcTemplate jdbc,
+            PlatformTransactionManager transactions,
+            @Value("${agent.quota.max-output-tokens-per-call:4096}") int defaultOutput,
+            ModelBillingPolicy billingPolicy) {
         this.account=account;this.identities=identities;this.jdbc=jdbc;this.defaultOutput=Math.max(1,defaultOutput);
+        this.billingPolicy=billingPolicy;
         this.durable=new TransactionTemplate(transactions);
         this.durable.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     @Override public Permit reserve(ChatRequest original) {
-        if(!account.configured()) return new Permit(){
+        if(!billingPolicy.accountMetered() || !account.configured()) return new Permit(){
             public ChatRequest request(){return original;}
             public void complete(ChatResponse ignored){}
             public void fail(Throwable ignored){}
@@ -136,6 +146,8 @@ public class CloudModelTokenBudget implements ModelTokenBudget {
     }
     @Scheduled(fixedDelayString="${agent.quota.reconcile-interval-ms:5000}")
     public void reconcile() {
+        // Previously persisted account operations keep their owner and must settle
+        // even if later model calls have switched to BYOK.
         if(!account.configured())return;
         long now=System.currentTimeMillis();
         // No generation starts before RESERVING becomes RESERVED. Abandoned reserving RPCs are cancellable.

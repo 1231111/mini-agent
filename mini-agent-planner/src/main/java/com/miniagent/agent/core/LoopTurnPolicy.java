@@ -21,6 +21,21 @@ public interface LoopTurnPolicy {
 
     boolean hardGate();
 
+    /** Required schemas are checked after every registry/permission filter. */
+    default List<String> requiredTools() { return List.of(); }
+
+    /** Only a normal, scoped DAG proposal may negotiate additional observations. */
+    default boolean supportsToolDiscovery() { return false; }
+
+    /** Returns only newly admitted tools. Schema and execution gates share this grant. */
+    default Set<String> activateDiscoveredTools(Set<String> candidates) { return Set.of(); }
+
+    /** Check the captured registration, so a concurrent re-registration cannot change a read grant into a write. */
+    default String denyToolDescriptor(com.miniagent.agent.tool.ToolDescriptor descriptor) { return null; }
+
+    /** An admitted supplemental observation is not itself proof of a write target's current contents. */
+    default boolean isSupplementalObservation(String tool) { return false; }
+
     /** @return 拒绝原因 JSON；null 表示放行 */
     String denyTool(String toolName);
 

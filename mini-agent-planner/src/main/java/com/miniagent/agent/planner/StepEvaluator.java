@@ -37,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -49,6 +50,8 @@ public class StepEvaluator {
 
     private static final Pattern EXIT_CODE =
             Pattern.compile("^\\s*exit_code\\s*=\\s*(-?\\d+)(?:\\s|$)", Pattern.CASE_INSENSITIVE);
+    private static final Set<String> FILE_READ_OBSERVATION_TOOLS =
+            Set.of("read_file", "list_files", "read_package", "search_code", "image_inspect");
 
     public record EvalResult(boolean ok, String reason, SemanticAcceptanceReceipts.Proof acceptanceProof,
                              AcceptanceFeedback feedback) {
@@ -178,6 +181,12 @@ public class StepEvaluator {
         String spec = dw.wire();
         String ev = StringUtils.isNotBlank(evidence) ? evidence.trim()
                 : (toolResult == null ? "" : toolResult.trim());
+        if ("file_read".equalsIgnoreCase(node.capability()) && !dw.semanticChecks().isEmpty()
+                && !hasCurrentFileReadObservation(node, ev, commandReceipts)) {
+            return EvalResult.feedback(AcceptanceFeedback.missing(dw.semanticChecks().get(0),
+                    "文件取证节点缺少当前已配对成功的读取或搜索回执；历史结论、模型自述和工具发现不能代替本次取证",
+                    List.of("通过当前节点获准的文件读取或搜索工具取得与冻结验收条件对应的真实回执")));
+        }
         if (sourceEvidenceRequired && FactualEvidencePolicy.applies(node)) {
             if (!dw.semanticChecks().contains(FactualEvidencePolicy.SOURCE_CRITERION)) {
                 return reject("研究节点尚未保留来源核验条件，必须重新规划并冻结验收要求");
@@ -282,6 +291,33 @@ public class StepEvaluator {
             return reject("语义验收期间输入、回执、文件或评判模型发生变化，请重新验证");
         }
         return new EvalResult(true, "", proof);
+    }
+
+    private static boolean hasCurrentFileReadObservation(TaskNode node, String evidence,
+                                                         List<CommandReceipt> receipts) {
+        // NodeOutputBinder constructs this envelope from the current runtime
+        // transcript. Submitted model JSON stays inside claims and is never
+        // recursively parsed as observations. Truncated real receipts still
+        // establish that an observation happened; the judge assesses sufficiency.
+        for (ExecutionEvidence.Observation observation : ExecutionEvidence.fromEnvelope(evidence).observations()) {
+            if (isFileReadObservationTool(node, observation.toolName()) && observation.success()
+                    && ToolStatus.SUCCESS.name().equalsIgnoreCase(observation.status())
+                    && StringUtils.isNotBlank(observation.receipt())) return true;
+        }
+        // Direct bound actions carry an invocation identity and concrete result
+        // captured by the scheduler. A successful ToolResult or receipt-looking
+        // string without that identity does not establish a file observation.
+        if (receipts != null) for (CommandReceipt receipt : receipts) {
+            if (receipt != null && isFileReadObservationTool(node, receipt.toolName())
+                    && receipt.result() != null && receipt.result().isSuccess()
+                    && StringUtils.isNotBlank(receipt.result().legacyText())) return true;
+        }
+        return false;
+    }
+
+    private static boolean isFileReadObservationTool(TaskNode node, String toolName) {
+        return StringUtils.isNotBlank(toolName) && FILE_READ_OBSERVATION_TOOLS.contains(toolName)
+                && !node.blockedTools().contains(toolName);
     }
 
     private SemanticAcceptanceReceipts.Proof commandAcceptanceProof(StateSnapshot snapshot, TaskNode node,

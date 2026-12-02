@@ -250,6 +250,8 @@ public class ToolPipeline {
                     name, ToolResult.failure(ToolErrorCode.PERMISSION_DENIED, request.probeDeny(), false));
         }
         String proposalDeny = run.turnPolicy().denyToolInvocation(name, request.arguments());
+        if (proposalDeny == null && registration != null)
+            proposalDeny = run.turnPolicy().denyToolDescriptor(registration.descriptor());
         if (run.goalContinuation() != null && run.goalContinuation().unattended()
                 && !com.miniagent.agent.core.GoalContinuationContext.allows(name)
                 && !continuationRepairAllowed(run, name, args)) {

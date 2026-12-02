@@ -41,7 +41,10 @@ class TokenQuotaFilterTest {
 
     private static TokenQuotaFilter filter(String rejection) {
         TokenEntitlementGate gate = mock(TokenEntitlementGate.class);
-        when(gate.rejectionReason(anyLong())).thenReturn(rejection);
+        TokenEntitlementGate.Decision decision = rejection == null
+                ? TokenEntitlementGate.Decision.allow()
+                : new TokenEntitlementGate.Decision("TOKEN_QUOTA_EXCEEDED", rejection, 429, 60L);
+        when(gate.admission(anyLong())).thenReturn(decision);
         return new TokenQuotaFilter(gate, new ObjectMapper());
     }
 
@@ -80,8 +83,45 @@ class TokenQuotaFilterTest {
         String body = response.getContentAsString();
         assertTrue(body.contains("额度已用完"), body);
         assertTrue(body.contains("TOKEN_QUOTA_EXCEEDED"), body);
+        assertEquals("60", response.getHeader("Retry-After"));
         assertTrue(response.getContentType().startsWith("application/json"));
         verify(chain, never()).doFilter(request, response);
+    }
+
+    @Test
+    void unconfirmedQuotaIs503WithoutAnInventedMidnightRetryDeadline() throws Exception {
+        TokenEntitlementGate gate = mock(TokenEntitlementGate.class);
+        when(gate.admission(anyLong())).thenReturn(new TokenEntitlementGate.Decision(
+                "TOKEN_QUOTA_UNAVAILABLE", "暂时无法确认 Token 额度，请稍后重试", 503, 5L));
+        TokenQuotaFilter filter = new TokenQuotaFilter(gate, new ObjectMapper());
+        MockHttpServletRequest request = post(MESSAGES);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, mock(FilterChain.class));
+
+        assertEquals(503, response.getStatus());
+        assertEquals("5", response.getHeader("Retry-After"));
+        String body = response.getContentAsString();
+        assertTrue(body.contains("TOKEN_QUOTA_UNAVAILABLE"), body);
+        assertTrue(body.contains("无法确认"), body);
+    }
+
+    @Test
+    void configurationFailureDoesNotMasqueradeAsExhaustedQuota() throws Exception {
+        TokenEntitlementGate gate = mock(TokenEntitlementGate.class);
+        when(gate.admission(anyLong())).thenReturn(new TokenEntitlementGate.Decision(
+                "TOKEN_QUOTA_CONFIGURATION_ERROR", "模型计费服务尚未配置完成", 503, null));
+        TokenQuotaFilter filter = new TokenQuotaFilter(gate, new ObjectMapper());
+        MockHttpServletRequest request = post(MESSAGES);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, mock(FilterChain.class));
+
+        assertEquals(503, response.getStatus());
+        assertTrue(response.getHeader("Retry-After") == null);
+        String body = response.getContentAsString();
+        assertTrue(body.contains("TOKEN_QUOTA_CONFIGURATION_ERROR"), body);
+        assertFalse(body.contains("TOKEN_QUOTA_EXCEEDED"), body);
     }
 
     @Test

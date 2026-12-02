@@ -53,8 +53,8 @@
 #                          那条路必然失败，还会把"安装包不完整"伪装成"首次启动比较慢"
 #    仍要注意的策略分界：exec-policy 管的是"模型发起的 exec_command"，
 #    管不到上述工具内部自己起进程 —— 这两件事要分开看，别以为设了 block 就万事大吉。
-# 5. Token 用量限制写入本地每日用户/租户计数；会员用量明细通过持久 outbox 异步同步到账号服务。
-#    桌面端账号服务不可达时，本地 quota 仍是执行上限的权威来源，待上报事件会继续重试。
+# 5. 默认 BYOK：用户配置模型 API Key 并直接承担提供商用量。
+#    云端登录不启用平台 Token 扣费；account 模式要求可信执行服务及计费凭证。
 # ============================================================
 
 server:
@@ -196,7 +196,7 @@ agent:
       # 不能继承统一档的共享库模式并拿它直接查本地主键。
       shared-database: false
       base-url: ${CLOUD_AUTH_BASE_URL:}
-      # 与账号服务 ACCOUNT_INTERNAL_KEY 同值。空着时用量上报不发出，门户数字停在 0。
+      # 普通会员查询使用用户设备令牌；服务间凭证不得随桌面安装包分发。
       internal-key: ${ACCOUNT_INTERNAL_KEY:}
       billing-key: ""
       admin-key: ""
@@ -239,6 +239,10 @@ agent:
   # UserModelConfigService 将端点与凭据绑定，禁止跨端点回退/复用平台或旧 Key。
   models:
     custom-base-url-enabled: true
+
+  quota:
+    # Explicit policy: never infer billing mode from missing credentials or a login URL.
+    billing-mode: ${AGENT_MODEL_BILLING_MODE:byok}
 
   codebase:
     # 内联 ONNX：进程内推理，取代 embedding-server 这个 Python sidecar。

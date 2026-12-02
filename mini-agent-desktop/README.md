@@ -132,6 +132,24 @@ node scripts/build-desktop.mjs --help
 5. 把 ONNX 变体与 `tokenizer.json` 复制到 `models/`（见下）
 6. `electron-builder` —— 出本平台的安装包
 
+构建完成时会校验 `resources/mini-agent-app.jar` 与本次输入 jar 的 SHA-256 完全一致，
+并只接收 electron-builder 的 `artifactBuildCompleted` 事件报告的产物，核对 afterPack 提供的
+实际目标列表全部完成。目录中新出现的无关 zip 或仅部分目标完成均不能通过。
+`dist/last-build.json` 记录本次状态、失败阶段、输入/打包 jar
+和安装包路径及校验和；每次记录也保存在 `dist/build-receipts/`。`VERIFIED` 才表示整包成功，
+`MATERIALS_READY` 表示使用了 `--skip-package`，`FAILED` 表示捕获到构建错误。批处理在 Node
+启动前失败时该记录可能仍来自上次运行，应核对 `startedAt`；强制终止可能保留 `RUNNING`。
+目录里已有旧 exe
+不构成本次打包成功的证据。`package-win.bat` 不会自动加 `--skip-jar`，应用仍运行时会先退出。
+
+打包后需启动本次输出的程序。开发态 `target/` jar、`dist/win-unpacked/resources/` jar
+与其他目录中的已安装程序彼此独立，生成新 target jar 不会更新已经运行的桌面进程。
+
+桌面默认 `agent.quota.billing-mode=byok`：模型使用本机配置的 API Key，费用由模型提供商结算。
+配置云端账号登录地址不会开启平台 Token 额度检查、预占或新的云端用量扣费；本地用量统计保留。
+平台执行服务使用 `AGENT_MODEL_BILLING_MODE=account` 并配置独立计费凭证。桌面安装包不得分发
+全局服务间、计费或管理密钥；普通会员查询使用登录后的设备令牌。切换模式不会删除旧的待核对账务记录。
+
 ### 第 4 步默认只下 headless shell
 
 Playwright 1.49 起把 Chromium 拆成两个独立下载物，用哪个完全由 `headless` 选项决定 ——

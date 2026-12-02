@@ -76,6 +76,8 @@ if errorlevel 1 (
 echo.
 echo [OK] Package created in:
 echo      %~dp0dist
+echo Build verification receipt:
+echo      %~dp0dist\last-build.json
 echo.
 pause
 exit /b 0
@@ -83,6 +85,9 @@ exit /b 0
 :failed
 echo.
 echo [ERROR] Packaging failed. Review the message above.
+echo Existing files in dist may belong to an older build.
+echo dist\last-build.json may still describe an earlier run if this script
+echo failed before the Node build started. Check its startedAt time.
 echo.
 pause
 exit /b 1

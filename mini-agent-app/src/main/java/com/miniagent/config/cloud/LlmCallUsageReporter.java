@@ -5,6 +5,7 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -26,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code droppedTotal} 暴露出来，可观测优先于"一条都不能少"——这里不是账单系统，
  * 真正的账单以服务商计费为准。</p>
  *
- * <p>未配置云端账号服务时（桌面默认形态）整个组件空转，不产生任何网络请求。</p>
+ * <p>BYOK 模式或未配置云端账号服务时不产生云端用量上报，本地统计由采集点继续记录。</p>
  */
 @Component
 public class LlmCallUsageReporter implements LlmCallUsageSink {
@@ -36,14 +37,22 @@ public class LlmCallUsageReporter implements LlmCallUsageSink {
 
     private final ObjectProvider<CloudMembershipClient> clients;
     private final ConfiguredModelPricing pricing;
+    private final ModelBillingPolicy billingPolicy;
     private final ThreadPoolExecutor executor;
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong failed = new AtomicLong();
 
     public LlmCallUsageReporter(ObjectProvider<CloudMembershipClient> clients,
                                 ConfiguredModelPricing pricing) {
+        this(clients, pricing, ModelBillingPolicy.accountDefault());
+    }
+
+    @Autowired
+    public LlmCallUsageReporter(ObjectProvider<CloudMembershipClient> clients,
+                                ConfiguredModelPricing pricing, ModelBillingPolicy billingPolicy) {
         this.clients = clients;
         this.pricing = pricing;
+        this.billingPolicy = billingPolicy;
         this.executor = new ThreadPoolExecutor(
                 1, 1, 30L, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(QUEUE_CAPACITY),
@@ -57,7 +66,7 @@ public class LlmCallUsageReporter implements LlmCallUsageSink {
 
     @Override
     public void record(CallUsage usage) {
-        if (usage == null) return;
+        if (usage == null || !billingPolicy.accountMetered()) return;
         // userId 由采集点带来：投递发生在异步队列线程，那里没有 OwnerContext。
         Long userId = usage.userId();
         if (userId == null) return;

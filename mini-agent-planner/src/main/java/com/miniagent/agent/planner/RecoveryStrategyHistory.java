@@ -243,6 +243,8 @@ public final class RecoveryStrategyHistory {
         content.put("toolHint", node.toolHint().startsWith(TaskNode.BLOCKED_PREFIX) ? "" : node.toolHint());
         content.put("blockedTools", node.blockedTools().stream().sorted().toList());
         content.put("arguments", canonical(node.toolArguments()));
+        if (!node.requiredTools().isEmpty())
+            content.put("requiredTools", node.requiredTools().stream().sorted().toList());
         content.put("inputs", node.inputs().stream().sorted().toList());
         content.put("covers", node.covers().stream().sorted().toList());
         content.put("dependencies", dependencies);

@@ -27,6 +27,11 @@ function loadDailyTokenQuota() {
                 return;
             }
             const quota = result.data;
+            if (quota.source === 'byok') {
+                badge.textContent = '自带 Key';
+                badge.title = quota.message || '模型费用由你配置的模型提供商直接结算';
+                return;
+            }
             if (quota.available === false || quota.source === 'unreachable') {
                 badge.textContent = '额度暂不可用';
                 badge.title = quota.message || '暂时无法确认 Token 额度，请稍后重试';

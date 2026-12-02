@@ -204,6 +204,19 @@ public class PlanningLoop {
         return graphContext + "\n" + checklistContext;
     }
 
+    /** A frozen task outcome takes precedence over a later control utterance. */
+    static boolean snapshotRequiresArtifactDelivery(StateSnapshot snapshot) {
+        if (snapshot == null) return false;
+        if (Boolean.TRUE.equals(snapshot.execution().get("artifactDeliveryRequested"))) return true;
+        if (snapshot.intent() != null && snapshot.intent().deliverables().stream().anyMatch(deliverable ->
+                deliverable.required() && (StringUtils.isNotBlank(deliverable.path())
+                        || "file".equalsIgnoreCase(deliverable.type())
+                        || "media".equalsIgnoreCase(deliverable.type())))) return true;
+        return snapshot.graph() != null && snapshot.graph().nodes().stream()
+                .anyMatch(node -> node.doneWhen() != null
+                        && (node.doneWhen().isFile() || node.doneWhen().isMedia()));
+    }
+
     /**
      * 判断外层调度循环是否因达到硬上限而退出。
      *
@@ -433,9 +446,6 @@ public class PlanningLoop {
                 || CodeValidationPolicy.isCodeChangeGoal(userMessage);
         CodeDiffReviewService.Baseline codeReviewBaseline = null;
 
-        if (route.artifactDeliveryRequested() != null) {
-            taskPlan = taskPlan.withArtifactDeliveryRequested(route.artifactDeliveryRequested());
-        }
         GoalCompiler.CompileResult compiled;
         StateSnapshot snap;
         boolean incompleteGraph = existing.isPresent()
@@ -450,6 +460,7 @@ public class PlanningLoop {
                         existing.get().execution().get(
                                 PlannerStateStore.EXECUTION_PLAN_APPROVAL));
         boolean clarifyRecompile = !com.miniagent.agent.core.GoalContinuationContext.active() && existing.isPresent()
+                && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW
                 && shouldRecompileClarify(
                         existing.get().goal(), existing.get().graph(), route.dagAction());
         // The semantic router chooses whether to reuse the accepted graph or compile a revision.
@@ -462,10 +473,22 @@ public class PlanningLoop {
         boolean planRevision = !com.miniagent.agent.core.GoalContinuationContext.active() && awaitingPlanApproval
                 && !isPlanApprovalReply(userMessage)
                 && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW;
-        if ((resume || clarifyRecompile || planRevision) && taskPlan.artifactDeliveryRequested() == null) {
+        // A route's false describes this utterance, not permission to erase an
+        // unfinished execution's frozen deliverables. Also repair a false
+        // previously persisted by an older short "continue" turn.
+        boolean frozenArtifactDelivery = (resume || clarifyRecompile) && existing.isPresent()
+                && route.taskBoundary() != com.miniagent.agent.scope.TaskBoundary.NEW
+                && snapshotRequiresArtifactDelivery(existing.get());
+        if (route.artifactDeliveryRequested() != null) {
+            taskPlan = taskPlan.withArtifactDeliveryRequested(
+                    route.artifactDeliveryRequested() || frozenArtifactDelivery);
+        } else if (frozenArtifactDelivery) {
+            taskPlan = taskPlan.withArtifactDeliveryRequested(true);
+        } else if ((resume || clarifyRecompile || planRevision) && taskPlan.artifactDeliveryRequested() == null) {
             Object stored = existing.get().execution().get("artifactDeliveryRequested");
             if (stored instanceof Boolean requested) taskPlan = taskPlan.withArtifactDeliveryRequested(requested);
         }
+        if (resume) taskPlan = taskPlan.withTaskGoal(existing.get().goal().objective());
         if (clarifyRecompile) {
             RecoveryContinuation continuation;
             try {
@@ -1347,6 +1370,8 @@ public class PlanningLoop {
                             ? recoveryEngine.diagnose(node, failedCommand.toolName(),
                                     failureReason + "\n" + failedCommand.result().message(),
                                     failedCommand.result().errorCode())
+                            : "tool_surface".equals(step.lastTool())
+                            ? recoveryEngine.diagnose(node, "tool_surface", failureReason, step.lastErrorCode())
                             : noProgress
                             ? recoveryEngine.diagnoseSemanticFailure(node, diagnoseTool(node, step.lastTool()),
                                     "NO_PROGRESS: " + failureReason)
@@ -1896,6 +1921,16 @@ public class PlanningLoop {
         AgentStreamSink evidenceStream = nodeEvidenceStream(streamSink);
         List<String> allowed = toolRouter.allowedFor(
                 proposal, graph, properties.isHardProposal());
+        Set<String> ceiling = taskPlan == null ? null : taskPlan.allowedToolSet();
+        Set<String> parentTools = com.miniagent.agent.execution.ToolCallContext.allowedTools();
+        if (parentTools != null) {
+            if (ceiling == null) ceiling = new LinkedHashSet<>(parentTools);
+            else ceiling.retainAll(parentTools);
+        }
+        if (ceiling != null) {
+            Set<String> finalCeiling = ceiling;
+            allowed = allowed.stream().filter(finalCeiling::contains).toList();
+        }
         String focusTask = proposal.actions().isEmpty() ? "" : proposal.actions().get(0).taskId();
         String focusName = "";
         if (!focusTask.isEmpty() && graph != null) {
@@ -1941,7 +1976,10 @@ public class PlanningLoop {
                 }));
         ProposalTurnPolicy policy = new ProposalTurnPolicy(
                 allowed, hard, label, focusTodos, timeoutSec,
-                declaredFilePaths, requiredCommand, progressGuard, true);
+                declaredFilePaths, requiredCommand, progressGuard, true)
+                .withToolRequirements(toolRouter.requiredFor(proposal, graph),
+                        toolRouter.discoverableFor(proposal, graph, ceiling), toolRouter::isRegisteredReadOnlyTool,
+                        toolRouter.supplementalRequirementsFor(proposal, graph));
         StateSnapshot repairSnapshot = stateStore.get(sessionId).orElse(null);
         boolean evidenceRepair = repairSnapshot != null
                 && java.util.Objects.equals(proposal.executionId(), repairSnapshot.executionId())
@@ -1960,6 +1998,15 @@ public class PlanningLoop {
         if (guardedRecovery) effectivePolicy = new RecoveryReadbackPolicy(
                 repairSnapshot, recoveryFocus, effectivePolicy);
         if (evidenceRepair) allowed = effectivePolicy.allowedTools();
+        if (!evidenceRepair && !policy.requiredTools().isEmpty()) {
+            String requirementsFailure = toolRouter.requirementsFailure(proposal, graph, allowed);
+            if (!requirementsFailure.isBlank()) {
+                ToolResult denied = ToolResult.failure(ToolErrorCode.UNKNOWN_TOOL, requirementsFailure, false);
+                return new StepExec(denied.legacyText(), RunStatus.FAILURE.name(), false,
+                        "tool_surface", denied.errorCode(), List.of(), denied, false,
+                        ExecutionControl.StopReason.NONE, false, List.of());
+            }
+        }
         LoopTurnContext.set(effectivePolicy);
         List<ExecutionTurnContext.ActionBinding> bindings = proposal.actions().stream()
                 .map(a -> new ExecutionTurnContext.ActionBinding(
@@ -1976,6 +2023,7 @@ public class PlanningLoop {
                                 + ",\"planVersion\":" + proposal.basedOnPlanVersion()
                                 + ",\"hardGate\":" + hard
                                 + ",\"focusTodoIds\":" + focusTodos
+                                + ",\"requiredTools\":" + toJsonArray(effectivePolicy.requiredTools())
                                 + ",\"tools\":" + toJsonArray(allowed) + "}",
                         RunStatus.SUCCESS.name(), 0);
             boolean boundComputeRecovery = guardedRecovery
@@ -1990,7 +2038,8 @@ public class PlanningLoop {
                         "sandbox_exec", denied.errorCode(), List.of(), denied, false,
                         ExecutionControl.StopReason.NONE, false, List.of());
             }
-            if (!evidenceRepair && ((!guardedRecovery && ActionBinder.canDirect(proposal))
+            if (!evidenceRepair
+                    && ((policy.requiredTools().isEmpty() && !guardedRecovery && ActionBinder.canDirect(proposal))
                     || boundComputeRecovery || initialBound)
                     && allowed.contains(proposal.actions().get(0).tool())) {
                 StepExec bound = executeBoundAction(proposal.actions().get(0), sessionId);
@@ -2006,6 +2055,11 @@ public class PlanningLoop {
                 }
             }
             String focus = systemPrompt + "\n\n" + focusBlock(proposal, graph, focusTodos, hard);
+            if (effectivePolicy.supportsToolDiscovery()) focus += "\n【节点工具需求】必需工具="
+                    + policy.requiredTools()
+                    + "。现有工具不能完成当前操作时，先调用 capability_discover 申请所需能力或工具；"
+                    + "下一轮会注入已注册且获本节点允许的只读工具。不能以分段盲读、文字自述或其它操作冒充缺失操作；"
+                    + "写入/命令能力不足须返回真实缺口，由规划器调整节点。";
             if (evidenceRepair) focus += "\n\n" + EvidenceRepairPolicy.prompt(
                     EvidenceRepairPolicy.state(repairSnapshot, focusTask));
             if (guardedRecovery) focus += RecoveryExecutionGuidance.promptFor(recoveryFocus, allowed);
@@ -2040,7 +2094,8 @@ public class PlanningLoop {
                     chunks++;
                 }
                 return new StepExec(out.text(), out.endReason(), effectivePolicy.consumeDrift(),
-                        lastInvokedTool(out), lastToolResult == null ? out.lastErrorCode()
+                        lastToolResult != null && lastToolResult.errorCode() == ToolErrorCode.UNKNOWN_TOOL
+                                ? "tool_surface" : lastInvokedTool(out), lastToolResult == null ? out.lastErrorCode()
                         : lastToolResult.errorCode(), out.messages(), lastToolResult, toolAttempted,
                         out.controlStopReason(),
                         out.unknownOutcome(),

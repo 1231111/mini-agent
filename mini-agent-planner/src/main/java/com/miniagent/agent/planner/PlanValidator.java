@@ -43,6 +43,9 @@ public class PlanValidator {
 
     private final PlannerProperties properties;
 
+    @Autowired(required = false)
+    private ToolRouter toolRouter;
+
     public PlanValidator() {
         this(new PlannerProperties());
     }
@@ -184,6 +187,13 @@ public class PlanValidator {
         boolean fileDeliveryAllowed = fileDeliveryRequested(plan);
         Set<String> ids = new HashSet<>();
         for (TaskNode n : g.nodes()) {
+            if (toolRouter != null && n.status() != TaskNodeStatus.SUCCESS
+                    && n.status() != TaskNodeStatus.CANCELLED && !n.requiredTools().isEmpty()) {
+                String toolFailure = toolRouter.requirementsFailureForNode(n);
+                if (!toolFailure.isBlank()) errors.add(new PlanValidationReport.ValidationError(
+                        PlanValidationReport.ValidationError.Type.CAPABILITY_MISMATCH, n.id(), toolFailure,
+                        "从当前注册工具目录声明实际需求，选择能执行这些操作的能力；不能删除冻结验收来消除工具缺口"));
+            }
             if (properties.isSourceEvidenceRequired() && FactualEvidencePolicy.applies(n)
                     && !n.doneWhen().semanticChecks().contains(FactualEvidencePolicy.SOURCE_CRITERION)) {
                 errors.add(new PlanValidationReport.ValidationError(

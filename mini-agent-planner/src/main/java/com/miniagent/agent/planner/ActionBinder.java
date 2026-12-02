@@ -67,6 +67,10 @@ final class ActionBinder {
         if (action == null) {
             return false;
         }
+        // A read receipt alone cannot fulfill a frozen sequence of observations.
+        // Give legacy nodes the same negotiation path as newly compiled nodes.
+        if (CapabilityRegistry.READ_FILE.equals(action.tool())
+                && !action.acceptance().semanticChecks().isEmpty()) return false;
         return canDirect(action.tool(), action.arguments());
     }
 

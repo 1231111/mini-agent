@@ -2,6 +2,7 @@ package com.miniagent.config.service;
 
 import org.springframework.beans.factory.annotation.Autowired;
 
+import com.miniagent.config.cloud.ModelBillingPolicy;
 import com.miniagent.config.entity.UserModelConfig;
 import com.miniagent.config.model.AgentModelsProperties;
 import com.miniagent.config.model.EffectiveModelSettings;
@@ -46,6 +47,10 @@ public class UserModelConfigService {
     /** 模型密钥的静态加密（写入加密、读取解密）。 */
     @Autowired
     private com.miniagent.config.security.SecretCryptoService crypto;
+    @Autowired
+    private ModelBillingPolicy billingPolicy = ModelBillingPolicy.accountDefault();
+
+    private static final String BYOK_KEY_REQUIRED = "BYOK 请在模型设置填写自己的 API Key。";
 
     @Value("${langchain4j.open-ai.chat-model.api-key}")
     private String globalApiKey;
@@ -215,6 +220,8 @@ public class UserModelConfigService {
                 return saveFailure("API_KEY_UNREADABLE", unreadable.getMessage() + "；本次配置未保存。", false);
             }
         }
+        if (!billingPolicy.accountMetered() && !ownKey)
+            return saveFailure("API_KEY_REQUIRED", BYOK_KEY_REQUIRED + "本次配置未保存。", false);
         if (!sameEndpoint(endpoint, selected.baseUrl()) && !ownKey)
             return saveFailure("CUSTOM_ENDPOINT_REQUIRES_KEY", "自定义端点必须填写自己的 API Key，不能使用平台或预设 Key；本次配置未保存。", false);
         if (!ownKey && !notBlank(selected.apiKey()))
@@ -279,6 +286,8 @@ public class UserModelConfigService {
     }
 
     EffectiveModelSettings resolve(UserModelConfig row) {
+        if (!billingPolicy.accountMetered() && (row == null || !notBlank(row.getCustomApiKey())))
+            throw new IllegalStateException(BYOK_KEY_REQUIRED);
         String presetId = Objects.nonNull(row) && StringUtils.isNotBlank(row.getPresetId())
                 ? row.getPresetId()
                 : modelsProperties.getDefaultPreset();
@@ -289,7 +298,7 @@ public class UserModelConfigService {
 
         String baseUrl = base.baseUrl();
         String modelName = base.modelName();
-        String apiKey = base.apiKey();
+        String apiKey = billingPolicy.accountMetered() ? base.apiKey() : "";
         String label = base.label();
 
         if (Objects.nonNull(row)) {

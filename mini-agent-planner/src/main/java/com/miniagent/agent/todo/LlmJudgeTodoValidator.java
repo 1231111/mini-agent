@@ -16,12 +16,15 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.request.ResponseFormat;
+import dev.langchain4j.model.openai.OpenAiChatRequestParameters;
+import dev.langchain4j.model.output.FinishReason;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -46,6 +49,7 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
     private static final int DEFAULT_CONTEXT_WINDOW = 8_192;
     private static final int MIN_SUPPORTED_DATA_BYTES = 8_192;
     public static final int MAX_OUTPUT_TOKENS = 512;
+    public static final int LENGTH_RETRY_OUTPUT_TOKENS = 2048;
     private static final int MESSAGE_FRAMING_RESERVE = 256;
 
     private static final Pattern READ_FILE_RECEIPT = Pattern.compile(
@@ -165,7 +169,12 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
     public boolean requiresIndependentJudge() { return requireIndependentJudge; }
 
     public boolean reviewPayloadFitsContext(int promptBytes) {
-        return promptBytes >= 0 && (long) promptBytes + MAX_OUTPUT_TOKENS + MESSAGE_FRAMING_RESERVE <= effectiveContextWindow();
+        return reviewPayloadFitsContext(promptBytes, MAX_OUTPUT_TOKENS);
+    }
+
+    public boolean reviewPayloadFitsContext(int promptBytes, int outputLimit) {
+        return promptBytes >= 0 && outputLimit > 0 && outputLimit <= LENGTH_RETRY_OUTPUT_TOKENS
+                && (long) promptBytes + outputLimit + MESSAGE_FRAMING_RESERVE <= effectiveContextWindow();
     }
 
     /** A minimum useful deployment profile, not a claim about the configured model's capacity. */
@@ -264,18 +273,17 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
             // immutable criterion and complete evidence once; never feed the
             // prior response into the second judgment or fill its fields in.
             AcceptanceFeedback.ParseResult previous = null;
+            int outputLimit = MAX_OUTPUT_TOKENS;
             for (int attempt = 0; attempt < 2; attempt++) {
                 String attemptInstructions = instructions + (previous == null ? "" : protocolRetryInstructions(previous));
                 long attemptPromptBytes = attemptInstructions.getBytes(StandardCharsets.UTF_8).length
                         + data.getBytes(StandardCharsets.UTF_8).length;
-                if (attemptPromptBytes + MAX_OUTPUT_TOKENS + MESSAGE_FRAMING_RESERVE > effectiveContextWindow()) {
+                if (attemptPromptBytes + outputLimit + MESSAGE_FRAMING_RESERVE > effectiveContextWindow()) {
                     return AcceptanceFeedback.unavailable(criteria,
                             "llm_judge 完整重评协议与原始证据超出上下文预算；证据保持不变，尚未验证");
                 }
                 List<ChatMessage> messages = List.of(SystemMessage.from(attemptInstructions), UserMessage.from(data));
-                var builder = ChatRequest.builder().messages(messages).maxOutputTokens(MAX_OUTPUT_TOKENS);
-                if (structuredJsonResponse) builder.responseFormat(ResponseFormat.JSON);
-                ChatRequest request = builder.build();
+                ChatRequest request = createJudgeRequest(judge, messages, outputLimit);
                 checkBudget(session, 0);
                 ChatResponse resp = modelCallControl == null ? judge.chat(request)
                         : modelCallControl.call(() -> judge.chat(request));
@@ -291,24 +299,67 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
                         executionControl == null ? null : executionControl.userId(session), input, output, 0);
                 String text = Objects.isNull(resp) || Objects.isNull(resp.aiMessage()) || Objects.isNull(resp.aiMessage().text())
                         ? "" : resp.aiMessage().text().trim();
-                AcceptanceFeedback.ParseResult parsed = AcceptanceFeedback.parseWithDiagnostic(text, criteria);
+                boolean outputTruncated = resp != null && resp.finishReason() == FinishReason.LENGTH;
+                AcceptanceFeedback.ParseResult parsed = outputTruncated
+                        ? new AcceptanceFeedback.ParseResult(AcceptanceFeedback.invalid(criteria,
+                            "LLM 语义验收输出达到 token 上限，回复不完整，尚未验证"), "OUTPUT_LENGTH", List.of())
+                        : AcceptanceFeedback.parseWithDiagnostic(text, criteria);
                 AcceptanceFeedback verdict = parsed.feedback();
                 if ((structuredJsonResponse || attempt > 0) && verdict.protocol() == AcceptanceFeedback.Protocol.LEGACY) {
                     verdict = AcceptanceFeedback.invalid(criteria, "LLM 语义验收回复格式无效，尚未验证：LEGACY_NOT_ALLOWED");
                     parsed = new AcceptanceFeedback.ParseResult(verdict, "LEGACY_NOT_ALLOWED", List.of());
                 }
-                log.info("llm_judge 判定协议 attempt={} code={} fields={} protocol={} responseChars={} responseSha256={} finishReason={}",
+                log.info("llm_judge 判定协议 attempt={} code={} fields={} protocol={} responseChars={} responseSha256={} finishReason={} thinkingChars={} outputTokens={} outputLimit={}",
                         attempt + 1, parsed.errorCode(), parsed.fields(), verdict.protocol(), text.length(), evidenceSha256(text),
-                        resp == null || resp.finishReason() == null ? "UNKNOWN" : resp.finishReason().name());
+                        resp == null || resp.finishReason() == null ? "UNKNOWN" : resp.finishReason().name(),
+                        resp == null || resp.aiMessage() == null || resp.aiMessage().thinking() == null
+                                ? 0 : resp.aiMessage().thinking().length(), output, outputLimit);
                 if (verdict.kind() != AcceptanceFeedback.FailureKind.INVALID_RESPONSE || attempt == 1) return verdict;
                 previous = parsed;
-                log.warn("llm_judge 回复格式无效，使用相同冻结证据重新评判一次");
+                if (outputTruncated) outputLimit = LENGTH_RETRY_OUTPUT_TOKENS;
+                log.warn("llm_judge 回复未形成完整判定，使用相同冻结证据重新评判一次 code={} outputLimit={}",
+                        parsed.errorCode(), outputLimit);
             }
             throw new IllegalStateException("unreachable judge retry state");
         } catch (Exception e) {
             ModelCallControl.rethrowIfStopped(e);
             log.warn("llm_judge 调用失败 type={}", e.getClass().getSimpleName());
             return AcceptanceFeedback.unavailable(criteria, "llm_judge 调用失败，原始证据保留，尚未验证");
+        }
+    }
+
+    /** Applies only the selected judge's documented provider parameters to this request. */
+    public ChatRequest createJudgeRequest(ChatModel judge, List<ChatMessage> messages, int outputLimit) {
+        if (officialDeepSeekJudge(judge)) {
+            // DeepSeek documents this Chat Completions field; SDK returnThinking/sendThinking
+            // only control response/history serialization and do not disable provider reasoning.
+            var parameters = OpenAiChatRequestParameters.builder().maxOutputTokens(outputLimit)
+                    .customParameters(Map.of("thinking", Map.of("type", "disabled")));
+            if (structuredJsonResponse) parameters.responseFormat(ResponseFormat.JSON);
+            return ChatRequest.builder().messages(messages).parameters(parameters.build()).build();
+        }
+        var builder = ChatRequest.builder().messages(messages).maxOutputTokens(outputLimit);
+        if (structuredJsonResponse) builder.responseFormat(ResponseFormat.JSON);
+        return builder.build();
+    }
+
+    private boolean officialDeepSeekJudge(ChatModel judge) {
+        if (dedicatedJudge == null) {
+            // ModelClientFactory sets this marker only after official DeepSeek endpoint validation.
+            // Require that exact bound model, so unrelated/global fallback models gain no fields.
+            return judge == EffectiveModelContext.currentChat() && EffectiveModelContext.currentSendThinking();
+        }
+        if (judge != dedicatedJudge || StringUtils.isBlank(judgeBaseUrl)) return false;
+        try {
+            URI uri = URI.create(judgeBaseUrl.trim());
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && "api.deepseek.com".equalsIgnoreCase(uri.getHost())
+                    && (uri.getPort() == -1 || uri.getPort() == 443)
+                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null
+                    && java.util.Set.of("", "/", "/v1", "/v1/")
+                            .contains(uri.getRawPath() == null ? "" : uri.getRawPath());
+        } catch (IllegalArgumentException invalid) {
+            return false;
         }
     }
 

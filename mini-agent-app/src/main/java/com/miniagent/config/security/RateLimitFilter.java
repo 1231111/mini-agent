@@ -28,8 +28,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Sliding-window rate limit per authenticated user (or IP if anonymous).
- * Frequent read-only task polling has a separate budget so UI refreshes cannot consume
- * the same budget as user-triggered requests.
+ * Task polling, inspector snapshots and known UI reads each have separate bounded
+ * budgets so page refreshes cannot consume the user-triggered request budget.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 20)
@@ -40,6 +40,21 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private static final String[] BACKGROUND_READ_PATHS = {
             "/api/conversations/*/task",
             "/api/conversations/*/inspector-snapshot"
+    };
+    /** Only these finite UI reads share the UI bucket; SSE and unknown GETs stay limited as requests. */
+    private static final String[] UI_READ_PATHS = {
+            "/api/conversations",
+            "/api/conversations/*",
+            "/api/conversations/*/messages",
+            "/api/conversations/*/workspace",
+            "/api/conversations/*/permission",
+            "/api/shell/status",
+            "/api/shell/tools",
+            "/api/shell/memory-insights",
+            "/api/trace-nodes",
+            "/api/model",
+            "/api/me/token-quota",
+            "/api/membership/current"
     };
 
     @Value("${agent.rate-limit.per-minute:60}")
@@ -225,6 +240,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         for (String pattern : BACKGROUND_READ_PATHS) {
             if (PATH_MATCHER.match(pattern, path)) return true;
         }
+        for (String pattern : UI_READ_PATHS) {
+            if (PATH_MATCHER.match(pattern, path)) return true;
+        }
         return false;
     }
 
@@ -252,6 +270,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
         if (PATH_MATCHER.match("/api/conversations/*/task", path)) {
             return "task";
+        }
+        for (String pattern : UI_READ_PATHS) {
+            if (PATH_MATCHER.match(pattern, path)) return "ui-read";
         }
         return "other";
     }

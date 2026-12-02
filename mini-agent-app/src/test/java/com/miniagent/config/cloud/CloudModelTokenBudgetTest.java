@@ -48,6 +48,27 @@ class CloudModelTokenBudgetTest {
         assertThat(state()).isEqualTo("DONE");verify(account).settleBudgetForAccount(9001L,id(),15L);
         assertThat(jdbc.queryForObject("SELECT actual_tokens FROM agent_model_budget_operations",Long.class)).isEqualTo(15);
     }
+    @Test void byokWithConfiguredAccountPreservesRequestWithoutReservationOrDurableOperation(){
+        var byok=new CloudModelTokenBudget(account,identities,jdbc,transactions,4096,new ModelBillingPolicy("byok"));
+        var permit=byok.reserve(request);
+        assertThat(permit.request()).isSameAs(request);
+        assertThat(permit.request().maxOutputTokens()).isEqualTo(9000);
+        permit.complete(response());permit.fail(new RuntimeException("provider failure"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM agent_model_budget_operations",Long.class)).isZero();
+        verifyNoInteractions(account,identities);
+    }
+    @Test void switchingToByokStillReconcilesAnExistingAccountSettlement(){
+        doThrow(new IllegalStateException("offline")).when(account).settleBudgetForAccount(anyLong(),anyString(),anyLong());
+        budget.reserve(request).complete(response());
+        assertThat(state()).isEqualTo("SETTLE_PENDING");
+        doReturn(new CloudMembershipClient.BudgetReceipt(id(),"SETTLED",10000,15))
+                .when(account).settleBudgetForAccount(eq(9001L),eq(id()),eq(15L));
+        clearInvocations(account,identities);
+        new CloudModelTokenBudget(account,identities,jdbc,transactions,4096,new ModelBillingPolicy("byok")).reconcile();
+        assertThat(state()).isEqualTo("DONE");
+        verify(account).settleBudgetForAccount(9001L,id(),15L);
+        verifyNoInteractions(identities);
+    }
     @Test void settlementIntentSurvivesOuterRollbackAndRetriesAfterRestart(){
         doThrow(new IllegalStateException("offline")).when(account).settleBudgetForAccount(anyLong(),anyString(),anyLong());
         new TransactionTemplate(transactions).executeWithoutResult(tx->{var permit=budget.reserve(request);permit.complete(response());tx.setRollbackOnly();});
