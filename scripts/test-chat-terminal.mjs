@@ -100,6 +100,13 @@ function createHarness() {
     };
 }
 
+function continuationStatusResponse(harness, overrides = {}) {
+    const progress = JSON.parse(JSON.stringify(harness.bot._taskProgressSnapshot));
+    Object.assign(progress, overrides);
+    return { ok: true, status: 200, headers: { get: () => 'application/json' },
+        json: async () => ({ success: true, data: { running: false, progress } }) };
+}
+
 {
     const h = createHarness();
     await consume(h, [
@@ -599,8 +606,9 @@ for (const partialAnswer of ['部分结果，尚未完成', '']) {
     const originalCard = h.bot.querySelector('.todo-panel');
     const oldAnswer = new Element(); oldAnswer.className = 'answer-stream';
     oldAnswer.textContent = '请确认后继续'; h.bot.appendChild(oldAnswer);
-    h.context.fetch = async (url, options) => {
+    h.context.fetch = async (url, options = {}) => {
         requests.push({ url, options });
+        if (options.method !== 'POST') return continuationStatusResponse(h);
         let used = false;
         return { ok: true, headers: { get: () => 'text/event-stream' }, body: { getReader: () => ({ async read() {
             if (used) return { done: true };
@@ -614,10 +622,13 @@ for (const partialAnswer of ['部分结果，尚未完成', '']) {
         } }) } };
     };
     await h.context.confirmTodoAndContinue(1, h.bot);
-    assert.equal(requests.length, 1);
-    assert.match(requests[0].url, /\/todos\/1\/continue$/);
-    assert.equal(requests[0].options.method, 'POST');
-    assert.deepEqual(JSON.parse(requests[0].options.body), { executionId: 'exec-confirm', version: 12 });
+    assert.equal(requests.length, 2);
+    assert.match(requests[0].url, /\/task$/);
+    assert.equal(requests[0].options.cache, 'no-store');
+    assert.equal(requests[0].options.headers.Accept, 'application/json');
+    assert.match(requests[1].url, /\/todos\/1\/continue$/);
+    assert.equal(requests[1].options.method, 'POST');
+    assert.deepEqual(JSON.parse(requests[1].options.body), { executionId: 'exec-confirm', version: 12 });
     assert.equal(echoes.length, 0);
     assert.equal(historyWrites.length, 0);
     assert.deepEqual(alerts, []);
@@ -629,38 +640,53 @@ for (const partialAnswer of ['部分结果，尚未完成', '']) {
 }
 
 {
-    const h = createHarness(), alerts = [];
+    const h = createHarness(), alerts = [], requests = [];
+    let statusReads = 0;
     h.context.confirmBody = h.bot; h.context.alert = text => alerts.push(text);
     vm.runInContext(`isStreaming = false; renderTaskProgress(confirmBody, [
         { id: 1, content: '检查文件', status: 'awaiting_confirm' }
     ], { executionId: 'exec-conflict', version: 8, status: 'WAITING', allowConfirm: true });`, h.context);
     const originalCard = h.bot.querySelector('.todo-panel');
-    h.context.fetch = async () => ({ ok: false, status: 409, headers: { get: () => 'application/json' },
-        text: async () => JSON.stringify({ message: '任务版本已变化' }) });
+    h.context.fetch = async (url, options = {}) => {
+        requests.push({ url, options });
+        if (options.method !== 'POST') {
+            return continuationStatusResponse(h, { version: ++statusReads === 1 ? 8 : 9 });
+        }
+        return { ok: false, status: 409, headers: { get: () => 'application/json' },
+            text: async () => JSON.stringify({ message: '任务版本已变化' }) };
+    };
     await h.context.confirmTodoAndContinue(1, h.bot);
     assert.equal(h.bot.querySelector('.todo-panel'), originalCard);
     assert.equal(h.bot.querySelectorAll('.todo-panel').length, 1);
     assert.match(alerts[0], /任务版本已变化/);
+    assert.equal(requests.filter(request => request.options.method === 'POST').length, 1);
+    assert.equal(statusReads, 2);
+    assert.equal(h.bot.dataset.taskProgressVersion, '9');
     assert.equal(vm.runInContext('isStreaming', h.context), false);
     console.log('PASS: rejected continuation preserves the existing card and unlocks confirmation controls');
 }
 
 {
-    const h = createHarness(); let requests = 0, release;
+    const h = createHarness(), requests = []; let release;
     h.context.confirmBody = h.bot; h.context.alert = () => {};
     vm.runInContext(`isStreaming = false; renderTaskProgress(confirmBody, [
         { id: 1, content: '核验原有文件', status: 'awaiting_confirm' }
     ], { executionId: 'exec-double', version: 12, status: 'WAITING', allowConfirm: true });`, h.context);
-    h.context.fetch = async () => {
-        requests++;
+    h.context.fetch = async (url, options = {}) => {
+        requests.push({ url, options });
+        if (options.method !== 'POST') return continuationStatusResponse(h);
         return await new Promise(resolve => { release = resolve; });
     };
     const first = h.context.confirmTodoAndContinue(1, h.bot);
+    await new Promise(resolve => setImmediate(resolve));
     await h.context.confirmTodoAndContinue(1, h.bot);
-    assert.equal(requests, 1);
+    assert.equal(requests.length, 2);
+    assert.equal(requests.filter(request => request.options.method === 'POST').length, 1);
     release({ ok: false, status: 409, headers: { get: () => 'application/json' },
         text: async () => JSON.stringify({ message: '已处理' }) });
     await first;
+    assert.equal(requests.length, 3);
+    assert.equal(requests.filter(request => request.options.method === 'POST').length, 1);
     assert.equal(h.bot.querySelectorAll('.todo-panel').length, 1);
     assert.equal(vm.runInContext('isStreaming', h.context), false);
     console.log('PASS: repeated confirmation clicks issue only one continuation request');
@@ -696,7 +722,7 @@ for (const partialAnswer of ['部分结果，尚未完成', '']) {
 }
 
 {
-    const h = createHarness(), alerts = [];
+    const h = createHarness(), alerts = [], requests = [];
     h.context.confirmBody = h.bot; h.context.alert = text => alerts.push(text);
     vm.runInContext(`isStreaming = false; renderTaskProgress(confirmBody, [
         { id: 1, content: '待确认节点', status: 'awaiting_confirm' }
@@ -704,14 +730,20 @@ for (const partialAnswer of ['部分结果，尚未完成', '']) {
     const originalCard = h.bot.querySelector('.todo-panel');
     const answer = new Element(); answer.className = 'answer-stream';
     answer.textContent = '已有验收结果'; h.bot.appendChild(answer);
-    h.context.fetch = async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' },
-        text: async () => JSON.stringify({ message: '请求未启动，请重试' }),
-        body: { getReader: () => { throw new Error('JSON cannot be read as SSE'); } } });
+    h.context.fetch = async (url, options = {}) => {
+        requests.push({ url, options });
+        if (options.method !== 'POST') return continuationStatusResponse(h);
+        return { ok: true, status: 200, headers: { get: () => 'application/json' },
+            text: async () => JSON.stringify({ message: '请求未启动，请重试' }),
+            body: { getReader: () => { throw new Error('JSON cannot be read as SSE'); } } };
+    };
     await h.context.confirmTodoAndContinue(1, h.bot);
     assert.equal(h.bot.querySelector('.todo-panel'), originalCard);
     assert.equal(h.bot.querySelector('.answer-stream'), answer);
     assert.equal(answer.textContent, '已有验收结果');
-    assert.equal(h.bot.dataset.taskStatus, undefined);
+    assert.equal(h.bot.dataset.taskStatus, 'WAITING');
+    assert.equal(requests.length, 3);
+    assert.equal(requests.filter(request => request.options.method === 'POST').length, 1);
     assert.equal(vm.runInContext('isStreaming', h.context), false);
     assert.match(alerts[0], /请求未启动/);
     console.log('PASS: a non-SSE continuation response preserves the original answer and card without false completion');

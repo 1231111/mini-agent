@@ -757,6 +757,8 @@ public class PlanningLoop {
 
         AcceptedNodeAnswer acceptedAnswer = null;
         int rounds = 0;
+        long acceptedCheckpoint = snap.graph().nodes().stream()
+                .filter(n -> n.status() == TaskNodeStatus.SUCCESS).count();
         boolean attemptedCancelledDependencyResume = false;
         Map<String, ProposalTurnPolicy.ProgressGuard> nodeProgressGuards = new HashMap<>();
         String acceptedCodeReviewHash = "";
@@ -775,6 +777,14 @@ public class PlanningLoop {
             if (!java.util.Objects.equals(admittedExecutionId, snap.executionId())
                     || !java.util.Objects.equals(admittedScopeId, snap.sessionId())) {
                 return RunOutcome.failed("任务执行已被新的任务接替，旧执行已停止。", "STALE_EXECUTION");
+            }
+            long completedAtCheckpoint = snap.graph().nodes().stream()
+                    .filter(n -> n.status() == TaskNodeStatus.SUCCESS).count();
+            if (completedAtCheckpoint > acceptedCheckpoint) {
+                // The scheduling guard bounds consecutive work without a verified
+                // checkpoint, not the number of stages in a long task.
+                acceptedCheckpoint = completedAtCheckpoint;
+                rounds = 1;
             }
             if (acceptedAnswer != null && !acceptedAnswer.matches(snap)) acceptedAnswer = null;
             unknownNode = unknownOutcomeNode(snap.graph());
@@ -1238,7 +1248,15 @@ public class PlanningLoop {
                         : todoProjector.submittedEvidence(sessionId, expectedTodoId);
                 NodeOutputBinder.Bound bound = NodeOutputBinder.bind(
                         node, "", step.messages(), judgeAnswer, step.structuredResult(),
-                        predecessorOutputs(g, proposal), expectedTodoId, submittedEvidence);
+                        predecessorOutputs(g, proposal), expectedTodoId, submittedEvidence, snap.executionId(),
+                        step.runtimeReceipts());
+                if (EvidenceRepairPolicy.active(snap, node.id())) {
+                    String mergedEvidence = ExecutionEvidence.mergeForAcceptance(node, snap.executionId(),
+                            node.output(), bound.evidence());
+                    Map<String, String> retainedBindings = new LinkedHashMap<>(node.outputBindings());
+                    bound.bindings().forEach(retainedBindings::putIfAbsent);
+                    bound = new NodeOutputBinder.Bound(mergedEvidence, retainedBindings);
+                }
                 StepEvaluator.EvalResult ev;
                 if (RunStatus.FAILURE.name().equals(step.endReason())) {
                     ev = StepEvaluator.EvalResult.fail("tool execution failed: " + clip(step.text(), 400));
@@ -1256,9 +1274,8 @@ public class PlanningLoop {
                         }
                     } else {
                         try (var ignored = SandboxValidationContext.bind(snap.executionId())) {
-                            ev = step.structuredResult() == null
-                                    ? stepEvaluator.evaluateAfterLoop(node, bound.evidence())
-                                    : stepEvaluator.evaluate(node, step.structuredResult(), bound.evidence());
+                            ev = stepEvaluator.evaluate(node, step.structuredResult(), bound.evidence(),
+                                    step.commandReceipts(), snap);
                         }
                     }
                 }
@@ -1268,7 +1285,7 @@ public class PlanningLoop {
                         && (feedback.repairableEvidence() || feedback.infrastructureFailure())) {
                     Map<String, Object> admission = feedback.repairableEvidence()
                             ? EvidenceRepairPolicy.admission(snap, node, feedback, bound.evidence(),
-                                    evidenceRepairPaths(snap, node)) : Map.of();
+                                    evidenceRepairPaths(snap, node, bound.evidence())) : Map.of();
                     if (!admission.isEmpty()) {
                         // The same node enters a restricted collection phase. Its product action,
                         // completed dependencies, bindings, and original receipt remain intact.
@@ -1362,7 +1379,9 @@ public class PlanningLoop {
                     g = g.replace(node.withStatus(TaskNodeStatus.FAILED)
                             .withToolStatus(failedCommand != null ? failedCommand.result().status() : step.structuredResult() == null
                                     ? null : step.structuredResult().status()).withError(failureReason)
-                            .withOutput(ExecutionEvidence.build(clip(failureReason, 400), step.messages()), bound.bindings()));
+                            .withOutput(feedback != null && StringUtils.isNotBlank(bound.evidence())
+                                    ? bound.evidence() : ExecutionEvidence.build(clip(failureReason, 400), step.messages()),
+                                    bound.bindings()));
                     // A later todo submission or read must not replace the real
                     // verifier failure with its own successful result. Classify
                     // the latest paired invocation of the frozen command first.
@@ -1625,12 +1644,21 @@ public class PlanningLoop {
                             List<ChatMessage> messages, ToolResult structuredResult, boolean toolAttempted,
                             com.miniagent.agent.core.ExecutionControl.StopReason controlStopReason,
                             boolean unknownOutcome,
-                            List<StepEvaluator.CommandReceipt> commandReceipts) {
+                            List<StepEvaluator.CommandReceipt> commandReceipts,
+                            List<AgentLoop.RuntimeToolReceipt> runtimeReceipts) {
+        StepExec(String text, String endReason, boolean drifted, String lastTool, ToolErrorCode lastErrorCode,
+                 List<ChatMessage> messages, ToolResult structuredResult, boolean toolAttempted,
+                 com.miniagent.agent.core.ExecutionControl.StopReason controlStopReason,
+                 boolean unknownOutcome, List<StepEvaluator.CommandReceipt> commandReceipts) {
+            this(text, endReason, drifted, lastTool, lastErrorCode, messages, structuredResult, toolAttempted,
+                    controlStopReason, unknownOutcome, commandReceipts, List.of());
+        }
         StepExec {
             messages = messages == null ? List.of() : List.copyOf(messages);
             controlStopReason = controlStopReason == null
                     ? com.miniagent.agent.core.ExecutionControl.StopReason.NONE : controlStopReason;
             commandReceipts = commandReceipts == null ? List.of() : List.copyOf(commandReceipts);
+            runtimeReceipts = runtimeReceipts == null ? List.of() : List.copyOf(runtimeReceipts);
         }
     }
 
@@ -1679,7 +1707,8 @@ public class PlanningLoop {
             TaskNode node = graph.byId(action.taskId());
             if (node == null) continue;
             NodeOutputBinder.Bound evidence = NodeOutputBinder.bind(
-                    node, "", step.messages(), "", step.structuredResult());
+                    node, "", step.messages(), "", step.structuredResult(), "", 0, "", snapshot.executionId(),
+                    step.runtimeReceipts());
             TaskNode stopped = node.withStatus(unknown ? TaskNodeStatus.OUTCOME_UNKNOWN : TaskNodeStatus.PENDING)
                     .withToolStatus(unknown ? com.miniagent.agent.tool.ToolStatus.UNKNOWN : null)
                     .withError(step.endReason() + ": " + clip(step.text(), AWAITING_HINT_CHARS))
@@ -2087,8 +2116,7 @@ public class PlanningLoop {
                     out = nodeExecutor.continueNode(chat, live, userMessage,
                             maxIter, taskPlan, evidenceStream);
                     runtimeToolReceipts.addAll(out.runtimeToolReceipts());
-                    if (runtimeToolReceipts.size() > 256)
-                        runtimeToolReceipts.subList(0, runtimeToolReceipts.size() - 256).clear();
+                    runtimeToolReceipts = new ArrayList<>(AgentLoop.boundedRuntimeToolReceipts(runtimeToolReceipts));
                     if (out.lastToolResult() != null) lastToolResult = out.lastToolResult();
                     toolAttempted |= !out.toolsInvoked().isEmpty() || out.lastToolResult() != null;
                     chunks++;
@@ -2099,7 +2127,7 @@ public class PlanningLoop {
                         : lastToolResult.errorCode(), out.messages(), lastToolResult, toolAttempted,
                         out.controlStopReason(),
                         out.unknownOutcome(),
-                        toolExecutionReceipts(out.messages(), runtimeToolReceipts));
+                        toolExecutionReceipts(out.messages(), runtimeToolReceipts), runtimeToolReceipts);
             } catch (RuntimeException ex) {
                 com.miniagent.agent.core.ModelCallControl.rethrowIfStopped(ex);
                 // A ReAct turn may already have dispatched tools before the caller
@@ -2204,7 +2232,8 @@ public class PlanningLoop {
                 invocation == null ? com.miniagent.agent.core.ExecutionControl.StopReason.NONE
                         : invocation.controlStopReason(),
                 result.status() == com.miniagent.agent.tool.ToolStatus.UNKNOWN,
-                commandReceipts);
+                commandReceipts, toolMessages.size() == 2 ? List.of(new AgentLoop.RuntimeToolReceipt(
+                        action.actionId(), action.tool(), json, result, result.legacyText())) : List.of());
     }
 
     private void captureAgentTranscript(List<ChatMessage> messages) {
@@ -2343,8 +2372,13 @@ public class PlanningLoop {
 
     /** Evidence collection can observe only the current node's declared files and dependency artifacts. */
     private static Set<String> evidenceRepairPaths(StateSnapshot snapshot, TaskNode node) {
+        return evidenceRepairPaths(snapshot, node, "");
+    }
+
+    static Set<String> evidenceRepairPaths(StateSnapshot snapshot, TaskNode node, String currentEvidence) {
         if (snapshot == null || node == null) return Set.of();
         LinkedHashSet<String> paths = new LinkedHashSet<>();
+        paths.addAll(EvidenceRepairPolicy.observedFilePaths(node, snapshot.executionId(), currentEvidence));
         LinkedHashSet<String> visited = new LinkedHashSet<>();
         java.util.ArrayDeque<String> pending = new java.util.ArrayDeque<>();
         pending.add(node.id());
@@ -2354,6 +2388,7 @@ public class PlanningLoop {
             TaskNode candidate = snapshot.graph().byId(id);
             if (candidate == null) continue;
             paths.addAll(declaredFilePaths(candidate));
+            paths.addAll(EvidenceRepairPolicy.observedFilePaths(candidate, snapshot.executionId(), candidate.output()));
             pending.addAll(candidate.dependsOn());
         }
         return Set.copyOf(paths);
@@ -2661,9 +2696,8 @@ public class PlanningLoop {
             metrics.recovery();
             return llm;
         }
-        boolean atLimit = RecoveryBudget.roundUsed(snap) >= properties.getMaxRecoveries()
-                || recoveryEngine.classCount(snap, dx.failureClass())
-                >= recoveryEngine.classLimit(dx.failureClass());
+        boolean atLimit = !RecoveryBudget.available(snap, snap.graph().byId(node.id()), dx,
+                properties.getMaxRecoveries(), recoveryEngine.classLimit(dx.failureClass()), false);
         if (!atLimit && dx.kind() == FailureKind.EVAL_FAILED
                 && dx.failureClass() == FailureClass.REWRITE_GRAPH) {
             // Missing planning infrastructure is not permission to replay the
@@ -2688,7 +2722,8 @@ public class PlanningLoop {
         }
         TaskGraph g = snap.graph().replace(
                 latest.withStatus(TaskNodeStatus.AWAITING_CONFIRM).withError(RecoveryBudget.EXHAUSTED_REASON + ": "
-                        + "本轮自动恢复额度已耗尽，已保留执行进度；请检查失败原因后明确继续。\n"
+                        + "当前冻结步骤连续恢复未取得已验收进展，或已达到配置的本轮硬限制；"
+                        + "已保留检查点和实际失败证据，请处理缺口后继续。\n"
                         + clip(dx.reason(), 2200)));
         Map<String, Object> blockedExecution = RecoveryBudget.prepare(snap);
         blockedExecution.put("recoveryBudgetBlocked", Map.of("reason", RecoveryBudget.EXHAUSTED_REASON,
@@ -2750,7 +2785,7 @@ public class PlanningLoop {
                 || currentFailedNode.status() == TaskNodeStatus.RUNNING
                 || currentFailedNode.toolStatus() == com.miniagent.agent.tool.ToolStatus.UNKNOWN)
             return RecoveryAttempt.notApplicable();
-        int used = RecoveryBudget.classUsed(snap, dx.failureClass());
+        int used = RecoveryBudget.classUsed(snap, currentFailedNode, dx);
         if (!replanBudgetAvailable(RecoveryBudget.roundUsed(snap), properties.getMaxRecoveries(),
                 used, recoveryEngine.classLimit(dx.failureClass()), dx.kind(), explicitUserResume)) {
             return RecoveryAttempt.notApplicable();
@@ -2960,7 +2995,7 @@ public class PlanningLoop {
         }
         boolean reservedExplicitResume = explicitUserResume && (dx.kind() == FailureKind.DEPENDENCY_FAILED
                 || dx.kind() == FailureKind.TOOL_BUDGET_EXHAUSTED);
-        Map<String, Object> exec = RecoveryBudget.consume(snap, dx.failureClass(), properties.getMaxRecoveries(),
+        Map<String, Object> exec = RecoveryBudget.consume(snap, currentFailedNode, dx, properties.getMaxRecoveries(),
                 recoveryEngine.classLimit(dx.failureClass()), reservedExplicitResume);
         exec = RecoveryRequirement.afterReplan(exec);
         if (waiting) {
@@ -3576,7 +3611,8 @@ public class PlanningLoop {
         boolean malformedCommand = false;
         if (runtimeReceipts != null) {
             for (AgentLoop.RuntimeToolReceipt receipt : runtimeReceipts) {
-                if (receipt == null || StringUtils.isBlank(receipt.callId())) continue;
+                if (receipt == null || !receipt.captureComplete() || !isCommandTool(receipt.toolName())
+                        || StringUtils.isBlank(receipt.callId())) continue;
                 if (runtimeById.putIfAbsent(receipt.callId(), receipt) != null)
                     ambiguousRuntime.add(receipt.callId());
             }

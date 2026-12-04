@@ -34,12 +34,13 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
     private static final int MAX_OBSERVATION_CHARS = 1_600;
     private static final int MAX_OBSERVATIONS = 128;
     private static final int MAX_PARSE_CHARS = 48_000;
+    private static final int MAX_FULL_OBSERVATIONS = 256;
 
     public ExecutionEvidence {
         observations = observations == null ? List.of() : List.copyOf(observations);
         modelClaims = modelClaims == null ? "" : modelClaims;
         completeness = completeness == null ? Completeness.unknown() : completeness;
-        if (observations.size() > MAX_OBSERVATIONS || modelClaims.length() > 24_000) {
+        if (observations.size() > MAX_FULL_OBSERVATIONS || modelClaims.length() > EvidenceSnapshotStore.MAX_BYTES) {
             throw new IllegalArgumentException("execution evidence exceeds bounds");
         }
     }
@@ -65,7 +66,7 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
      * bounded document or none of it; never truncate JSON before parsing it.
      */
     public static ExecutionEvidence fromEnvelope(String encoded) {
-        if (encoded == null || encoded.length() > MAX_PARSE_CHARS) return claims(encoded);
+        if (encoded == null || encoded.length() > EvidenceSnapshotStore.MAX_BYTES) return claims(encoded);
         try {
             JsonNode root = JSON.reader()
                     .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -75,6 +76,9 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
                     || !"EXECUTION_EVIDENCE".equals(root.path("kind").asText())
                     || !root.path("claims").isTextual() || !root.path("observations").isArray()
                     || !root.path("complete").isBoolean()) return claims(encoded);
+            boolean fullSnapshot = root.path("storageBacked").asBoolean(false);
+            if (!fullSnapshot && encoded.length() > MAX_PARSE_CHARS) return claims(encoded);
+            int observationLimit = fullSnapshot ? MAX_FULL_OBSERVATIONS : MAX_OBSERVATIONS;
             int calls = counter(root, "callCount"), paired = counter(root, "pairedCount");
             int unpairedCalls = counter(root, "unpairedCallCount"), unpairedResults = counter(root, "unpairedResultCount");
             int omitted = counter(root, "omittedObservationCount");
@@ -89,11 +93,11 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
                         || observation.resultMessageIndex() <= observation.callMessageIndex()
                         || CapabilityRegistry.FALLBACK_TOOL.equals(observation.toolName())
                         || !sequences.add(observation.sequence())) return claims(encoded);
-                if (observations.size() < MAX_OBSERVATIONS) observations.add(observation);
+                if (observations.size() < observationLimit) observations.add(observation);
                 else { omitted++; truncated = true; }
                 truncated |= observation.truncated();
             }
-            String claims = bounded(root.path("claims").asText(), 24_000);
+            String claims = fullSnapshot ? root.path("claims").asText() : bounded(root.path("claims").asText(), 24_000);
             boolean complete = root.path("complete").asBoolean() && !truncated
                     && !observations.isEmpty() && omitted == 0 && unpairedCalls == 0 && unpairedResults == 0;
             return new ExecutionEvidence(observations, claims,
@@ -201,6 +205,176 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
 
     static String buildSources(String claims, List<ChatMessage> messages, String hint) {
         return build(claims, capture(claims, messages, true, hint));
+    }
+
+    /** Runtime-only entry point; submitted evidence never supplies the outer reference or observations. */
+    static String buildForAcceptance(TaskNode node, String claims, List<ChatMessage> messages, boolean sources, String executionId,
+                                    List<com.miniagent.agent.core.AgentLoop.RuntimeToolReceipt> runtimeReceipts) {
+        try {
+            if (!EvidenceSnapshotStore.contextAvailable())
+                return sources ? buildSources(claims, messages, claims + " " + node.name()) : build(claims, messages);
+            if (runtimeReceipts != null && runtimeReceipts.stream().anyMatch(receipt -> !receipt.captureComplete()))
+                throw new EvidenceSnapshotStore.UnavailableException("本节点运行时证据捕获超出容量或未完整保留；已有产物保持不变，尚未验证");
+            return EvidenceSnapshotStore.publish(node, fullEnvelope(claims, messages, sources, node.name(), runtimeReceipts), executionId);
+        } catch (EvidenceSnapshotStore.UnavailableException unavailable) {
+            return serialize(Map.of("kind", "EXECUTION_EVIDENCE_REFERENCE", "schemaVersion", 1,
+                    "unavailable", unavailable.getMessage(), "nodeId", node.id()));
+        }
+    }
+
+    public static boolean hasSnapshotReference(String encoded) { return EvidenceSnapshotStore.isReference(encoded); }
+
+    public static String resolveForAcceptance(TaskNode node, String encoded) {
+        return EvidenceSnapshotStore.resolve(node, encoded);
+    }
+
+    public static String resolveForAcceptance(TaskNode node, String executionId, String encoded) {
+        return EvidenceSnapshotStore.resolve(node, executionId, encoded);
+    }
+
+    /**
+     * Same-node collection adds a new attempt; it never discards earlier actual
+     * observations or mistakes a model-supplied prior conclusion for a receipt.
+     */
+    public static String mergeForAcceptance(TaskNode node, String executionId, String previousEvidence, String currentEvidence) {
+        try {
+            if (!hasSnapshotReference(previousEvidence) || !hasSnapshotReference(currentEvidence))
+                throw new EvidenceSnapshotStore.UnavailableException("跨尝试验收需要两份可验证的运行时完整快照；旧说明不能提升为工具证据");
+            String previous = resolveForAcceptance(node, executionId, previousEvidence);
+            String current = resolveForAcceptance(node, executionId, currentEvidence);
+            if (previousEvidence.equals(currentEvidence)) return currentEvidence;
+            List<Map<String, Object>> attempts = new ArrayList<>();
+            List<Map<String, Object>> observations = new ArrayList<>();
+            int calls = 0, paired = 0, unmatchedCalls = 0, unmatchedResults = 0;
+            int nextSequence = 0, nextBatch = 0, nextMessage = 0;
+            boolean complete = true;
+            StringBuilder claims = new StringBuilder();
+            for (String encoded : List.of(previous, current)) {
+                JsonNode source = JSON.readTree(encoded);
+                if (!source.path("storageBacked").asBoolean(false) || !source.path("observations").isArray())
+                    throw new EvidenceSnapshotStore.UnavailableException("跨尝试原始快照协议无效，尚不能合并验收");
+                int attemptBase = attempts.size();
+                if (source.path("attempts").isArray()) {
+                    for (JsonNode prior : source.path("attempts")) {
+                        Map<String, Object> attempt = new LinkedHashMap<>();
+                        attempt.put("attemptIndex", attempts.size()); attempt.put("claims", prior.path("claims").asText());
+                        attempt.put("sourceSha256", prior.path("sourceSha256").asText()); attempts.add(attempt);
+                    }
+                } else {
+                    Map<String, Object> attempt = new LinkedHashMap<>();
+                    attempt.put("attemptIndex", attempts.size()); attempt.put("claims", source.path("claims").asText());
+                    attempt.put("sourceSha256", sha256(encoded)); attempts.add(attempt);
+                }
+                if (attempts.size() > 32) throw new EvidenceSnapshotStore.UnavailableException("同节点完整取证尝试超过 32 次，须保留证据后拆分节点");
+                int batchBase = nextBatch, messageBase = nextMessage;
+                for (JsonNode value : source.path("observations")) {
+                    Map<String, Object> observation = JSON.convertValue(value, new com.fasterxml.jackson.core.type.TypeReference<LinkedHashMap<String, Object>>() {});
+                    int batch = value.path("batch").asInt(-1), callIndex = value.path("callMessageIndex").asInt(-1);
+                    int resultIndex = value.path("resultMessageIndex").asInt(-1);
+                    if (batch < 0 || callIndex < 0 || resultIndex <= callIndex)
+                        throw new EvidenceSnapshotStore.UnavailableException("跨尝试回执缺少真实调用与结果配对顺序");
+                    observation.put("attemptIndex", attemptBase + value.path("attemptIndex").asInt(0));
+                    observation.put("sequence", nextSequence++); observation.put("batch", batchBase + batch);
+                    observation.put("callMessageIndex", messageBase + callIndex);
+                    observation.put("resultMessageIndex", messageBase + resultIndex);
+                    observations.add(observation);
+                    nextBatch = Math.max(nextBatch, batchBase + batch + 1);
+                    nextMessage = Math.max(nextMessage, messageBase + resultIndex + 2);
+                }
+                calls = Math.addExact(calls, counter(source, "callCount"));
+                paired = Math.addExact(paired, counter(source, "pairedCount"));
+                unmatchedCalls = Math.addExact(unmatchedCalls, counter(source, "unpairedCallCount"));
+                unmatchedResults = Math.addExact(unmatchedResults, counter(source, "unpairedResultCount"));
+                complete &= source.path("complete").asBoolean(false) && !source.path("truncated").asBoolean(false)
+                        && !source.path("claimsTruncated").asBoolean(false) && counter(source, "omittedObservationCount") == 0;
+            }
+            if (calls > MAX_FULL_OBSERVATIONS || observations.size() > MAX_FULL_OBSERVATIONS)
+                throw new EvidenceSnapshotStore.UnavailableException("跨尝试完整验收证据超过 256 次调用材料边界；原快照保留");
+            for (Map<String, Object> attempt : attempts)
+                claims.append("【运行时取证尝试 ").append(attempt.get("attemptIndex")).append(" 的提交说明】\n")
+                        .append(attempt.get("claims")).append('\n');
+            Map<String, Object> merged = new LinkedHashMap<>();
+            merged.put("schemaVersion", 1); merged.put("kind", "EXECUTION_EVIDENCE"); merged.put("storageBacked", true);
+            merged.put("observationBasis", "RUNTIME_PAIRED_ATTEMPTS");
+            merged.put("attemptOrder", "Each attemptIndex is a separate runtime collection; cross-attempt order is attempt order, not one model turn.");
+            merged.put("attempts", attempts); merged.put("claims", claims.toString());
+            merged.put("claimsSha256", sha256(claims.toString())); merged.put("claimsTruncated", false);
+            merged.put("observations", observations); merged.put("callCount", calls); merged.put("pairedCount", paired);
+            merged.put("unpairedCallCount", unmatchedCalls); merged.put("unpairedResultCount", unmatchedResults);
+            merged.put("omittedObservationCount", Math.max(0, paired - observations.size())); merged.put("truncated", false);
+            merged.put("complete", complete && calls == paired && unmatchedCalls == 0 && unmatchedResults == 0);
+            return EvidenceSnapshotStore.publish(node, serialize(merged), executionId);
+        } catch (EvidenceSnapshotStore.UnavailableException unavailable) {
+            return serialize(Map.of("kind", "EXECUTION_EVIDENCE_REFERENCE", "schemaVersion", 1,
+                    "unavailable", unavailable.getMessage(), "nodeId", node.id()));
+        } catch (Exception unavailable) {
+            return serialize(Map.of("kind", "EXECUTION_EVIDENCE_REFERENCE", "schemaVersion", 1,
+                    "unavailable", "跨尝试完整材料无法可靠合并；原始快照保留，尚未验证", "nodeId", node.id()));
+        }
+    }
+
+    /** Exact full current-turn receipt set, independently bounded from the compact diagnostic view. */
+    private static String fullEnvelope(String claims, List<ChatMessage> messages, boolean sources, String hint,
+                                       List<com.miniagent.agent.core.AgentLoop.RuntimeToolReceipt> runtimeReceipts) {
+        List<ChatMessage> current = currentTurn(messages);
+        Map<String, com.miniagent.agent.core.AgentLoop.RuntimeToolReceipt> originals = new LinkedHashMap<>();
+        if (runtimeReceipts != null) for (var receipt : runtimeReceipts) {
+            if (originals.putIfAbsent(receipt.callId(), receipt) != null)
+                throw new EvidenceSnapshotStore.UnavailableException("原始工具回执调用身份重复，无法建立唯一配对");
+        }
+        Map<String, Call> calls = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>(), duplicates = new HashSet<>();
+        List<Map<String, Object>> observations = new ArrayList<>();
+        int callCount = 0, paired = 0, unmatched = 0, sequence = 0, batch = 0, index = 0;
+        long characters = sanitized(claims).length();
+        for (ChatMessage message : current) {
+            if (message instanceof AiMessage assistant && assistant.hasToolExecutionRequests()) {
+                for (ToolExecutionRequest request : assistant.toolExecutionRequests()) {
+                    if (request == null || StringUtils.isBlank(request.id()) || CapabilityRegistry.FALLBACK_TOOL.equals(request.name())) continue;
+                    if (++callCount > MAX_FULL_OBSERVATIONS) throw new EvidenceSnapshotStore.UnavailableException("本节点完整证据调用数超过 256，需有界拆分取证节点");
+                    if (!seen.add(request.id())) { duplicates.add(request.id()); calls.remove(request.id()); continue; }
+                    calls.put(request.id(), new Call(sequence++, batch, index, request));
+                }
+                batch++;
+            } else if (message instanceof ToolExecutionResultMessage result && !CapabilityRegistry.FALLBACK_TOOL.equals(result.toolName())) {
+                Call call = calls.remove(result.id());
+                if (call == null || duplicates.contains(result.id()) || !StringUtils.equals(call.request().name(), result.toolName())) { unmatched++; index++; continue; }
+                String raw = Objects.requireNonNullElse(result.text(), "");
+                var original = originals.remove(result.id());
+                if (original != null) {
+                    if (!original.toolName().equals(result.toolName()) || !original.arguments().equals(call.request().arguments())
+                            || !(original.visibleText().equals(raw) || original.result().legacyText().equals(raw)))
+                        throw new EvidenceSnapshotStore.UnavailableException("原始工具回执与本轮调用或模型可见返回无法唯一配对");
+                    raw = original.result().legacyText();
+                }
+                String receipt = sanitized(raw);
+                String arguments = sanitized(call.request().arguments());
+                characters += (long) receipt.length() + arguments.length();
+                if (characters > EvidenceSnapshotStore.MAX_BYTES) throw new EvidenceSnapshotStore.UnavailableException("本节点完整证据超过持久化材料边界；原始回执未被裁剪冒充完整");
+                ToolResult parsed = ToolResult.fromLegacy(raw);
+                Map<String, Object> observation = new LinkedHashMap<>();
+                observation.put("toolName", call.request().name()); observation.put("arguments", arguments);
+                observation.put("status", parsed.status().name()); observation.put("receipt", receipt);
+                observation.put("sequence", call.sequence()); observation.put("batch", call.batch());
+                observation.put("callMessageIndex", call.messageIndex()); observation.put("resultMessageIndex", index);
+                observation.put("errorCode", parsed.errorCode().name()); observation.put("success", parsed.isSuccess());
+                observation.put("truncated", false); observation.put("resultSha256", sha256(raw));
+                observation.put("sourceExcerpt", sources && parsed.isSuccess()
+                        ? Objects.requireNonNullElse(FactualEvidencePolicy.sourceReceipt(call.request().name(), call.request().arguments(), raw, hint), "") : "");
+                observations.add(observation); paired++;
+            }
+            index++;
+        }
+        observations.sort(java.util.Comparator.comparingInt(value -> (Integer) value.get("sequence")));
+        if (!originals.isEmpty()) throw new EvidenceSnapshotStore.UnavailableException("本轮原始工具回执缺少配对调用，完整材料尚不能核验");
+        Map<String, Object> full = new LinkedHashMap<>();
+        full.put("schemaVersion", 1); full.put("kind", "EXECUTION_EVIDENCE"); full.put("storageBacked", true);
+        full.put("claims", sanitized(claims)); full.put("claimsSha256", sha256(claims)); full.put("claimsTruncated", false);
+        full.put("observations", observations); full.put("callCount", callCount); full.put("pairedCount", paired);
+        full.put("unpairedCallCount", Math.max(0, callCount - paired)); full.put("unpairedResultCount", unmatched);
+        full.put("omittedObservationCount", 0); full.put("truncated", false);
+        full.put("complete", !observations.isEmpty() && callCount == paired && unmatched == 0);
+        return serialize(full);
     }
 
     private static String build(String claims, Capture captured) {
@@ -332,6 +506,7 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
     }
 
     /** Metadata lets a judge verify invocation and result order, not array order alone. */
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(value = "attemptIndex")
     public record Observation(String toolName, String arguments, String status, String receipt,
                               int sequence, int batch, int callMessageIndex, int resultMessageIndex,
                               String errorCode, boolean success, boolean truncated, String resultSha256,
@@ -345,8 +520,8 @@ public record ExecutionEvidence(List<Observation> observations, String modelClai
             resultSha256 = Objects.requireNonNullElse(resultSha256, "").trim();
             sourceExcerpt = Objects.requireNonNullElse(sourceExcerpt, "");
             if (StringUtils.isBlank(toolName) || toolName.length() > 120
-                    || arguments.length() > 8_000 || status.length() > 64
-                    || receipt.length() > 24_000 || errorCode.length() > 64 || sourceExcerpt.length() > 1_600) {
+                    || arguments.length() > EvidenceSnapshotStore.MAX_BYTES || status.length() > 64
+                    || receipt.length() > EvidenceSnapshotStore.MAX_BYTES || errorCode.length() > 64 || sourceExcerpt.length() > 1_600) {
                 throw new IllegalArgumentException("invalid execution observation");
             }
         }

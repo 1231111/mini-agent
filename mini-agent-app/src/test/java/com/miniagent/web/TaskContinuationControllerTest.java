@@ -68,4 +68,41 @@ class TaskContinuationControllerTest {
         verify(chats).confirmAndContinue(7L, "owned-session", 2, "original-execution", 5L);
         verifyNoMoreInteractions(chats);
     }
+
+    @Test void stableNodeIdentityIsPassedAlongsideTheExactVersion() throws Exception {
+        when(chats.confirmAndContinue(7L, "owned-session", 2, "original-execution", 5L, "work", 3L))
+                .thenReturn(new SseEmitter(0L));
+        mvc.perform(post(PATH).requestAttr(JwtSessionService.ATTR_PRINCIPAL, USER)
+                .contentType(MediaType.APPLICATION_JSON).accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON)
+                .content("{\"executionId\":\"original-execution\",\"version\":5,\"nodeId\":\"work\",\"planVersion\":3}"))
+                .andExpect(status().isOk()).andExpect(request().asyncStarted());
+        verify(chats).confirmAndContinue(7L, "owned-session", 2, "original-execution", 5L, "work", 3L);
+    }
+
+    @Test void nodeIdentityMustBeSuppliedAsAValidPair() throws Exception {
+        for (String extra : new String[]{",\"nodeId\":\"work\"", ",\"planVersion\":3",
+                ",\"nodeId\":\"\",\"planVersion\":3", ",\"nodeId\":\"work\",\"planVersion\":0"}) {
+            mvc.perform(post(PATH).requestAttr(JwtSessionService.ATTR_PRINCIPAL, USER)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"executionId\":\"original-execution\",\"version\":5" + extra + "}"))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(chats);
+    }
+
+    @Test void conflictReasonRemainsJsonForBothMixedAndLegacySseOnlyAcceptHeaders() throws Exception {
+        mvc = MockMvcBuilders.standaloneSetup(new TaskContinuationController(chats, authorization))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        when(chats.confirmAndContinue(7L, "owned-session", 2, "original-execution", 5L))
+                .thenThrow(new ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+                        "任务状态版本已变化，请刷新任务卡后重新确认。"));
+        for (String accept : new String[]{"text/event-stream", "text/event-stream, application/json"}) {
+            mvc.perform(post(PATH).requestAttr(JwtSessionService.ATTR_PRINCIPAL, USER)
+                    .contentType(MediaType.APPLICATION_JSON).header("Accept", accept)
+                    .content("{\"executionId\":\"original-execution\",\"version\":5}"))
+                    .andExpect(status().isConflict()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                    .andExpect(jsonPath("$.message").value("任务状态版本已变化，请刷新任务卡后重新确认。"))
+                    .andExpect(request().asyncNotStarted());
+        }
+    }
 }

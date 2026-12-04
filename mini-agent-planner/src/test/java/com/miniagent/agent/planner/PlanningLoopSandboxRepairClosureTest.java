@@ -123,7 +123,7 @@ class PlanningLoopSandboxRepairClosureTest {
             Files.writeString(workspace.resolve("solution.py"), BROKEN_SOURCE);
             Files.writeString(workspace.resolve("test_solution.py"), TEST_SOURCE);
             Scenario scenario = new Scenario(workspace);
-            scenario.properties.setMaxRecoveries(0);
+            disableOrdinaryRecovery(scenario.properties);
 
             PlanningLoop.RunOutcome outcome;
             try (RecoveryBudget.Scope ignored = RecoveryBudget.bindRound("sandbox-repair-user", true)) {
@@ -176,7 +176,7 @@ class PlanningLoopSandboxRepairClosureTest {
             Files.writeString(workspace.resolve("solution.py"), BROKEN_SOURCE);
             Files.writeString(workspace.resolve("test_solution.py"), TEST_SOURCE);
             Scenario scenario = new Scenario(workspace);
-            scenario.properties.setMaxRecoveries(0);
+            disableOrdinaryRecovery(scenario.properties);
             ToolResult legacy;
             if (change.equals("timeout")) {
                 legacy = ToolResult.failure(ToolErrorCode.TIMEOUT, "fixture timeout", false);
@@ -224,6 +224,15 @@ class PlanningLoopSandboxRepairClosureTest {
             ExecutionTurnContext.clear();
             PermissionContext.clear();
         }
+    }
+
+    private static void disableOrdinaryRecovery(PlannerProperties properties) {
+        // This contract fixture verifies rejection, without entering a repair scenario.
+        // maxRecoveries=0 disables the aggregate cap; class limits disable recovery.
+        properties.setMaxLocalRepair(0);
+        properties.setMaxReplaceTool(0);
+        properties.setMaxRewriteGraph(0);
+        properties.setMaxReviseGoal(0);
     }
 
     private static final class Scenario {

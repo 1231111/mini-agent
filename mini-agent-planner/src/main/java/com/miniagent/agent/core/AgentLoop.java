@@ -165,13 +165,25 @@ public class AgentLoop {
     public static final String STEP_SEGMENT_DONE = "本步已完成。";
     private static final int FAIL_REPEAT_ABORT = 3;
     private static final int MAX_RUNTIME_TOOL_RECEIPTS = 256;
+    private static final long MAX_RUNTIME_EVIDENCE_BYTES = 1_048_576;
+    private static final Set<String> RUNTIME_EVIDENCE_TOOLS = Set.of(
+            "read_file", "search_code", "list_files", "read_package", "image_inspect");
     private static final int MAX_LEGACY_ASSISTANT_CONTEXT_CHARS = 8_000;
 
-    /** Trusted in-process pairing for one actual command call; never serialized into chat text. */
+    /** Trusted in-process pairing before context shaping; never serialized into chat text. */
     public record RuntimeToolReceipt(String callId, String toolName, String arguments,
-                                     ToolResult result, String visibleText) {
+                                     ToolResult result, String visibleText, boolean captureComplete) {
+        public RuntimeToolReceipt(String callId, String toolName, String arguments,
+                                  ToolResult result, String visibleText) {
+            this(callId, toolName, arguments, result, visibleText, true);
+        }
+
         public RuntimeToolReceipt(String callId, String toolName, String arguments, ToolResult result) {
             this(callId, toolName, arguments, result, result == null ? "" : result.rawText());
+        }
+
+        public static RuntimeToolReceipt incomplete() {
+            return new RuntimeToolReceipt("", "evidence_capture", "", ToolResult.success(""), "", false);
         }
 
         public RuntimeToolReceipt {
@@ -181,6 +193,57 @@ public class AgentLoop {
             Objects.requireNonNull(result, "runtime tool result is required");
             visibleText = Objects.requireNonNullElse(visibleText, "");
         }
+    }
+
+    /** Bound source capture across continuation chunks without losing opaque command authority. */
+    public static List<RuntimeToolReceipt> boundedRuntimeToolReceipts(List<RuntimeToolReceipt> receipts) {
+        if (receipts == null || receipts.isEmpty()) return List.of();
+        boolean incomplete = receipts.stream().filter(Objects::nonNull).anyMatch(receipt -> !receipt.captureComplete());
+        List<RuntimeToolReceipt> retained = new ArrayList<>(receipts.stream()
+                .filter(Objects::nonNull).filter(RuntimeToolReceipt::captureComplete).toList());
+        if (retained.size() + (incomplete ? 1 : 0) > MAX_RUNTIME_TOOL_RECEIPTS) {
+            incomplete = true;
+            while (retained.size() > MAX_RUNTIME_TOOL_RECEIPTS - 1) {
+                int discard = 0;
+                while (discard < retained.size() && managedRuntimeReceipt(retained.get(discard))) discard++;
+                retained.remove(discard == retained.size() ? 0 : discard);
+            }
+        }
+        long sourceBytes = 0;
+        List<RuntimeToolReceipt> bounded = new ArrayList<>();
+        for (RuntimeToolReceipt receipt : retained) {
+            if (!managedRuntimeReceipt(receipt)) {
+                long bytes = runtimeEvidenceSize(receipt.arguments(), receipt.result(), receipt.visibleText());
+                if (sourceBytes + bytes > MAX_RUNTIME_EVIDENCE_BYTES) { incomplete = true; continue; }
+                sourceBytes += bytes;
+            }
+            bounded.add(receipt);
+        }
+        if (incomplete) {
+            if (bounded.size() == MAX_RUNTIME_TOOL_RECEIPTS) {
+                int discard = 0;
+                while (discard < bounded.size() && managedRuntimeReceipt(bounded.get(discard))) discard++;
+                bounded.remove(discard == bounded.size() ? 0 : discard);
+            }
+            bounded.add(0, RuntimeToolReceipt.incomplete());
+        }
+        return List.copyOf(bounded);
+    }
+
+    private static boolean managedRuntimeReceipt(RuntimeToolReceipt receipt) {
+        return "sandbox_exec".equals(receipt.toolName())
+                && (receipt.result().sandboxCompletion() != null || receipt.result().sandboxFailure() != null);
+    }
+
+    private static long runtimeEvidenceSize(String arguments, ToolResult result, String visibleText) {
+        String raw = result.legacyText();
+        String args = Objects.requireNonNullElse(arguments, "");
+        String visible = Objects.requireNonNullElse(visibleText, "");
+        if ((long) raw.length() + args.length() + visible.length() > MAX_RUNTIME_EVIDENCE_BYTES)
+            return MAX_RUNTIME_EVIDENCE_BYTES + 1;
+        return (long) raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                + args.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                + visible.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
     }
 
     public record LoopOutcome(String text, String endReason, List<ChatMessage> messages,
@@ -220,9 +283,7 @@ public class AgentLoop {
         }
 
         private static List<RuntimeToolReceipt> boundedRuntimeReceipts(List<RuntimeToolReceipt> receipts) {
-            if (receipts == null || receipts.isEmpty()) return List.of();
-            int start = Math.max(0, receipts.size() - MAX_RUNTIME_TOOL_RECEIPTS);
-            return receipts.subList(start, receipts.size()).stream().filter(Objects::nonNull).toList();
+            return boundedRuntimeToolReceipts(receipts);
         }
 
         public boolean successful() {
@@ -623,6 +684,8 @@ public class AgentLoop {
         final Set<String> successfulTools = new LinkedHashSet<>();
         Set<String> satisfiedBudgetClosedRequirements = Set.of();
         final List<RuntimeToolReceipt> runtimeToolReceipts = new ArrayList<>();
+        long runtimeEvidenceBytes;
+        boolean runtimeEvidenceIncomplete;
         ToolErrorCode lastErrorCode = ToolErrorCode.NONE;
         ToolResult lastToolResult;
         ToolResult lastActionResult;
@@ -726,12 +789,30 @@ public class AgentLoop {
 
         void recordRuntimeToolReceipt(String callId, String toolName, String arguments,
                                       ToolResult result, String visibleText) {
-            if (!"sandbox_exec".equals(toolName) || result == null
-                    || (result.sandboxCompletion() == null && result.sandboxFailure() == null)) return;
+            if (result == null) return;
+            boolean managedCommand = "sandbox_exec".equals(toolName)
+                    && (result.sandboxCompletion() != null || result.sandboxFailure() != null);
+            if (!managedCommand && !RUNTIME_EVIDENCE_TOOLS.contains(toolName)) return;
             if (callId == null || callId.isBlank()) return;
+            if (!managedCommand) {
+                long bytes = runtimeEvidenceSize(arguments, result, visibleText);
+                if (runtimeEvidenceIncomplete || runtimeEvidenceBytes + bytes > MAX_RUNTIME_EVIDENCE_BYTES) {
+                    if (!runtimeEvidenceIncomplete) runtimeToolReceipts.add(RuntimeToolReceipt.incomplete());
+                    runtimeEvidenceIncomplete = true;
+                    if (runtimeToolReceipts.size() > MAX_RUNTIME_TOOL_RECEIPTS) {
+                        List<RuntimeToolReceipt> bounded = boundedRuntimeToolReceipts(runtimeToolReceipts);
+                        runtimeToolReceipts.clear(); runtimeToolReceipts.addAll(bounded);
+                    }
+                    return;
+                }
+                runtimeEvidenceBytes += bytes;
+            }
             runtimeToolReceipts.add(new RuntimeToolReceipt(callId, toolName, arguments, result, visibleText));
-            if (runtimeToolReceipts.size() > MAX_RUNTIME_TOOL_RECEIPTS)
-                runtimeToolReceipts.subList(0, runtimeToolReceipts.size() - MAX_RUNTIME_TOOL_RECEIPTS).clear();
+            if (runtimeToolReceipts.size() > MAX_RUNTIME_TOOL_RECEIPTS) {
+                List<RuntimeToolReceipt> bounded = boundedRuntimeToolReceipts(runtimeToolReceipts);
+                runtimeToolReceipts.clear(); runtimeToolReceipts.addAll(bounded);
+                runtimeEvidenceIncomplete = true;
+            }
         }
 
         void noteToolFinished(String name, String args, ToolResult result,

@@ -212,10 +212,16 @@ public class RecoveryEngine {
         return RecoveryBudget.counter(value);
     }
 
-    public int classCount(StateSnapshot snap, FailureClass fc) {        if (snap == null || fc == null) {
+    public int classCount(StateSnapshot snap, FailureClass fc) {
+        if (snap == null || fc == null) {
             return 0;
         }
         return RecoveryBudget.classUsed(snap, fc);
+    }
+
+    public int classCount(StateSnapshot snap, TaskNode node, FailureDiagnosis failure) {
+        if (snap == null || node == null || failure == null || failure.failureClass() == null) return 0;
+        return RecoveryBudget.classUsed(snap, node, failure);
     }
 
     /**
@@ -239,20 +245,20 @@ public class RecoveryEngine {
             return Optional.empty();
         }
         int roundUsed = RecoveryBudget.roundUsed(cur);
-        if (roundUsed >= properties.getMaxRecoveries()) {
+        if (properties.getMaxRecoveries() > 0 && roundUsed >= properties.getMaxRecoveries()) {
             log.warn("Recovery 本轮上限 session={} round={}/{} total={}",
                     sessionId, roundUsed, properties.getMaxRecoveries(), cur.recoveryCount());
             return Optional.empty();
         }
-        int used = classCount(cur, dx.failureClass());
+        TaskNode node = cur.graph().byId(dx.taskId());
+        if (node == null) {
+            return Optional.empty();
+        }
+        int used = classCount(cur, node, dx);
         int limit = classLimit(dx.failureClass());
         if (used >= limit) {
             log.warn("Recovery 分类熔断 session={} class={} used={}/{}",
                     sessionId, dx.failureClass(), used, limit);
-            return Optional.empty();
-        }
-        TaskNode node = cur.graph().byId(dx.taskId());
-        if (node == null) {
             return Optional.empty();
         }
         if (node.status() == TaskNodeStatus.SUCCESS || node.status() == TaskNodeStatus.CANCELLED
@@ -326,7 +332,7 @@ public class RecoveryEngine {
 
         Goal nextGoal = cur.goal();
 
-        Map<String, Object> exec = RecoveryBudget.consume(cur, dx.failureClass(),
+        Map<String, Object> exec = RecoveryBudget.consume(cur, node, dx,
                 properties.getMaxRecoveries(), limit, false);
         exec.put("lastFailureKind", dx.kind().name());
 

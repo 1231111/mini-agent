@@ -167,6 +167,32 @@ async function sendChatPost(text, sessionId, files, refs, botBody, questionCard)
     }
 }
 
+/** Refresh only the server-owned execution; never relabel an old card as a new task. */
+function applyContinuationTaskStatus(botBody, status, expectedExecutionId) {
+    const progress = status && status.progress;
+    if (!progress || !Array.isArray(progress.items)) return false;
+    if (String(progress.executionId || '') !== expectedExecutionId) {
+        const previous = botBody._taskProgressSnapshot;
+        if (previous) renderTaskProgress(botBody, previous.items, { ...previous, live: false, allowConfirm: false });
+        if (pendingTodoConfirm && pendingTodoConfirm.botBody === botBody) pendingTodoConfirm = null;
+        refreshConfirmBanner();
+        if (typeof restoreCurrentTaskState === 'function') restoreCurrentTaskState(status);
+        return false;
+    }
+    const version = Number(progress.version);
+    const displayedVersion = Number(botBody.dataset.taskProgressVersion);
+    if (!Number.isSafeInteger(version) || version < 0
+            || Number.isFinite(displayedVersion) && version < displayedVersion) return false;
+    const waiting = !status.running && String(progress.status || '').toUpperCase() === 'WAITING';
+    botBody.dataset.taskStatus = progress.status || '';
+    botBody.dataset.taskReason = progress.reason || '';
+    renderTaskProgress(botBody, progress.items, { ...progress, live: !!status.running,
+        waiting, allowConfirm: waiting });
+    syncPendingConfirm(waiting ? progress.items : [], { botBody,
+        executionId: expectedExecutionId, version });
+    return true;
+}
+
 /** Confirm and resume the same DAG without manufacturing a conversation turn. */
 async function continueTodoStream(id, sessionId, botBody) {
     if (isStreaming) return;
@@ -176,19 +202,53 @@ async function continueTodoStream(id, sessionId, botBody) {
         && loadEpoch === window._msgLoadEpoch && epoch === streamEpoch;
     const executionId = String(botBody.dataset.executionId || '');
     const version = Number(botBody.dataset.taskProgressVersion);
-    if (!executionId || !Number.isFinite(version)) {
+    const displayed = botBody._taskProgressSnapshot;
+    const clicked = displayed && Array.isArray(displayed.items)
+        ? displayed.items.find(item => String(item.id) === String(id)) : null;
+    if (!executionId || !Number.isSafeInteger(version) || version < 0
+            || !clicked || clicked.status !== 'awaiting_confirm') {
         alert('任务状态不完整，请刷新当前任务后重试。');
         return;
     }
+    const nodeId = String(clicked.nodeId || '');
+    const planVersion = Number(clicked.planVersion);
+    const hasNodeIdentity = !!nodeId && Number.isSafeInteger(planVersion) && planVersion > 0;
     botBody._resumeExistingTask = true;
+    botBody._continuationEpoch = epoch;
     botBody.classList.add('streaming');
     setStreaming(true);
+    let posted = false;
+    const fetchStatus = async () => {
+        const response = await fetch('/api/conversations/' + encodeURIComponent(sessionId) + '/task', {
+            headers: { 'Accept': 'application/json' }, cache: 'no-store'
+        });
+        if (!response.ok) throw new Error(await chatHttpErrorMessage(response));
+        return await apiJson(response);
+    };
     try {
+        const status = await fetchStatus();
+        if (!isCurrent() || !botBody.isConnected) return;
+        const progress = status && status.progress;
+        if (!applyContinuationTaskStatus(botBody, status, executionId))
+            throw new Error('原任务执行已变化，请查看最新任务卡后重新确认。');
+        const current = progress.items.find(item => hasNodeIdentity
+            ? String(item.nodeId || '') === nodeId && Number(item.planVersion) === planVersion
+            : String(item.id) === String(id) && item.content === clicked.content);
+        if (status.running) throw new Error('任务正在运行，请勿重复确认。');
+        if (!current || current.status !== 'awaiting_confirm'
+                || String(progress.status || '').toUpperCase() !== 'WAITING'
+                || !hasNodeIdentity && Number(progress.version) !== version)
+            throw new Error('待确认步骤或计划已变化，请查看最新步骤后重新确认。');
+        const confirmation = { executionId, version: Number(progress.version) };
+        // Legacy projections can be confirmed only against the exact displayed
+        // version. They cannot silently authorize a replacement or renumbered node.
+        if (hasNodeIdentity) Object.assign(confirmation, { nodeId, planVersion });
+        posted = true;
         const resp = await fetch('/api/conversations/' + encodeURIComponent(sessionId)
-                + '/todos/' + encodeURIComponent(id) + '/continue', {
+                + '/todos/' + encodeURIComponent(current.id) + '/continue', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-            body: JSON.stringify({ executionId, version })
+            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json' },
+            body: JSON.stringify(confirmation)
         });
         if (!isCurrent()) {
             if (resp.body) await resp.body.cancel().catch(() => {});
@@ -206,12 +266,27 @@ async function continueTodoStream(id, sessionId, botBody) {
         if (!isCurrent()) return;
         // Retain the original progress/answer when admission fails; a failed
         // control request must never erase the task card or imply completion.
+        // A competing update may have won after the preflight read. Refresh the
+        // original card, but never retry the POST or confirm a different node.
+        if (posted) {
+            try {
+                const status = await fetchStatus();
+                if (!isCurrent() || !botBody.isConnected) return;
+                applyContinuationTaskStatus(botBody, status, executionId);
+            } catch (_) { /* Retain the last verified card when refresh is unavailable. */ }
+        }
+        if (!isCurrent()) return;
         alert('继续执行失败：' + err.message);
         botBody.classList.remove('streaming');
         setStreaming(false);
         refreshInspectorFromChatStream();
     } finally {
-        delete botBody._resumeExistingTask;
+        if (botBody._continuationEpoch === epoch) {
+            delete botBody._continuationEpoch;
+            delete botBody._resumeExistingTask;
+            botBody.classList.remove('streaming');
+            if (isCurrent() && isStreaming) setStreaming(false);
+        }
     }
 }
 

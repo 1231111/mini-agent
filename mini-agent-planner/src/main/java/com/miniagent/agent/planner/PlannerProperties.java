@@ -41,7 +41,8 @@ public class PlannerProperties {
     private int maxGraphEdges = 256;
     private int maxGraphDepth = 32;
 
-    private int maxRecoveries = 3;
+    /** Optional hard recovery count per user request; 0 relies on scoped no-progress guards. */
+    private int maxRecoveries = 0;
     /** 兼容历史配置；PlanningLoop 当前逐节点派发与验收，实际批量固定为 1。 */
     private int proposalBatchSize = 1;
     private int proposalMaxIterations = 8;
@@ -59,6 +60,7 @@ public class PlannerProperties {
     /** 整个任务跨计划版本的预算恢复重规划总上限，防止不断生成新节点绕过熔断。 */
     private int maxToolBudgetRecoveryReplansPerTask = 3;
     private int compilerRetry = 1;
+    /** Consecutive scheduling rounds without an accepted node checkpoint. */
     private int maxOuterRounds = 24;
     /** Proposal 硬闸门：锁定工具面 + 禁止改其它 todo */
     private boolean hardProposal = true;

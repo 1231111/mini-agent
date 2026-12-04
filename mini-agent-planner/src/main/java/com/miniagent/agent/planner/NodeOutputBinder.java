@@ -115,6 +115,21 @@ final class NodeOutputBinder {
     static Bound bind(TaskNode node, String todoEvidence, List<ChatMessage> messages,
                       String judgeAnswer, com.miniagent.agent.tool.ToolResult structuredResult,
                       String predecessorEvidence, int expectedTodoId, String submittedEvidence) {
+        return bind(node, todoEvidence, messages, judgeAnswer, structuredResult, predecessorEvidence,
+                expectedTodoId, submittedEvidence, "");
+    }
+
+    static Bound bind(TaskNode node, String todoEvidence, List<ChatMessage> messages,
+                      String judgeAnswer, com.miniagent.agent.tool.ToolResult structuredResult,
+                      String predecessorEvidence, int expectedTodoId, String submittedEvidence, String executionId) {
+        return bind(node, todoEvidence, messages, judgeAnswer, structuredResult, predecessorEvidence,
+                expectedTodoId, submittedEvidence, executionId, List.of());
+    }
+
+    static Bound bind(TaskNode node, String todoEvidence, List<ChatMessage> messages,
+                      String judgeAnswer, com.miniagent.agent.tool.ToolResult structuredResult,
+                      String predecessorEvidence, int expectedTodoId, String submittedEvidence, String executionId,
+                      List<com.miniagent.agent.core.AgentLoop.RuntimeToolReceipt> runtimeReceipts) {
         if (node == null) {
             return new Bound("", Map.of());
         }
@@ -173,9 +188,8 @@ final class NodeOutputBinder {
             // evidence the executor actually submitted, not a fallback receipt.
             todo = submitted;
         }
-        String executionEvidence = !envelopeAcceptance ? "" : factualAcceptance
-                ? ExecutionEvidence.buildSources(todo, messages, todo + " " + node.name())
-                : ExecutionEvidence.build(todo, messages);
+        String executionEvidence = !envelopeAcceptance ? ""
+                : ExecutionEvidence.buildForAcceptance(node, todo, messages, factualAcceptance, executionId, runtimeReceipts);
         if (structuredResult == null && StepEvaluator.looksLikeToolError(tools)) {
             // Do not let an old file path or earlier successful tool hide a failed
             // final action. The evaluator must see the failure before world checks.

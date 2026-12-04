@@ -181,6 +181,12 @@ public class StepEvaluator {
         String spec = dw.wire();
         String ev = StringUtils.isNotBlank(evidence) ? evidence.trim()
                 : (toolResult == null ? "" : toolResult.trim());
+        String acceptanceExecutionId = acceptedSnapshot == null ? "" : acceptedSnapshot.executionId();
+        try { ev = ExecutionEvidence.resolveForAcceptance(node, acceptanceExecutionId, ev); }
+        catch (EvidenceSnapshotStore.UnavailableException unavailable) {
+            String criterion = dw.semanticChecks().isEmpty() ? dw.criteria() : dw.semanticChecks().getFirst();
+            return EvalResult.feedback(AcceptanceFeedback.unavailable(criterion, unavailable.getMessage()));
+        }
         if ("file_read".equalsIgnoreCase(node.capability()) && !dw.semanticChecks().isEmpty()
                 && !hasCurrentFileReadObservation(node, ev, commandReceipts)) {
             return EvalResult.feedback(AcceptanceFeedback.missing(dw.semanticChecks().get(0),
@@ -240,7 +246,9 @@ public class StepEvaluator {
             return reject("未知 doneWhen.type: " + dw.type());
         }
         if (!structural.ok() || dw.semanticChecks().isEmpty()) return structural;
-        String semanticEvidence = ev;
+        // Structural guards inspect the restored observations; the judge receives
+        // the same immutable reference and independently revalidates it before I/O.
+        String semanticEvidence = ExecutionEvidence.hasSnapshotReference(evidence) ? evidence : ev;
         CommandReceipt managedCommand = null;
         if (dw.isCommand()) {
             CommandReceipt receipt = matchingCommandReceipt(commandReceipts, dw.criteria());
@@ -281,7 +289,13 @@ public class StepEvaluator {
         List<String> reviewCriteria = dw.isCommand()
                 ? List.of(commandSemanticCriterion(dw)) : dw.semanticChecks();
         for (String criterion : reviewCriteria) {
-            EvalResult checked = judge(node, criterion, semanticEvidence);
+            EvalResult checked;
+            try (var ignored = EvidenceSnapshotStore.bindAcceptanceExecution(acceptanceExecutionId)) {
+                checked = judge(node, criterion, semanticEvidence);
+            } catch (Exception unavailable) {
+                ModelCallControl.rethrowIfStopped(unavailable);
+                return EvalResult.feedback(AcceptanceFeedback.unavailable(criterion, "验收执行身份无法保持，原始证据保留"));
+            }
             if (!checked.ok()) return checked;
         }
         if (proof != null && !(managedCommand == null

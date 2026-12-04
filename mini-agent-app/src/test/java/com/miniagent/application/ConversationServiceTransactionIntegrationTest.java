@@ -1,6 +1,8 @@
 package com.miniagent.application;
 
 import com.miniagent.agent.context.SessionHistoryVectorStore;
+import com.miniagent.agent.planner.EvidenceSnapshotStore;
+import com.miniagent.common.context.OwnerContext;
 import com.miniagent.common.event.SessionEvictedEvent;
 import com.miniagent.config.entity.User;
 import com.miniagent.config.repository.ChatConversationRepository;
@@ -43,7 +45,8 @@ import static org.mockito.Mockito.*;
 class ConversationServiceTransactionIntegrationTest {
     @Test
     void deletionJoinsJpaAndJdbcAndPublishesOnlyAfterCommit() {
-        try (var context = new AnnotationConfigApplicationContext()) {
+        try (var evidenceStore = mockStatic(EvidenceSnapshotStore.class);
+             var context = new AnnotationConfigApplicationContext()) {
             // Register an already-created mock before refresh so Spring does
             // not autowire the concrete service's production collaborators.
             AuthService auth = mock(AuthService.class);
@@ -68,11 +71,13 @@ class ConversationServiceTransactionIntegrationTest {
                 assertState(jdbc, true, true, 0);
                 assertThat(events.events).isEmpty();
                 verifyNoInteractions(vectors);
+                evidenceStore.verifyNoInteractions();
                 status.setRollbackOnly();
             });
             assertState(jdbc, false, false, 1);
             assertThat(events.events).isEmpty();
             verifyNoInteractions(vectors);
+            evidenceStore.verifyNoInteractions();
 
             tx.executeWithoutResult(status -> {
                 assertThat(service.deleteConversationForUser(7L, "session-1")).isTrue();
@@ -80,6 +85,7 @@ class ConversationServiceTransactionIntegrationTest {
                 assertState(jdbc, true, true, 0);
                 assertThat(events.events).isEmpty();
                 verifyNoInteractions(vectors);
+                evidenceStore.verifyNoInteractions();
             });
             assertState(jdbc, true, true, 0);
             assertThat(events.events).singleElement().satisfies(event -> {
@@ -87,6 +93,8 @@ class ConversationServiceTransactionIntegrationTest {
                 assertThat(event.isDeleted()).isTrue();
             });
             verify(vectors).deleteSession("session-1");
+            evidenceStore.verify(() -> EvidenceSnapshotStore.deleteSession(new OwnerContext(7L, "3"), "session-1"));
+            evidenceStore.verifyNoMoreInteractions();
         }
     }
 

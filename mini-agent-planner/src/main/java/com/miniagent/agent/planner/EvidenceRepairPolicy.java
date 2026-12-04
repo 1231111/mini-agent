@@ -22,6 +22,7 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
     static final int MAX_TOTAL_CALLS = MAX_ATTEMPTS * MAX_CALLS_PER_ATTEMPT;
     static final int TIMEOUT_SECONDS = 60;
     private static final Set<String> READ_TOOLS = Set.of("read_file", "search_code", "list_files", "image_inspect");
+    private static final Set<String> FILE_OBSERVATIONS = Set.of("read_file", "search_code", "image_inspect");
     private final LoopTurnPolicy delegate;
     private final Set<String> paths;
     private final Set<String> urls;
@@ -86,22 +87,72 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
     }
     static int count(Object value) { return value instanceof Number n ? Math.max(0, n.intValue()) : 0; }
     static long number(Object value) { return value instanceof Number n ? n.longValue() : 0; }
+
+    /** Only runtime-paired observations confer an exact path; model claims never do. */
+    static Set<String> observedFilePaths(TaskNode node, String encoded) {
+        return observedFilePaths(node, "", encoded);
+    }
+    static Set<String> observedFilePaths(TaskNode node, String executionId, String encoded) {
+        if (node == null || encoded == null || encoded.isBlank()) return Set.of();
+        ExecutionEvidence evidence;
+        try { evidence = ExecutionEvidence.fromEnvelope(ExecutionEvidence.resolveForAcceptance(node, executionId, encoded)); }
+        catch (RuntimeException unavailable) { return Set.of(); }
+        Set<String> observed = new LinkedHashSet<>();
+        for (ExecutionEvidence.Observation observation : evidence.observations()) {
+            if (!observation.success() || !FILE_OBSERVATIONS.contains(observation.toolName())
+                    || node.blockedTools().contains(observation.toolName())
+                    || observation.callMessageIndex() < 0
+                    || observation.resultMessageIndex() <= observation.callMessageIndex()
+                    || !observation.resultSha256().matches("[0-9a-f]{64}")) continue;
+            try {
+                JsonNode arguments = PlannerStateJson.MAPPER.readTree(observation.arguments());
+                String path = ProposalTurnPolicy.normalizeWorkspacePath(arguments.path("path").asText(""));
+                // A directory listing or wildcard search is not authorization to
+                // traverse a whole project in the restricted collection phase.
+                if (path.isBlank() || path.matches(".*[?*{}\\[\\]].*")) continue;
+                var root = com.miniagent.agent.tool.WorkspaceContext.getRootOverride();
+                if (root == null) continue;
+                var realRoot = root.toRealPath();
+                var file = realRoot.resolve(path).normalize();
+                if (file.startsWith(realRoot) && java.nio.file.Files.isRegularFile(file)
+                        && file.toRealPath().startsWith(realRoot)
+                        && com.miniagent.agent.tool.PathGuard.isAllowed(file.toRealPath())) observed.add(path);
+            } catch (Exception invalid) { /* Invalid or disappeared paths grant no new authority. */ }
+        }
+        return Set.copyOf(observed);
+    }
     static Map<String, Object> admission(StateSnapshot snapshot, TaskNode node, AcceptanceFeedback feedback,
                                          String evidence, Set<String> paths) {
         Map<String, Object> previous = state(snapshot, node.id());
         int attempts = count(previous.get("attempts"));
+        Map<String, Object> criterionAttempts = new LinkedHashMap<>();
+        if (previous.get("criterionAttempts") instanceof Map<?, ?> stored)
+            stored.forEach((key, value) -> { if (key instanceof String s) criterionAttempts.put(s, value); });
+        int criterionUsed = criterionAttempts.containsKey(feedback.criterionId())
+                ? count(criterionAttempts.get(feedback.criterionId()))
+                : criterionAttempts.isEmpty() ? attempts : 0;
         List<String> fingerprints = new ArrayList<>();
         if (previous.get("fingerprints") instanceof List<?> list)
             list.stream().filter(String.class::isInstance).map(String.class::cast).forEach(fingerprints::add);
         String fingerprint = feedback.fingerprint();
+        String resolved;
+        try { resolved = ExecutionEvidence.resolveForAcceptance(node, snapshot.executionId(), evidence); }
+        catch (RuntimeException unavailable) { return Map.of(); }
+        String evidenceSignature = RecoveryStrategyHistory.evidenceSignature(ExecutionEvidence.fromEnvelope(resolved));
+        String progressFingerprint = fingerprint + ":" + evidenceSignature;
         Set<String> urls = FactualEvidencePolicy.applies(node)
-                ? FactualEvidencePolicy.sourceUrls(ExecutionEvidence.fromEnvelope(evidence)) : Set.of();
-        if ((paths.isEmpty() && urls.isEmpty()) || attempts >= MAX_ATTEMPTS || fingerprints.contains(fingerprint)
-                || count(previous.get("totalCalls")) >= MAX_TOTAL_CALLS) return Map.of();
-        fingerprints.add(fingerprint);
+                ? FactualEvidencePolicy.sourceUrls(ExecutionEvidence.fromEnvelope(resolved)) : Set.of();
+        int totalLimit = MAX_TOTAL_CALLS * Math.max(1, Math.min(64, node.doneWhen().semanticChecks().size()));
+        if ((paths.isEmpty() && urls.isEmpty()) || criterionUsed >= MAX_ATTEMPTS
+                || fingerprints.contains(progressFingerprint) || fingerprints.contains(fingerprint)
+                || count(previous.get("totalCalls")) >= totalLimit) return Map.of();
+        fingerprints.add(progressFingerprint);
         Map<String, Object> next = new LinkedHashMap<>(previous);
         next.put("phase", "COLLECTING");
         next.put("attempts", attempts + 1);
+        criterionAttempts.put(feedback.criterionId(), criterionUsed + 1);
+        next.put("criterionAttempts", criterionAttempts);
+        next.put("totalCallLimit", totalLimit);
         next.put("attemptCalls", 0);
         next.put("totalCalls", count(previous.get("totalCalls")));
         next.put("deadlineEpochMs", System.currentTimeMillis() + TIMEOUT_SECONDS * 1000L);
@@ -120,9 +171,11 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
                 return "补证据状态已变化，未派发工具";
             Map<String, Object> state = state(snapshot, nodeId);
             if (!"COLLECTING".equals(state.get("phase"))) return "当前节点不处于补证据阶段";
+            int frozenCallLimit = MAX_TOTAL_CALLS * Math.max(1, Math.min(64,
+                    snapshot.graph().byId(nodeId).doneWhen().semanticChecks().size()));
             if (System.currentTimeMillis() >= number(state.get("deadlineEpochMs"))
                     || count(state.get("attemptCalls")) >= MAX_CALLS_PER_ATTEMPT
-                    || count(state.get("totalCalls")) >= MAX_TOTAL_CALLS)
+                    || count(state.get("totalCalls")) >= frozenCallLimit)
                 return "只读补证据预算已耗尽，保留进度等待处理";
             state.put("attemptCalls", count(state.get("attemptCalls")) + 1);
             state.put("totalCalls", count(state.get("totalCalls")) + 1);
@@ -132,8 +185,10 @@ public final class EvidenceRepairPolicy implements LoopTurnPolicy {
         return "无法持久化补证据工具预算，未派发工具";
     }
     static String prompt(Map<String, Object> state) {
-        return "【同节点只读补证据】原执行已完成，本阶段禁止重新生成、修改、删除产物或执行任何命令。"
+        return "【同节点只读补证据】本阶段只补足当前冻结条件的证据，禁止重新生成、修改、删除产物或执行任何命令。"
                 + "只读取已授权路径或原节点已访问的来源URL，按下列冻结条件缺口提交本轮真实回执，随后由独立验收重新判定。\n"
+                + "搜索工具也必须显式填写允许的准确文件path；按实际搜索命中回读，不能猜测偏移。"
+                + "提交简洁的条件—观察配对，原始工具回执由系统保留，不要编造哈希、计数或重述旧轮次取证。\n"
                 + "缺口=" + state.get("feedback") + "\n允许路径=" + state.get("allowedPaths")
                 + "\n允许来源URL=" + state.get("allowedUrls")
                 + "\n原执行回执（只供核验，不代表本次新证据）=" + state.get("originalEvidence");

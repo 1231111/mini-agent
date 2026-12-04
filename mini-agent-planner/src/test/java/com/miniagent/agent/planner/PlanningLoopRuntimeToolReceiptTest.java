@@ -144,7 +144,8 @@ class PlanningLoopRuntimeToolReceiptTest {
                 null, ExecutionControl.StopReason.NONE, false, receipts);
         receipts.clear();
         assertThat(outcome.runtimeToolReceipts()).hasSize(256);
-        assertThat(outcome.runtimeToolReceipts().getFirst().callId()).isEqualTo("call-44");
+        assertThat(outcome.runtimeToolReceipts().getFirst().captureComplete()).isFalse();
+        assertThat(outcome.runtimeToolReceipts().get(1).callId()).isEqualTo("call-45");
         assertThat(new AgentLoop.LoopOutcome("", "SUCCESS", List.of(), List.of(), ToolErrorCode.NONE)
                 .runtimeToolReceipts()).isEmpty();
         assertThat(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(outcome))

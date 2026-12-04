@@ -1253,9 +1253,18 @@ public class AgentChatApplicationService {
     /** A control action against a fenced DAG, never a synthetic chat message. */
     public SseEmitter confirmAndContinue(Long userId, String sessionId, int todoId,
                                         String executionId, long version) {
+        return confirmAndContinue(userId, sessionId, todoId, executionId, version, null, null);
+    }
+
+    public SseEmitter confirmAndContinue(Long userId, String sessionId, int todoId,
+                                        String executionId, long version, String nodeId, Long planVersion) {
         if (todoId <= 0 || StringUtils.isBlank(executionId) || version < 0)
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.BAD_REQUEST, "任务确认参数不完整。");
+        if ((nodeId != null || planVersion != null)
+                && (StringUtils.isBlank(nodeId) || planVersion == null || planVersion <= 0))
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "节点 ID 和计划版本必须同时提供。");
         PreparedRun prepared;
         try { prepared = prepareRun(userId, sessionId); }
         catch (IllegalStateException busy) {
@@ -1267,8 +1276,23 @@ public class AgentChatApplicationService {
              var run = TaskExecutionContext.bindRun(prepared.handle().fencingToken())) {
             StateSnapshot snapshot = plannerStates.get(sessionId).orElseThrow(() ->
                     new IllegalStateException("原任务已不存在，请刷新任务状态。"));
-            if (!executionId.equals(snapshot.executionId()) || snapshot.version() != version)
-                throw new IllegalStateException("任务状态已变化，请刷新后重新确认。");
+            if (!executionId.equals(snapshot.executionId())) {
+                log.warn("任务确认拒绝 reason=STALE_EXECUTION session={} requestedExecution={} currentExecution={} requestedVersion={} currentVersion={}",
+                        sessionId, executionId, snapshot.executionId(), version, snapshot.version());
+                throw new IllegalStateException("原任务执行已变化，请刷新任务卡后重新确认。");
+            }
+            if (snapshot.version() != version) {
+                log.warn("任务确认拒绝 reason=STALE_VERSION session={} execution={} requestedVersion={} currentVersion={}",
+                        sessionId, executionId, version, snapshot.version());
+                throw new IllegalStateException("任务状态版本已变化，请刷新任务卡后重新确认。");
+            }
+            if (nodeId != null && (snapshot.planVersion() != planVersion
+                    || !nodeId.equals(todoProjector.nodeIdFor(snapshot.graph(), todoId)))) {
+                log.warn("任务确认拒绝 reason=STALE_NODE session={} execution={} todo={} requestedNode={} requestedPlan={} currentNode={} currentPlan={}",
+                        sessionId, executionId, todoId, nodeId, planVersion,
+                        todoProjector.nodeIdFor(snapshot.graph(), todoId), snapshot.planVersion());
+                throw new IllegalStateException("待确认步骤或计划已变化，请查看最新步骤后重新确认。");
+            }
             var binding = taskContinuations.prepare(userId, sessionId, executionId);
             if (binding == null || binding.taskId() != contextLoader.currentTaskId(sessionId))
                 throw new IllegalStateException("原任务卡与当前执行不匹配，请刷新任务状态。");
@@ -1307,6 +1331,12 @@ public class AgentChatApplicationService {
                 streamingService.markIdle(sessionId);
             }
             if (rejected instanceof org.springframework.web.server.ResponseStatusException) throw rejected;
+            if (rejected instanceof com.miniagent.agent.planner.PlannerStateStore.VersionConflictException) {
+                log.warn("任务确认拒绝 reason=CAS_CONFLICT session={} execution={} requestedVersion={}",
+                        sessionId, executionId, version);
+                throw new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.CONFLICT, "确认期间任务状态已变化，请刷新任务卡后重新确认。", rejected);
+            }
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.CONFLICT, exceptionDetail(rejected), rejected);
         }

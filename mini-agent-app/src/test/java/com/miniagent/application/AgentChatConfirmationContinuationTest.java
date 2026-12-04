@@ -152,11 +152,55 @@ class AgentChatConfirmationContinuationTest {
     }
 
     @Test void staleVersionOrForeignExecutionCannotConfirmOrScheduleAnything() {
-        assertConflict(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version() + 1));
-        assertConflict(() -> chats.confirmAndContinue(USER, SID, 2, "other-execution", initial.version()));
+        assertThatThrownBy(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version() + 1))
+                .isInstanceOf(ResponseStatusException.class).hasMessageContaining("状态版本已变化");
+        assertThatThrownBy(() -> chats.confirmAndContinue(USER, SID, 2, "other-execution", initial.version()))
+                .isInstanceOf(ResponseStatusException.class).hasMessageContaining("原任务执行已变化");
         assertThat(states.get(SID).orElseThrow()).isEqualTo(initial);
         assertThat(workers).isEmpty();
         verify(streams, never()).tryCreateStreamForAcceptedRun(anyString(), anyString(), anyLong());
+    }
+
+    @Test void stableIdentityCannotConfirmAnotherNodeOrPlanEvenAtTheCurrentVersion() {
+        assertConflict(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(),
+                "accepted", initial.planVersion()));
+        assertConflict(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(),
+                "work", initial.planVersion() + 1));
+        assertThat(states.get(SID).orElseThrow()).isEqualTo(initial);
+        assertThat(workers).isEmpty();
+        verifyNoInteractions(continuations, streams);
+    }
+
+    @Test void stableIdentityAndFreshVersionConfirmOnlyTheNamedWaitingNode() {
+        chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(), "work", initial.planVersion());
+        assertThat(states.get(SID).orElseThrow().graph().byId("work").status()).isEqualTo(TaskNodeStatus.PENDING);
+        assertThat(workers).hasSize(1);
+    }
+
+    @Test void optionalNodeIdentityMustBeCompleteBeforeAnyRunAdmission() {
+        for (Long plan : new Long[]{null, 0L}) {
+            assertThatThrownBy(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(), "work", plan))
+                    .isInstanceOfSatisfying(ResponseStatusException.class,
+                            failure -> assertThat(failure.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST));
+        }
+        assertThatThrownBy(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(), null, 1L))
+                .isInstanceOf(ResponseStatusException.class);
+        verifyNoInteractions(runs);
+    }
+
+    @Test void aVersionRaceAfterAdmissionCannotConfirmOrDispatchAndReturnsAnActionableConflict() {
+        when(runs.renewSessionLock(SID, "run-fence")).thenAnswer(invocation -> {
+            StateSnapshot current = states.get(SID).orElseThrow();
+            states.commit(SID, current.version(), current.withExecution(Map.of("race", true)));
+            return true;
+        });
+        assertThatThrownBy(() -> chats.confirmAndContinue(USER, SID, 2, EXECUTION, initial.version(),
+                "work", initial.planVersion())).isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("确认期间任务状态已变化");
+        assertThat(states.get(SID).orElseThrow().graph()).isEqualTo(initial.graph());
+        assertThat(workers).isEmpty();
+        verify(streams).markIdle(SID);
+        verify(control).finish(SID, "run-fence");
     }
 
     @Test void missingOriginalCardOrChangedTaskScopeCannotConfirm() {

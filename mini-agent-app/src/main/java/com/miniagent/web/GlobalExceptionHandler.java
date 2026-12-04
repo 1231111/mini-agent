@@ -152,6 +152,7 @@ public class GlobalExceptionHandler {
         String reason = e.getReason() == null ? status.getReasonPhrase() : e.getReason();
         log.warn("HTTP 请求失败 [{}]: {}", status.value(), reason);
         return ResponseEntity.status(status)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
                 .body(ApiResponse.fail(ErrorCode.SYSTEM_INTERNAL_ERROR, reason));
     }
 
@@ -161,6 +162,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleIllegalState(IllegalStateException e) {
         log.warn("状态非法: {}", e.getMessage());
         return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
                 .body(ApiResponse.fail(ErrorCode.SYSTEM_INTERNAL_ERROR, e.getMessage()));
     }
 

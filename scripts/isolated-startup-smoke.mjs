@@ -19,15 +19,17 @@ const repository = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(impor
 const requireThat = (condition, code) => { if (!condition) throw new Error(code); };
 const MAX_BYTES = 2 * 1024 * 1024;
 const DUMMY_KEY = 'smoke-no-billing-dummy-key-never-use-with-a-provider';
+const SMOKE_MODEL = 'isolated-smoke-no-model';
 
-function argumentsOf(argv) {
-    const result = { timeoutMs: 120_000 };
+export function parseStartupSmokeArguments(argv) {
+    const result = { timeoutMs: 120_000, billingMode: 'byok' };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--help') return { help: true };
-        const key = { '--jar': 'jar', '--java': 'java', '--timeout-ms': 'timeoutMs' }[argv[i]];
+        const key = { '--jar': 'jar', '--java': 'java', '--timeout-ms': 'timeoutMs', '--billing-mode': 'billingMode' }[argv[i]];
         requireThat(key && argv[i + 1] && !argv[i + 1].startsWith('--'), 'SMOKE_INVALID_ARGUMENTS');
         result[key] = argv[++i];
     }
+    requireThat(result.billingMode === 'byok' || result.billingMode === 'account', 'SMOKE_INVALID_BILLING_MODE');
     requireThat(typeof result.jar === 'string', 'SMOKE_JAR_REQUIRED');
     result.jar = fs.realpathSync(result.jar);
     requireThat(fs.statSync(result.jar).isFile() && result.jar.endsWith('.jar'), 'SMOKE_INVALID_JAR');
@@ -49,6 +51,65 @@ function argumentsOf(argv) {
     result.jarTool = path.join(path.dirname(result.java), process.platform === 'win32' ? 'jar.exe' : 'jar');
     requireThat(fs.existsSync(result.jarTool) && fs.statSync(result.jarTool).isFile(), 'SMOKE_JAR_TOOL_NOT_FOUND');
     return result;
+}
+
+/** This smoke disables account services; do not confuse that branch with BYOK. */
+export function assertLocalQuotaContract(quota, billingMode) {
+    requireThat(billingMode === 'byok' || billingMode === 'account', 'SMOKE_INVALID_BILLING_MODE');
+    requireThat(quota?.available === true && quota.availableTokens === null
+        && quota.usedTokens === 0 && quota.reservedTokens === 0, 'SMOKE_LOCAL_QUOTA_CONTRACT_FAILED');
+    if (billingMode === 'byok') {
+        requireThat(quota.source === 'byok' && quota.dailyLimitTokens === null
+            && typeof quota.message === 'string' && quota.message.includes('API Key')
+            && quota.message.includes('模型提供商'), 'SMOKE_BYOK_QUOTA_CONTRACT_FAILED');
+    } else {
+        requireThat(quota.source === 'none' && quota.dailyLimitTokens === 0,
+            'SMOKE_ACCOUNT_LOCAL_QUOTA_CONTRACT_FAILED');
+    }
+    return { billingMode, source: quota.source, available: true, availableTokens: null,
+        dailyLimitTokens: quota.dailyLimitTokens, usedTokens: 0, reservedTokens: 0,
+        scope: billingMode === 'byok' ? 'provider-key-quota-display-contract-only'
+            : 'account-mode-without-configured-account-service' };
+}
+
+/** Save only a synthetic credential in the newly registered isolated user's settings. */
+export async function configureStartupSmokeModel(api, { billingMode, modelBase }) {
+    requireThat(billingMode === 'byok' || billingMode === 'account', 'SMOKE_INVALID_BILLING_MODE');
+    let endpoint;
+    try { endpoint = new URL(modelBase); } catch { throw new Error('SMOKE_MODEL_TRAP_INVALID'); }
+    requireThat(endpoint.protocol === 'http:' && endpoint.hostname === '127.0.0.1'
+        && endpoint.port !== '' && endpoint.pathname === '/v1' && !endpoint.username
+        && !endpoint.password && !endpoint.search && !endpoint.hash, 'SMOKE_MODEL_TRAP_INVALID');
+    const initial = (await api('/api/model')).value;
+    if (billingMode === 'byok') {
+        requireThat(initial.current?.configurationValid === false && initial.current.hasApiKey === false
+            && initial.current.apiKeySource === 'none' && initial.current.baseUrl === ''
+            && initial.current.modelName === '', 'SMOKE_BYOK_MUST_NOT_INHERIT_GLOBAL_KEY');
+        requireThat(typeof initial.defaultPreset === 'string' && initial.defaultPreset.length > 0
+            && initial.customBaseUrlAllowed === true, 'SMOKE_USER_MODEL_CONFIGURATION_UNAVAILABLE');
+        const saved = (await api('/api/model', { method: 'PUT', body: {
+            presetId: initial.defaultPreset, baseUrl: modelBase, modelName: SMOKE_MODEL,
+            apiKey: DUMMY_KEY, contextWindowTokens: 8192
+        } })).value;
+        requireThat(saved.success === true && saved.customBaseUrlRejected === false
+            && saved.current?.configurationValid === true && saved.current.apiKeySource === 'user',
+            'SMOKE_USER_MODEL_SAVE_FAILED');
+    }
+    const model = billingMode === 'byok' ? (await api('/api/model')).value : initial;
+    requireThat(model.success === true && model.current?.configurationValid === true
+        && model.current.hasApiKey === true && model.current.modelName === SMOKE_MODEL
+        && String(model.current.baseUrl).replace(/\/$/, '') === modelBase
+        && model.current.apiKeySource === (billingMode === 'byok' ? 'user' : 'global'),
+        'SMOKE_MODEL_MUST_USE_LOCAL_TRAP');
+    if (billingMode === 'byok') {
+        requireThat(model.current.hasCustomApiKey === true && model.current.customBaseUrl === modelBase
+            && model.current.customModelName === SMOKE_MODEL && model.current.contextWindowTokens === 8192
+            && model.current.customContextWindowTokens === 8192
+            && typeof model.current.apiKeyMasked === 'string' && model.current.apiKeyMasked.length > 0
+            && !JSON.stringify(model).includes(DUMMY_KEY), 'SMOKE_USER_MODEL_READBACK_FAILED');
+    }
+    return { billingMode, providerKeyConfigured: true, apiKeySource: model.current.apiKeySource,
+        userConfigurationSaved: billingMode === 'byok' };
 }
 
 function isolatedEnvironment(extra) {
@@ -172,7 +233,8 @@ async function run(configuration) {
     fs.mkdirSync(home); fs.mkdirSync(userHome);
     const report = { schemaVersion: 1, mode: 'isolated-offline-startup', startedAt: new Date().toISOString(),
         targetArtifact: configuration.jar, targetSha256: await fileDigest(configuration.jar), evidence,
-        isolatedHome: home, artifactMigrations: null, checks: [], status: 'FAILED', modelRequests: 0,
+        isolatedHome: home, billingMode: configuration.billingMode, artifactMigrations: null,
+        checks: [], status: 'FAILED', modelRequests: 0,
         excludes: ['real-LLM-quality', 'cloud-account-billing', 'MySQL', 'Redis', 'Milvus', 'native-desktop', 'exec', 'production-egress'] };
     let child, token, token2, spawnError, gracefulShutdown = false, artifactMigrations;
     const trap = http.createServer((request, response) => {
@@ -185,7 +247,7 @@ async function run(configuration) {
     const modelBase = `http://127.0.0.1:${trapPort}/v1`, base = `http://127.0.0.1:${port}`;
     const env = isolatedEnvironment({ MINI_AGENT_HOME: home, HOME: userHome, USERPROFILE: userHome,
         JWT_SECRET: crypto.randomBytes(48).toString('base64'), MODEL_CONFIG_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64'),
-        LLM_API_KEY: DUMMY_KEY, LLM_BASE_URL: modelBase, LLM_MODEL: 'isolated-smoke-no-model',
+        LLM_API_KEY: DUMMY_KEY, LLM_BASE_URL: modelBase, LLM_MODEL: SMOKE_MODEL,
         CLOUD_AUTH_BASE_URL: '', ACCOUNT_BASE_URL: '', ACCOUNT_INTERNAL_KEY: '', MEMORY_SERVICE_BASE_URL: '',
         MEMORY_EVOLUTION_ENABLED: 'false', MINI_AGENT_MODELS_DIR: path.join(home, 'disabled-models'),
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', PLAYWRIGHT_BROWSERS_PATH: path.join(home, 'disabled-browsers') });
@@ -194,7 +256,8 @@ async function run(configuration) {
         '--spring.lifecycle.timeout-per-shutdown-phase=5s', '--management.endpoint.shutdown.enabled=true',
         '--management.endpoints.web.exposure.include=health,info,shutdown', '--agent.auth.cloud.base-url=',
         '--agent.auth.cloud.internal-key=', '--agent.auth.cloud.billing-key=', '--agent.auth.cloud.admin-key=',
-        '--agent.auth.registration-enabled=true', '--agent.desktop.enabled=false', '--agent.tools.exec-policy=block',
+        '--agent.auth.registration-enabled=true', `--agent.quota.billing-mode=${configuration.billingMode}`,
+        '--agent.desktop.enabled=false', '--agent.tools.exec-policy=block',
         '--agent.tools.local-filesystem-access=false', '--agent.tools.allow-absolute-write=false', '--agent.mcp.enabled=false',
         '--agent.memory.vector.enabled=false', '--agent.codebase.embedding-enabled=false', '--agent.memory.service.base-url=',
         '--memory.evolution.enabled=false', '--agent.goals.enabled=false', '--agent.browser.evaluate-enabled=false',
@@ -244,15 +307,9 @@ async function run(configuration) {
         requireThat(login.data?.userId === registered.data.userId && typeof token === 'string' && token.length > 20, 'SMOKE_LOGIN_FAILED');
         check('local-password-login');
         const quota = (await api('/api/me/token-quota')).value.data;
-        requireThat(quota?.available === true && quota.source === 'none' && quota.availableTokens === null
-            && quota.usedTokens === 0 && quota.reservedTokens === 0, 'SMOKE_LOCAL_QUOTA_CONTRACT_FAILED');
-        check('local-quota-view', { source: quota.source, availableTokens: null, usedTokens: 0, reservedTokens: 0,
-            scope: 'local-no-account-display-contract-only' });
-        const model = (await api('/api/model')).value;
-        requireThat(model.current?.configurationValid === true && model.current.hasApiKey === true
-            && model.current.modelName === 'isolated-smoke-no-model'
-            && String(model.current.baseUrl).replace(/\/$/, '') === modelBase, 'SMOKE_MODEL_MUST_USE_LOCAL_TRAP');
-        check('model-config-pinned-to-local-no-billing-trap');
+        check('local-quota-view', assertLocalQuotaContract(quota, configuration.billingMode));
+        check('model-config-pinned-to-local-no-billing-trap',
+            await configureStartupSmokeModel(api, { billingMode: configuration.billingMode, modelBase }));
         const session = (await api('/api/conversations', { method: 'POST' })).value.data?.sessionId;
         requireThat(typeof session === 'string' && /^[A-Za-z0-9_-]+$/.test(session), 'SMOKE_SESSION_FAILED');
         const workspace = (await api(`/api/conversations/${session}/workspace`)).value.data;
@@ -311,11 +368,13 @@ async function run(configuration) {
     if (report.status !== 'PASS') process.exitCode = 1;
 }
 
-try {
-    const configuration = argumentsOf(process.argv.slice(2));
-    if (configuration.help) process.stdout.write('Usage: node scripts/isolated-startup-smoke.mjs --jar <built-fat-jar> [--java <java-executable>] [--timeout-ms 120000]\nNo Maven, real model, operator settings or existing instance is used.\n');
-    else await run(configuration);
-} catch (error) {
-    const failureCode = typeof error?.message === 'string' && /^SMOKE_[A-Z0-9_]+$/.test(error.message) ? error.message : 'SMOKE_PREFLIGHT_FAILED';
-    process.stderr.write(failureCode + '\n'); process.exitCode = 1;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    try {
+        const configuration = parseStartupSmokeArguments(process.argv.slice(2));
+        if (configuration.help) process.stdout.write('Usage: node scripts/isolated-startup-smoke.mjs --jar <built-fat-jar> [--java <java-executable>] [--timeout-ms 120000] [--billing-mode byok|account]\nDesktop billing defaults to byok. Account mode is checked independently with account services disabled.\nNo Maven, real model, operator settings or existing instance is used.\n');
+        else await run(configuration);
+    } catch (error) {
+        const failureCode = typeof error?.message === 'string' && /^SMOKE_[A-Z0-9_]+$/.test(error.message) ? error.message : 'SMOKE_PREFLIGHT_FAILED';
+        process.stderr.write(failureCode + '\n'); process.exitCode = 1;
+    }
 }

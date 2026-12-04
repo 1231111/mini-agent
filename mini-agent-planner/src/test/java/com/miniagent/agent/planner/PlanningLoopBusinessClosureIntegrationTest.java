@@ -219,10 +219,10 @@ class PlanningLoopBusinessClosureIntegrationTest {
                 anyString(), anyList(), any(TaskGraph.class))).thenReturn(replacement);
         RecoveryEngine recovery = mock(RecoveryEngine.class);
         when(recovery.classCount(any(StateSnapshot.class), eq(FailureClass.REWRITE_GRAPH))).thenReturn(0);
-        when(recovery.classLimit(FailureClass.REWRITE_GRAPH)).thenReturn(2);
+        when(recovery.classLimit(FailureClass.REWRITE_GRAPH)).thenReturn(0);
         PlannerProperties properties = new PlannerProperties();
         properties.setProposalMaxToolCalls(1);
-        properties.setMaxRecoveries(0); // user-authorized recovery has its own durable bounded allowance
+        properties.setMaxRewriteGraph(0); // explicit budget resume has its own durable bounded allowance
         properties.setMaxOuterRounds(0); // verify admission/replanning before any replacement tool dispatch
         NodeExecutor executor = mock(NodeExecutor.class);
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
@@ -311,7 +311,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
         when(recovery.classLimit(FailureClass.REWRITE_GRAPH)).thenReturn(0);
         PlannerProperties properties = new PlannerProperties();
         properties.setProposalMaxToolCalls(12);
-        properties.setMaxRecoveries(0);
+        properties.setMaxRewriteGraph(0); // ordinary replanning is disabled; explicit resume remains bounded
         properties.setMaxOuterRounds(0);
         NodeExecutor executor = mock(NodeExecutor.class);
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),
@@ -393,7 +393,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
         PlannerProperties properties = new PlannerProperties();
         properties.setProposalMaxToolCalls(1);
         properties.setMaxOuterRounds(0);
-        properties.setMaxRecoveries(0);
+        properties.setMaxRewriteGraph(0); // ordinary replanning is disabled; explicit resume remains bounded
         properties.setMaxToolBudgetRecoveryReplansPerNode(2);
         properties.setMaxToolBudgetRecoveryReplansPerTask(3);
         NodeExecutor executor = mock(NodeExecutor.class);
@@ -480,7 +480,7 @@ class PlanningLoopBusinessClosureIntegrationTest {
         when(recovery.classLimit(FailureClass.REWRITE_GRAPH)).thenReturn(0);
         PlannerProperties properties = new PlannerProperties();
         properties.setProposalMaxToolCalls(1);
-        properties.setMaxRecoveries(0);
+        properties.setMaxRewriteGraph(0); // ordinary replanning is disabled; explicit resume remains bounded
         properties.setMaxOuterRounds(0);
         NodeExecutor executor = mock(NodeExecutor.class);
         PlanningLoop loop = planningLoop(properties, stateStore, executor, List.of("read_file"),

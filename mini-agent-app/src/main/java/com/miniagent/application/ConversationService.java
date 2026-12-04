@@ -1,6 +1,7 @@
 package com.miniagent.application;
 
 import com.miniagent.agent.context.SessionHistoryVectorStore;
+import com.miniagent.agent.planner.EvidenceSnapshotStore;
 import com.miniagent.common.event.SessionEvictedEvent;
 import com.miniagent.config.service.DatabaseConversationStore;
 import com.miniagent.config.service.DatabaseConversationStore.Conversation;
@@ -98,11 +99,19 @@ public class ConversationService {
             throw new IllegalStateException("SESSION_DELETION_CHANGED_AFTER_LOCK");
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override public void afterCommit() {
+                deleteSessionEvidence(owner, sid);
                 deleteSessionHistoryVectors(sid);
                 evictSessionCaches(sid);
             }
         });
         return true;
+    }
+
+    private void deleteSessionEvidence(OwnerContext owner, String sessionId) {
+        try { EvidenceSnapshotStore.deleteSession(owner, sessionId); }
+        catch (RuntimeException failure) {
+            log.warn("删除会话验收证据失败 sessionId={}: {}", sessionId, failure.getMessage());
+        }
     }
 
     public boolean renameConversation(String sessionId, String newTitle) {

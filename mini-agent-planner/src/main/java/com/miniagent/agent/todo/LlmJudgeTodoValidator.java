@@ -231,7 +231,14 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
         if (criteria.isEmpty()) {
             return AcceptanceFeedback.invalid(criteria, "llm_judge 缺少评判标准，例：llm_judge:文档是否描述了四层电池结构");
         }
-        String payload = loadEvidencePayload(evidence);
+        final boolean storedEvidence = com.miniagent.agent.planner.EvidenceSnapshotStore.isReference(evidence);
+        String payload;
+        try {
+            payload = storedEvidence ? com.miniagent.agent.planner.EvidenceSnapshotStore.resolveCriterion(criteria, evidence)
+                    : loadEvidencePayload(evidence);
+        } catch (com.miniagent.agent.planner.EvidenceSnapshotStore.UnavailableException unavailable) {
+            return AcceptanceFeedback.unavailable(criteria, unavailable.getMessage());
+        }
         if (StringUtils.isBlank(payload)) {
             return AcceptanceFeedback.missing(criteria, "llm_judge 无法读取 evidence 内容", List.of("冻结条件对应的可读取事实证据"));
         }
@@ -240,7 +247,7 @@ public class LlmJudgeTodoValidator implements TodoStepValidator {
         // File acceptance reads are bounded at 48k chars.  Reject only when
         // that bounded payload itself is exceeded; the following context
         // budget check remains the authoritative per-model guard.
-        if (payload.length() > MAX_EVIDENCE_CHARS) return AcceptanceFeedback.unavailable(criteria,
+        if (!storedEvidence && payload.length() > MAX_EVIDENCE_CHARS) return AcceptanceFeedback.unavailable(criteria,
                 "llm_judge 完整 evidence 为 " + payload.length() + " 字符，超过 " + MAX_EVIDENCE_CHARS
                         + " 字符的材料边界；原始证据保留，尚未验证，请拆分文件或冻结判据后重试");
         if (requireIndependentJudge && dedicatedJudge == null) {

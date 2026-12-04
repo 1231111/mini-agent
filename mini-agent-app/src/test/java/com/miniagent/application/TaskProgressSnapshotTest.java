@@ -46,5 +46,24 @@ class TaskProgressSnapshotTest {
         assertThat(legacy.version()).isZero();
         assertThat(legacy.currentNodeId()).isEmpty();
         assertThat(legacy.currentProgress()).isEmpty();
+        assertThat(legacy.items().getFirst().nodeId()).isEmpty();
+        assertThat(legacy.items().getFirst().planVersion()).isZero();
+    }
+
+    @Test void activeProjectionKeepsAuthoritativeVersionAndStableNodeIdentityAfterRenumbering() {
+        var removed = new com.miniagent.agent.planner.TaskNode("old", "Old", "research", List.of(), List.of(), List.of(),
+                com.miniagent.agent.planner.TaskNodeStatus.CANCELLED, 1,
+                com.miniagent.agent.planner.DoneWhen.note(), "", "", 0, "");
+        var waiting = new com.miniagent.agent.planner.TaskNode("stable-work", "Waiting", "research", List.of(), List.of(), List.of(),
+                com.miniagent.agent.planner.TaskNodeStatus.AWAITING_CONFIRM, 1,
+                com.miniagent.agent.planner.DoneWhen.note(), "", "", 0, "");
+        var snapshot = new com.miniagent.agent.planner.StateSnapshot(77, "session", "execution", null,
+                new com.miniagent.agent.planner.TaskGraph(List.of(removed, waiting)), Map.of(), Map.of(), List.of(), 0);
+        var projected = TaskProgressSnapshot.fromActiveGraph(snapshot);
+        assertThat(projected.version()).isEqualTo(77);
+        assertThat(projected.items()).hasSize(1);
+        assertThat(projected.items().getFirst().id()).isEqualTo(1);
+        assertThat(projected.items().getFirst().nodeId()).isEqualTo("stable-work");
+        assertThat(projected.items().getFirst().planVersion()).isEqualTo(snapshot.planVersion());
     }
 }

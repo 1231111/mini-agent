@@ -469,7 +469,9 @@ agent:
     # db=多副本真相源（agent_session_planner）；file=本地 JSON；memory=仅进程内（勿用于扩容）
     storage: db
     persist-dir: ${agent.data-dir}/workspace/.planner
-    max-recoveries: 3
+    # 0 不按整项长任务累计恢复次数截断；同一冻结义务的无进展恢复仍有独立上限。
+    # deadline、取消、模型成本控制与重复策略检测始终生效；正数可选启用整轮硬上限。
+    max-recoveries: 0
     # 兼容配置。执行器目前只有单节点结果/证据，PlanningLoop 实际固定为 1。
     # 节点内部工具仍按工具并发策略执行。
     proposal-batch-size: 1
@@ -484,6 +486,7 @@ agent:
     max-tool-budget-recovery-replans-per-node: 2
     max-tool-budget-recovery-replans-per-task: 3
     compiler-retry: 1
+    # 只累计没有新增已验收检查点的调度轮次；完成节点后重新计数。
     max-outer-rounds: 24
     hard-proposal: true
     max-local-repair: 3

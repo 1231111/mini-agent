@@ -19,8 +19,15 @@ public record TaskProgressSnapshot(String executionId, long taskId, String statu
     private static final ObjectMapper JSON = new ObjectMapper()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
 
-    public record Item(int id, String content, String status, String note, List<Integer> dependsOn) {
-        public Item { dependsOn = dependsOn == null ? List.of() : List.copyOf(dependsOn); }
+    public record Item(int id, String content, String status, String note, List<Integer> dependsOn,
+                       String nodeId, long planVersion) {
+        public Item(int id, String content, String status, String note, List<Integer> dependsOn) {
+            this(id, content, status, note, dependsOn, "", 0L);
+        }
+        public Item {
+            dependsOn = dependsOn == null ? List.of() : List.copyOf(dependsOn);
+            nodeId = nodeId == null ? "" : nodeId;
+        }
     }
 
     public TaskProgressSnapshot(String executionId, long taskId, String status, String reason, List<Item> items) {
@@ -85,7 +92,8 @@ public record TaskProgressSnapshot(String executionId, long taskId, String statu
                     case FAILED, RECOVERING, OUTCOME_UNKNOWN -> "blocked";
                     case CANCELLED -> "cancelled";
                     case PENDING -> "pending";
-                }, n.lastError(), n.dependsOn().stream().filter(ids::containsKey).map(ids::get).toList())));
+                }, n.lastError(), n.dependsOn().stream().filter(ids::containsKey).map(ids::get).toList(),
+                n.id(), snapshot.planVersion())));
         String status = snapshot.graph().nodes().stream().anyMatch(n -> n.status() == TaskNodeStatus.AWAITING_CONFIRM)
                 ? "WAITING" : items.stream().anyMatch(n -> "blocked".equals(n.status())) ? "FAILURE"
                 : !items.isEmpty() && items.stream().allMatch(n -> "cancelled".equals(n.status())) ? "CANCELED"
